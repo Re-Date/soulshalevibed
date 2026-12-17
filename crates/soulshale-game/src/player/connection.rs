@@ -233,6 +233,38 @@ pub enum Handled {
     Reconfigure,
 }
 
+/// Offline-mode authentication gate of a connection: while `locked`, the player is held at
+/// `hold_pos` and may only run `/login` and `/register`.
+#[derive(Clone, Debug)]
+pub struct AuthGate {
+    /// Whether the player still has to authenticate.
+    pub locked: bool,
+    /// Where the player is held while locked.
+    pub hold_pos: Vec3,
+    /// Yaw the player is held at while locked.
+    pub hold_yaw: f32,
+    /// Pitch the player is held at while locked.
+    pub hold_pitch: f32,
+    /// When the authentication window started.
+    pub since: soulshale_platform::time::Instant,
+    /// When the next authentication reminder is due.
+    pub next_reminder: soulshale_platform::time::Instant,
+}
+
+impl Default for AuthGate {
+    fn default() -> Self {
+        let now = soulshale_platform::time::now();
+        Self {
+            locked: false,
+            hold_pos: Vec3::ZERO,
+            hold_yaw: 0.0,
+            hold_pitch: 0.0,
+            since: now,
+            next_reminder: now,
+        }
+    }
+}
+
 /// A player's connection: packet queues and per-connection protocol state.
 pub struct Connection {
     /// Clientbound packets.
@@ -255,6 +287,8 @@ pub struct Connection {
     pub chunks: PlayerChunks,
     /// Chat and commands.
     pub chat: PlayerChatState,
+    /// Offline-mode authentication gate (AuthMe-like).
+    pub auth: AuthGate,
     /// Attacks and interactions with entities since the last tick (`attack`, `interact`), in
     /// packet order; the world resolves them with the entities.
     pub entity_actions: Vec<EntityAction>,
@@ -324,6 +358,13 @@ impl From<&ClientInfo> for ClientInformation {
     }
 }
 
+/// Whether `command` is `/login` or `/register` (case-insensitive, arguments ignored).
+pub(super) fn is_auth_command(command: &str) -> bool {
+    let command = command.trim_start_matches('/').trim_start();
+    let name = command.split_whitespace().next().unwrap_or("");
+    name.eq_ignore_ascii_case("login") || name.eq_ignore_ascii_case("register")
+}
+
 impl Connection {
     /// Whether this is a Bedrock player (a remote virtual connection of the Bedrock frontend).
     pub fn is_bedrock(&self) -> bool {
@@ -350,6 +391,7 @@ impl Connection {
             movement: Movement::new(pos),
             chunks: PlayerChunks::new(memory_connection),
             chat: PlayerChatState::new(chat, inbox),
+            auth: AuthGate::default(),
             entity_actions: Vec::new(),
             sprint_changes: 0,
             leave_bed: false,
@@ -437,6 +479,9 @@ impl Connection {
         chat: ChatContext<'_>,
         play: &mut PlayContext<'_>,
     ) -> Result<(), Kick> {
+        if self.auth.locked {
+            return self.handle_locked(packet, state, ctx, chat, play);
+        }
         // `resetLastActionTime`: the packets that count as an action of the player.
         match self.guard.check(&packet, play.actor.dead || ctx.sleeping) {
             guard::Verdict::Handle => {}
@@ -484,6 +529,42 @@ impl Connection {
             self.last_action = soulshale_platform::time::now();
         }
         Ok(())
+    }
+
+    /// Handles a packet of a player that still has to authenticate (offline-mode auth): only
+    /// `/login`, `/register` and the packets a client needs are let through; movement packets
+    /// are rolled back to `hold_pos` and everything else is dropped.
+    fn handle_locked(
+        &mut self,
+        packet: ServerboundPlay,
+        state: &mut PlayerState,
+        ctx: MoveContext<'_>,
+        chat: ChatContext<'_>,
+        play: &mut PlayContext<'_>,
+    ) -> Result<(), Kick> {
+        match packet {
+            ServerboundPlay::MovePlayerPos(_) | ServerboundPlay::MovePlayerPosRot(_) => {
+                let sink = self.sink.as_ref();
+                let (pos, y_rot, x_rot) =
+                    (self.auth.hold_pos, self.auth.hold_yaw, self.auth.hold_pitch);
+                self.movement
+                    .teleport(&mut state.body, pos, y_rot, x_rot, sink);
+                Ok(())
+            }
+            p @ (ServerboundPlay::ChatCommand(_)
+            | ServerboundPlay::ChatCommandSigned(_)
+            | ServerboundPlay::ChatAck(_)
+            | ServerboundPlay::ChatSessionUpdate(_)
+            | ServerboundPlay::ClientInformation(_)
+            | ServerboundPlay::PlayerLoaded(_)
+            | ServerboundPlay::AcceptTeleportation(_)
+            | ServerboundPlay::ClientTickEnd(_)
+            | ServerboundPlay::ChunkBatchReceived(_)
+            | ServerboundPlay::KeepAlive(_)
+            | ServerboundPlay::Pong(_)
+            | ServerboundPlay::PingRequest(_)) => self.handle_packet(p, state, ctx, chat, play),
+            _ => Ok(()),
+        }
     }
 
     fn handle_packet(
@@ -661,6 +742,9 @@ impl Connection {
     fn handle_chat(&mut self, packet: ServerboundPlay, chat: ChatContext<'_>) -> Result<(), Kick> {
         match packet {
             ServerboundPlay::Chat(p) => {
+                if self.auth.locked {
+                    return Ok(());
+                }
                 let last_seen = self.apply_last_seen(p.last_seen, chat)?;
                 if self.accept_chat(&p.message, false)? {
                     self.chat.requests.push(ChatRequest::Chat {
@@ -673,7 +757,9 @@ impl Connection {
                 }
             }
             ServerboundPlay::ChatCommand(p) => {
-                if self.accept_chat(&p.command, true)? {
+                if self.accept_chat(&p.command, true)?
+                    && (!self.auth.locked || is_auth_command(&p.command))
+                {
                     self.chat.requests.push(ChatRequest::Command {
                         command: p.command,
                         signed: None,
@@ -682,7 +768,9 @@ impl Connection {
             }
             ServerboundPlay::ChatCommandSigned(p) => {
                 let last_seen = self.apply_last_seen(p.last_seen, chat)?;
-                if self.accept_chat(&p.command, true)? {
+                if self.accept_chat(&p.command, true)?
+                    && (!self.auth.locked || is_auth_command(&p.command))
+                {
                     self.chat.requests.push(ChatRequest::Command {
                         command: p.command,
                         signed: Some(SignedCommand {

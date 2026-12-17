@@ -108,6 +108,11 @@ impl RconOutput {
         }
     }
 
+    /// Adds a message to the answer (feedback of a command handled outside the command tree).
+    pub fn push_message(&self, frame: &dyn crate::CommandFrame, message: &Component) {
+        self.push(frame, message);
+    }
+
     /// The answer so far; what comes later goes to the log.
     pub fn answer(&self) -> String {
         let mut text = self

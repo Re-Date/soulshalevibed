@@ -7,6 +7,7 @@
 
 mod admin;
 pub mod anti_xray;
+pub(crate) mod auth;
 mod backup_tool;
 mod blocks;
 mod border;

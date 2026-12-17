@@ -22,6 +22,8 @@ pub struct Frame {
     pub handle: OnceLock<ServerHandle>,
     /// The operator tools of `/soulshale`: restarts, backups, pregeneration.
     pub(crate) operator: crate::operator::OperatorState,
+    /// AuthMe-like accounts of offline-mode players (`authme.json`).
+    pub auth: Arc<crate::auth::AuthStore>,
     /// The shared state the commands run against.
     pub(crate) global: Arc<Global>,
     /// This frame itself, for work handed to other worlds and threads.
@@ -30,10 +32,15 @@ pub struct Frame {
 
 impl Frame {
     /// A frame of `global` with the operator tools' state and no handle yet.
-    pub(crate) fn new(global: &Arc<Global>, operator: crate::operator::OperatorState) -> Arc<Self> {
+    pub(crate) fn new(
+        global: &Arc<Global>,
+        operator: crate::operator::OperatorState,
+        auth: Arc<crate::auth::AuthStore>,
+    ) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             handle: OnceLock::new(),
             operator,
+            auth,
             global: Arc::clone(global),
             this: this.clone(),
         })

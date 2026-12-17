@@ -7,6 +7,9 @@ use super::*;
 /// world takes no damage; a player changing dimension only takes ender pearl damage, even from
 /// `/kill`).
 pub(super) fn is_invulnerable_to(player: &PlayerData, env: &Env<'_>, kind: DamageKind) -> bool {
+    if player.connection.auth.locked {
+        return true;
+    }
     let movement = &player.connection.movement;
     if !movement.has_client_loaded() {
         return true;

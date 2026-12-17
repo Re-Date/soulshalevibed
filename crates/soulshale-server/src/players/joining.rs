@@ -63,7 +63,32 @@ impl WorldPlayers {
             .unwrap_or_default();
         // `loadGameTypes` → `updatePlayerAbilities`: creative keeps the saved flying state.
         survival.update_abilities(arrival.game_mode);
-        let (pos, rot, on_ground) = match &arrival.saved {
+        let mut auth_auto = false;
+        let mut auth_locked = false;
+        let mut auth_has_account = false;
+        let auth_ip = arrival.ip.clone();
+        if !global.roster.online_mode && !arrival.memory_connection {
+            let now = soulshale_platform::time::wall()
+                .duration_since(soulshale_platform::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            match frame.auth.get(&arrival.profile.name) {
+                Some(record) => {
+                    auth_has_account = true;
+                    if record.last_ip == auth_ip
+                        && record.last_login > 0
+                        && now.saturating_sub(record.last_login) < 43_200
+                    {
+                        frame.auth.record_login(&arrival.profile.name, &auth_ip, now);
+                        frame.auth.set_online(&arrival.profile.name);
+                        auth_auto = true;
+                    } else {
+                        auth_locked = true;
+                    }
+                }
+                None => auth_locked = true,
+            }
+        }
+        let (mut pos, mut rot, on_ground) = match &arrival.saved {
             Some(saved) => (
                 Vec3::new(saved.pos[0], saved.pos[1], saved.pos[2]),
                 (saved.rotation[0], saved.rotation[1]),
@@ -78,6 +103,10 @@ impl WorldPlayers {
                 ),
             },
         };
+        if auth_locked {
+            pos = self.level.spawn.0;
+            rot = (self.level.spawn.1, 0.0);
+        }
         let center = chunk_of(pos);
         let view_distance = effective_view_distance(&arrival.client, self.view_distance);
         let sink = arrival.sink;
@@ -136,6 +165,15 @@ impl WorldPlayers {
             survival,
             post_effects,
         };
+        if auth_locked {
+            let now = soulshale_platform::time::now();
+            data.connection.auth.locked = true;
+            data.connection.auth.hold_pos = pos;
+            data.connection.auth.hold_yaw = rot.0;
+            data.connection.auth.hold_pitch = rot.1;
+            data.connection.auth.since = now;
+            data.connection.auth.next_reminder = now + std::time::Duration::from_secs(3);
+        }
         // Published for the other worlds through the player list entry.
         if let Some((_, presence)) = global.roster.players.presence(Uuid(arrival.uuid)) {
             data.connection.presence = presence;
@@ -185,6 +223,28 @@ impl WorldPlayers {
         };
         self.send_login(global, player, &info);
         self.send_join(global, frame, player, &mut body, &info);
+        if auth_auto {
+            sink.send(
+                &soulshale_protocol::packets::play::clientbound::SystemChat {
+                    content: soulshale_protocol::text::Component::text(
+                        "Вы автоматически вошли по сессии",
+                    ),
+                    overlay: false,
+                },
+            );
+        } else if auth_locked {
+            let reminder = if auth_has_account {
+                "/login <пароль>"
+            } else {
+                "/register <пароль> <повтор>"
+            };
+            sink.send(
+                &soulshale_protocol::packets::play::clientbound::SystemChat {
+                    content: soulshale_protocol::text::Component::text(reminder),
+                    overlay: false,
+                },
+            );
+        }
     }
 
     /// The login part of `placeNewPlayer` ([`WorldPlayers::join`]): the log line, the login,
@@ -436,6 +496,7 @@ impl WorldPlayers {
         let mut tick = PacketTick {
             rules,
             global,
+            frame,
             world,
             ctx,
             protection,
@@ -601,6 +662,35 @@ impl WorldPlayers {
             .packets(id, player, &level.entities, global);
         t.swings.extend(hands.into_iter().map(|h| (id, h)));
         let handled = idle_timeout(global, t.world, player, actor.uuid, handled);
+        let handled = if player.connection.auth.locked {
+            let now = soulshale_platform::time::now();
+            if now.saturating_duration_since(player.connection.auth.since)
+                >= std::time::Duration::from_secs(60)
+            {
+                Handled::Kick(Box::new(soulshale_protocol::text::Component::text(
+                    "Время на авторизацию истекло",
+                )))
+            } else {
+                if now >= player.connection.auth.next_reminder {
+                    let reminder = if t.frame.auth.has_account(&player.profile.name) {
+                        "/login <пароль>"
+                    } else {
+                        "/register <пароль> <повтор>"
+                    };
+                    player.connection.sink.send(
+                        &soulshale_protocol::packets::play::clientbound::SystemChat {
+                            content: soulshale_protocol::text::Component::text(reminder),
+                            overlay: false,
+                        },
+                    );
+                    player.connection.auth.next_reminder =
+                        now + std::time::Duration::from_secs(3);
+                }
+                handled
+            }
+        } else {
+            handled
+        };
         match handled {
             Handled::Ok => {}
             Handled::Disconnected => self.leaving.push((id, None)),
@@ -987,6 +1077,7 @@ fn send_swings(
 struct PacketTick<'a> {
     rules: &'a WorldRules,
     global: &'a Global,
+    frame: &'a std::sync::Arc<crate::frame::Frame>,
     world: crate::world::WorldId,
     ctx: MoveContext<'a>,
     protection: SpawnProtection,

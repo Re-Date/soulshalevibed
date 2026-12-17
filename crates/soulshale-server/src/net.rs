@@ -808,6 +808,7 @@ pub(crate) fn arrival(
         stats: None,
         advancements: None,
         address: soulshale_net::logged_addr(joined.address, properties.log_ips).to_string(),
+        ip: joined.address.ip().to_string(),
         inbox,
         transferred: joined.transferred,
         details: Some(joined.details),

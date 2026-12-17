@@ -121,6 +121,14 @@ impl Server {
     /// `ServerLoginPacketListenerImpl.verifyLoginAndFinishConnectionSetup`: refuses the login
     /// (a login disconnect) or lets it finish; `PLAYER_LOGIN` plugins may change the result.
     fn verify_login(&mut self, check: LoginCheck) {
+        if !self.global.roster.online_mode
+            && self.frame.auth.is_authorized_online(&check.profile.name)
+        {
+            check.refuse(Component::text(
+                "Игрок с таким ником уже находится на сервере",
+            ));
+            return;
+        }
         crate::progress::prefetch_advancements(&self.global, &self.compute);
         // A proxy admin is an operator while it plays (not saved in `ops.json`).
         let uuid = check.profile.id.0;

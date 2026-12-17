@@ -146,11 +146,17 @@ impl WorldPlayers {
                 }
                 None => own.inflate(1.0, 0.5, 1.0),
             };
-            if !player.unseen() && player.survival.health > 0.0 {
+            if !player.unseen()
+                && player.survival.health > 0.0
+                && !player.connection.auth.locked
+            {
                 pick_up_items(&ctx, level, player, &me, &reach, &mut lists);
             }
             // The rest of `touch`: one random experience orb of those the box touches.
-            if !player.unseen() && player.survival.health > 0.0 {
+            if !player.unseen()
+                && player.survival.health > 0.0
+                && !player.connection.auth.locked
+            {
                 touch_orb(
                     level,
                     id,
@@ -428,6 +434,31 @@ impl WorldPlayers {
         });
         if let Some(d) = level.entities.persistent_data_mut(id) {
             *d = data;
+        }
+        if !global.roster.online_mode {
+            let locked = level
+                .entities
+                .player(id)
+                .is_some_and(|p| p.connection.auth.locked);
+            if !locked {
+                let location = level.entities.store.get(id).map(|e| {
+                    let pos = e.pos();
+                    let rot = e.rot();
+                    format!(
+                        "{}, {}, {}, {}, {}, {}",
+                        pos.x,
+                        pos.y,
+                        pos.z,
+                        rot.y_rot,
+                        rot.x_rot,
+                        self.level.dimension.as_str()
+                    )
+                });
+                if let Some(location) = location {
+                    frame.auth.record_quit(&name, Some(location));
+                }
+            }
+            frame.auth.clear_online(&name);
         }
         self.save_player(level, Some(global), id);
         level.remove_root_vehicle(id);

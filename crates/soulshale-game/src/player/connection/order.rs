@@ -117,6 +117,9 @@ impl Connection {
                 rest.push(inbound);
                 continue;
             }
+            if self.auth.locked && !chat_allowed_while_locked(&inbound.packet) {
+                continue;
+            }
             if let Some(recorded) = &mut self.recorded {
                 recorded.push(inbound.packet.clone());
             }
@@ -188,6 +191,17 @@ impl EntityAction {
                 | EntityAction::BindToFence(_)
                 | EntityAction::StopUsing { .. }
         )
+    }
+}
+
+/// The chat packets a locked player (`Connection::auth.locked`) may still have handled:
+/// chat acknowledgements and the `/login` and `/register` commands; chat is dropped.
+fn chat_allowed_while_locked(packet: &ServerboundPlay) -> bool {
+    match packet {
+        ServerboundPlay::ChatAck(_) => true,
+        ServerboundPlay::ChatCommand(p) => super::is_auth_command(&p.command),
+        ServerboundPlay::ChatCommandSigned(p) => super::is_auth_command(&p.command),
+        _ => false,
     }
 }
 

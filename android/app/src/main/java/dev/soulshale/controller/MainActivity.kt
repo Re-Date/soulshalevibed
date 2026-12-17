@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -162,7 +163,7 @@ fun AppRoot() {
             CenterAlignedTopAppBar(title = { Text(if (showFiles) "Файлы сервера" else currentTab.title) })
         },
         bottomBar = {
-            NavigationBar {
+            NavigationBar(windowInsets = WindowInsets(0, 0, 0, 0)) {
                 Tab.entries.forEachIndexed { index, t ->
                     NavigationBarItem(
                         selected = tabIndex == index && !showFiles,
@@ -171,8 +172,16 @@ fun AppRoot() {
                             tabIndex = index
                         },
                         icon = { androidx.compose.material3.Icon(t.icon, contentDescription = t.title) },
-                        label = { Text(t.title, fontSize = 10.sp, maxLines = 1) },
+                        label = {
+                            Text(
+                                text = t.title,
+                                fontSize = 10.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                            )
+                        },
                         alwaysShowLabel = true,
+                        modifier = Modifier.weight(1f),
                     )
                 }
             }

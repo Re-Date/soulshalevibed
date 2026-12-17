@@ -395,6 +395,7 @@ impl Server {
             stats: None,
             advancements: None,
             address: "harness".to_owned(),
+            ip: String::new(),
             inbox: Arc::new(Mutex::new(
                 soulshale_game::player::chat::ChatInbox::default(),
             )),

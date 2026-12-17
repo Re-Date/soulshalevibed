@@ -55,15 +55,23 @@ pub(crate) fn handle_requests(
                 crate::commands::handle_admin(level, global, frame, id, world, request);
                 None
             }
-            ChatRequest::Command { command, signed } => crate::commands::run_player_command(
-                level,
-                &global.parts(),
-                &**frame,
-                id,
-                world,
-                &command,
-                signed.as_ref(),
-            ),
+            ChatRequest::Command { command, signed } => {
+                if let Some(result) = crate::auth::handle_player_command(
+                    level, global, frame, id, world, uuid, &command,
+                ) {
+                    result
+                } else {
+                    crate::commands::run_player_command(
+                        level,
+                        &global.parts(),
+                        &**frame,
+                        id,
+                        world,
+                        &command,
+                        signed.as_ref(),
+                    )
+                }
+            }
             ChatRequest::OpenBook(hand) => {
                 crate::commands::resolve_book(
                     level,

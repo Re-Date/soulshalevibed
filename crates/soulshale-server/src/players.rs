@@ -422,6 +422,8 @@ pub(crate) struct Arrival {
     /// The advancements file.
     pub(crate) advancements: Option<String>,
     pub(crate) address: String,
+    /// The raw remote IP without the port (offline-mode auth).
+    pub(crate) ip: String,
     pub(crate) inbox: Arc<Mutex<ChatInbox>>,
     /// Transferred from another server: no `server_data` at join.
     pub(crate) transferred: bool,
