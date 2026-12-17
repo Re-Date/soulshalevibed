@@ -1,0 +1,209 @@
+//! Moved out of the parent module to keep it within the file size limit.
+
+#[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
+use super::*;
+
+/// `player.addEffect` from a block entity (beacon powers, conduit power): see
+/// [`add_detached`].
+pub fn add_to_player(ents: &mut Entities, player: EntityId, new: EffectInstance) -> bool {
+    add_detached_by(ents, player, new, None, active::effect_cause::BEACON)
+}
+
+/// `addEffect` on a player or mob outside its tick and without the world's environment
+/// (beacons, conduits, bosses, trial spawners), with `canBeAffected`: non-instant effects; the
+/// packets, flags, attributes and the sound follow with the entity's next tick. Returns
+/// whether the effect changed.
+pub fn add_detached(ents: &mut Entities, id: EntityId, new: EffectInstance) -> bool {
+    add_detached_from(ents, id, new, None)
+}
+
+/// [`add_detached`] with the entity that applies the effect (`addEffect(effect, source)`).
+pub fn add_detached_from(
+    ents: &mut Entities,
+    id: EntityId,
+    new: EffectInstance,
+    source: Option<EntityId>,
+) -> bool {
+    add_detached_by(ents, id, new, source, active::effect_cause::UNKNOWN)
+}
+
+/// [`add_detached_from`] for a plugin `cause` (`effect_cause`).
+pub fn add_detached_by(
+    ents: &mut Entities,
+    id: EntityId,
+    new: EffectInstance,
+    source: Option<EntityId>,
+    cause: u32,
+) -> bool {
+    !new.effect.is_instantaneous() && add_bare(ents, id, new, source, cause)
+}
+
+/// `addEffect` from a command (`/effect give`) on a player or mob of this world, with
+/// `canBeAffected`: like [`add_detached`], but instantaneous effects are kept too and apply
+/// with the entity's next effect tick (`InstantenousMobEffect.shouldApplyEffectTickThisTick`).
+/// Returns whether the effect changed.
+pub fn add_queued(ents: &mut Entities, id: EntityId, new: EffectInstance) -> bool {
+    add_queued_from(ents, id, new, None)
+}
+
+/// [`add_queued`] with the entity that applies the effect (`addEffect(effect, source)`, the
+/// command source's entity of `/effect give`).
+pub fn add_queued_from(
+    ents: &mut Entities,
+    id: EntityId,
+    new: EffectInstance,
+    source: Option<EntityId>,
+) -> bool {
+    add_bare(ents, id, new, source, active::effect_cause::COMMAND)
+}
+
+/// [`add_queued`] for a plugin's call (Bukkit's cause `PLUGIN`).
+pub fn add_queued_by_plugin(ents: &mut Entities, id: EntityId, new: EffectInstance) -> bool {
+    add_bare(ents, id, new, None, active::effect_cause::PLUGIN)
+}
+
+pub(super) fn add_bare(
+    ents: &mut Entities,
+    id: EntityId,
+    new: EffectInstance,
+    source: Option<EntityId>,
+    cause: u32,
+) -> bool {
+    let Some(kind) = ents.store.get(id).map(|e| e.kind()) else {
+        return false;
+    };
+    if !super::super::can_be_affected(kind, new.effect) || super::super::refuses_all_effects(kind) {
+        return false;
+    }
+    let gate = bare::Gate::of(ents, id, source);
+    if gate.is_some()
+        && let Some(fx) = ents.effects_mut(id)
+    {
+        fx.set_cause(cause);
+    }
+    if ents.mob(id).is_some() {
+        let Some(m) = bare::Holder::of(ents, id, gate.as_ref()) else {
+            return false;
+        };
+        return active::add_from(&mut BareMobHost { m, kind, gate }, new, source);
+    }
+    let Some(at) = ents.store.get(id).map(|e| (e.network_id().0, e.pos())) else {
+        return false;
+    };
+    let Some(player) = bare::Holder::of(ents, id, gate.as_ref()) else {
+        return false;
+    };
+    let mut host = BareHost { player, gate };
+    let changed = active::add_from(&mut host, new, source);
+    if let Some(data) = host.player.get_mut() {
+        send_now(data, at);
+    }
+    changed
+}
+
+/// `onEffectAdded` and its kin outside the player's tick: the effect packets go out at once,
+/// the sounds with the player's next tick.
+fn send_now(player: &mut PlayerData, (network_id, pos): (i32, soulshale_base::Vec3)) {
+    for sound in send_player_events(network_id, pos, player) {
+        player.survival.effects.push_sound(&sound);
+    }
+}
+
+/// `addEffect(effect, source)` on any living entity: players and mobs, with `canBeAffected`.
+/// Returns whether the effect changed.
+pub fn add_to_entity(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    target: EntityId,
+    new: EffectInstance,
+) -> bool {
+    add_to_entity_from(level, ents, env, cx, target, new, None)
+}
+
+/// [`add_to_entity`] with the entity that applies the effect (`addEffect(effect, source)`).
+pub fn add_to_entity_from(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    target: EntityId,
+    new: EffectInstance,
+    source: Option<EntityId>,
+) -> bool {
+    add_to_entity_by(
+        level,
+        ents,
+        env,
+        cx,
+        target,
+        new,
+        source,
+        active::effect_cause::UNKNOWN,
+    )
+}
+
+/// [`add_to_entity_from`] for a plugin `cause` (`effect_cause`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "add_to_entity_from's with the cause"
+)]
+pub fn add_to_entity_by(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut Env<'_>,
+    cx: &mut MobContext,
+    target: EntityId,
+    new: EffectInstance,
+    source: Option<EntityId>,
+    cause: u32,
+) -> bool {
+    let Some(kind) = ents.store.get(target).map(|e| e.kind()) else {
+        return false;
+    };
+    if !super::super::can_be_affected(kind, new.effect) || super::super::refuses_all_effects(kind) {
+        return false;
+    }
+    with_host(level, ents, env, cx, target, |host| {
+        if host.wants_effect_changes() {
+            host.effects().set_cause(cause);
+        }
+        active::add_from(host, new, source)
+    })
+    .unwrap_or(false)
+}
+
+/// `removeEffect` (with `only`) or `removeAllEffects` from a command (`/effect clear`) on a
+/// player or mob of this world: Bukkit's `EntityPotionEffectEvent` (cause `COMMAND`) per
+/// effect first while plugins listen; the sync follows with the entity's next tick. Returns
+/// whether any effect was removed.
+pub fn remove_queued(ents: &mut Entities, id: EntityId, only: Option<MobEffect>) -> bool {
+    let Some(kind) = ents.store.get(id).map(|e| e.kind()) else {
+        return false;
+    };
+    let gate = bare::Gate::of(ents, id, None);
+    let cause = active::effect_cause::COMMAND;
+    let remove = |host: &mut dyn EffectHost| match only {
+        Some(effect) => active::remove_by(host, effect, cause),
+        None => active::clear_by(host, cause),
+    };
+    if ents.mob(id).is_some() {
+        let Some(m) = bare::Holder::of(ents, id, gate.as_ref()) else {
+            return false;
+        };
+        return remove(&mut BareMobHost { m, kind, gate });
+    }
+    let Some(at) = ents.store.get(id).map(|e| (e.network_id().0, e.pos())) else {
+        return false;
+    };
+    let Some(player) = bare::Holder::of(ents, id, gate.as_ref()) else {
+        return false;
+    };
+    let mut host = BareHost { player, gate };
+    let removed = remove(&mut host);
+    if let Some(data) = host.player.get_mut() {
+        send_now(data, at);
+    }
+    removed
+}

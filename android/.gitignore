@@ -1,0 +1,15 @@
+# Gradle / Kotlin / Android build outputs and local machine files
+.gradle/
+.kotlin/
+.idea/
+*.iml
+build/
+app/build/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+*.apk
+*.aab
+*.ap_
+*.dex

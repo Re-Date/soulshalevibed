@@ -1,0 +1,751 @@
+//! Extra worlds: loaded from `[extra-worlds]`, created and unloaded through the plugin
+//! services, players moved between worlds, folders locked while loaded, the same index and
+//! seed after loading again, in both tick modes.
+
+use soulshale_abi::worlds::{WorldCreate, WorldInfo, world_create_flag};
+use soulshale_abi::{Location, Str, Uuid, Vec3, WorldHandle};
+use soulshale_abi::{status, worlds::environment, worlds::world_flag};
+use soulshale_plugin_host::WorldCreator;
+use soulshale_plugin_host::api::{Caller, PlayersGlobal, WorldHandles, WorldsGlobal, WorldsRead};
+
+use std::path::Path;
+
+use super::*;
+use crate::dimensions::Environment;
+
+/// How long a test waits for work on other threads (world loads, chunks for a move): long
+/// enough for an unoptimised build on a machine that runs many test binaries at once.
+const WAIT: Duration = Duration::from_secs(180);
+
+fn start(name: &str, toml: &str) -> (PathBuf, Server) {
+    let dir = std::env::temp_dir().join(format!(
+        "soulshale-extra-worlds-{name}-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    (dir.clone(), start_in(&dir, toml))
+}
+
+/// Starts a server in the folder `dir`, keeping what is in it.
+fn start_in(dir: &Path, toml: &str) -> Server {
+    fs::write(dir.join("eula.txt"), "eula=true\n").unwrap();
+    // The watchdog's limit above `WAIT`: a synchronous world open under heavy parallel test
+    // load can take longer than the default 60 s tick, and the watchdog would end the whole
+    // test process without a failure message.
+    fs::write(
+        dir.join("server.properties"),
+        format!(
+            "view-distance=2\nsimulation-distance=2\nmax-tick-time={}\n",
+            2 * WAIT.as_millis()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join(SOULSHALE_FILE),
+        format!("profile = \"vanilla\"\n{toml}"),
+    )
+    .unwrap();
+    let mut builder = ServerBuilder::new(dir);
+    builder.vanilla_pack(VanillaPack::None).network(false);
+    builder.harness = true;
+    builder.start().expect("server starts")
+}
+
+impl Server {
+    fn step_once(&mut self) {
+        self.wait_until_next_tick(0, true);
+        self.tick_server();
+        self.wait_until_next_tick(0, true);
+    }
+
+    /// Ticks until the player `uuid` is in `world`: a move between worlds places the player
+    /// once the destination chunks are generated, on the worker threads (in wall-clock time,
+    /// not in a fixed number of these unthrottled ticks).
+    fn step_until_held(&mut self, world: WorldId, uuid: u128) {
+        let deadline = Instant::now() + WAIT;
+        while !self.holds_player(world, uuid) && Instant::now() < deadline {
+            self.step_once();
+        }
+    }
+
+    /// Ticks until the world `id` is loaded: a new world searches its spawn on its own
+    /// thread first.
+    fn step_until_loaded(&mut self, id: WorldId) {
+        let deadline = Instant::now() + WAIT;
+        while !self.global.world.dimensions.is_loaded(id) && Instant::now() < deadline {
+            self.step_once();
+        }
+        assert!(
+            self.global.world.dimensions.is_loaded(id),
+            "world {id:?} loads"
+        );
+    }
+
+    fn sync_loads_to_report(&self, id: WorldId) -> (u64, u64) {
+        match &self.worlds {
+            Worlds::Sequential(worlds) => worlds[id.index()]
+                .as_ref()
+                .expect("a loaded world")
+                .sync_loads_to_report(),
+            Worlds::Parallel(_) => unreachable!("sequential test server"),
+        }
+    }
+
+    fn services(&self) -> crate::plugins::Services {
+        crate::plugins::services(
+            &self.frame,
+            &self.compute,
+            &self.config,
+            &self.dir,
+            &self.player_store,
+        )
+    }
+
+    fn world_of(&self, uuid: u128) -> Option<WorldId> {
+        self.global
+            .roster
+            .players
+            .snapshot()
+            .iter()
+            .find(|p| p.uuid.0 == uuid)
+            .map(|p| p.world)
+    }
+
+    fn holds_player(&self, world: WorldId, uuid: u128) -> bool {
+        match &self.worlds {
+            Worlds::Sequential(worlds) => worlds[world.index()]
+                .as_ref()
+                .is_some_and(|w| w.entities().player_by_uuid(uuid).is_some()),
+            Worlds::Parallel(_) => false,
+        }
+    }
+}
+
+fn handle(services: &crate::plugins::Services, world: WorldId) -> WorldHandle {
+    services
+        .current_handle(u32::from(world.0))
+        .expect("the world exists")
+}
+
+fn to(services: &crate::plugins::Services, world: WorldId) -> Location {
+    Location {
+        world: handle(services, world),
+        pos: Vec3 {
+            x: 0.5,
+            y: 5.0,
+            z: 0.5,
+        },
+        yaw: 0.0,
+        pitch: 0.0,
+    }
+}
+
+fn open(services: &crate::plugins::Services, name: &str, flags: u32) -> Result<WorldHandle, i32> {
+    let spec = WorldCreate {
+        size: soulshale_abi::size_of::<WorldCreate>(),
+        name: Str::new(name),
+        environment: environment::NETHER,
+        generator: Str::new("void"),
+        seed: 7,
+        flags,
+        dimension_type: Str::new(""),
+        spawn: soulshale_abi::Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        },
+        spawn_yaw: 0.0,
+    };
+    services
+        .create(&Caller::server(), &spec)
+        .map_err(|e| e.code)
+}
+
+/// A world in a dimension folder as Paper 26 writes and reads it: settings under the Vanilla
+/// key `stem` of its environment, the spawn and the other entries Paper's
+/// `level_overrides.dat` requires, and at least two of what Multiverse-Core 5 counts as a world
+/// (`level.dat`, `data/`, `region/`, ...) from the start.
+fn assert_paper_world(folder: &Path, stem: &str) {
+    let settings = soulshale_storage::read_saved_data(folder, "minecraft:world_gen_settings")
+        .unwrap()
+        .expect("world settings");
+    let dimensions = settings
+        .get("dimensions")
+        .and_then(|d| d.as_compound())
+        .unwrap();
+    assert!(dimensions.get(stem).is_some(), "{dimensions:?}");
+    let overrides = soulshale_storage::read_saved_data(folder, "paper:level_overrides")
+        .unwrap()
+        .expect("Paper's level overrides");
+    for field in [
+        "spawn",
+        "game_time",
+        "initialized",
+        "game_type",
+        "difficulty_settings",
+    ] {
+        assert!(overrides.get(field).is_some(), "{field} in {overrides:?}");
+    }
+    assert!(folder.join("level.dat").is_file() && folder.join("data").is_dir());
+}
+
+fn info(services: &crate::plugins::Services, world: WorldId) -> (u32, u32, i64, String, String) {
+    let mut found = None;
+    WorldsGlobal::info(
+        services,
+        &Caller::server(),
+        handle(services, world),
+        &mut |i: &WorldInfo| {
+            let [folder, dimension_dir] = [i.folder, i.dimension_dir].map(|s| {
+                // SAFETY: the record's strings are valid during the call.
+                unsafe { soulshale_plugin_host::api::record_str(s) }
+                    .unwrap_or_default()
+                    .to_owned()
+            });
+            found = Some((i.environment, i.flags, i.seed, folder, dimension_dir));
+        },
+    )
+    .expect("the world exists");
+    found.expect("one record")
+}
+
+#[test]
+fn extra_worlds_load_move_players_and_unload() {
+    let (dir, mut server) = start(
+        "sequential",
+        "[extra-worlds.lobby]\ngenerator = \"flat\"\nseed = \"42\"\n",
+    );
+    let dims = server.global.world.dimensions.clone();
+    let lobby = dims
+        .world("minecraft:lobby")
+        .expect("the configured world is loaded");
+    assert_eq!(lobby, WorldId(3));
+    assert_eq!(dims.seed(lobby), Some(42));
+    assert_eq!(dims.extra_environment(lobby), Some(Environment::Normal));
+    // A new world is a dimension folder of the default world, as Paper 26 keeps it.
+    let lobby_dir = dir.join("world/dimensions/minecraft/lobby");
+    assert!(!dir.join("lobby").exists());
+    assert!(lobby_dir.join("level.dat").exists());
+    assert!(
+        lobby_dir
+            .join("data/minecraft/world_gen_settings.dat")
+            .exists()
+    );
+    assert!(lock_world(&lobby_dir).is_err(), "a loaded world is locked");
+
+    // A plugin creates a world: its index now, loaded in the next global phase.
+    let services = server.services();
+    let arena = open(&services, "Arena", world_create_flag::SEED).unwrap();
+    let arena = WorldId(u16::try_from(arena.index).unwrap());
+    assert!(!dims.is_loaded(arena));
+    server.step_until_loaded(arena);
+    assert_eq!(dims.world("minecraft:arena"), Some(arena));
+    assert_eq!(dims.extra_environment(arena), Some(Environment::Nether));
+    let (env, flags, seed, folder, dimension_dir) = info(&services, arena);
+    assert_eq!(env, environment::NETHER);
+    assert_eq!(flags, world_flag::LOADED | world_flag::EXTRA);
+    // Paper's World.getWorldFolder and getWorldPath: the dimension folder (Multiverse deletes
+    // it), also the default world's overworld.
+    assert_eq!(
+        (seed, folder.as_str()),
+        (7, "world/dimensions/minecraft/arena")
+    );
+    assert_eq!(dimension_dir, "world/dimensions/minecraft/arena");
+    assert_paper_world(
+        &dir.join("world/dimensions/minecraft/arena"),
+        "minecraft:the_nether",
+    );
+    let overworld = info(&services, WorldId(0));
+    assert_eq!(
+        (overworld.3.as_str(), overworld.4.as_str()),
+        ("world", "world/dimensions/minecraft/overworld")
+    );
+    let mut count = 0;
+    services
+        .list(&Caller::server(), &mut |_: &WorldHandle| count += 1)
+        .unwrap();
+    assert_eq!(count, 5);
+
+    // A player goes into the lobby and back; a world with players stays loaded.
+    let uuid = 0x1234;
+    let _inbound = server.join_unread("Traveller", uuid, None, 2);
+    for _ in 0..3 {
+        server.step_once();
+    }
+    assert_eq!(server.world_of(uuid), Some(WorldId(0)));
+    services
+        .move_to(
+            &Caller::server(),
+            Uuid::from_u128(uuid),
+            &to(&services, lobby),
+        )
+        .unwrap();
+    server.step_until_held(lobby, uuid);
+    assert_eq!(server.world_of(uuid), Some(lobby));
+    assert!(server.holds_player(lobby, uuid));
+    assert!(!server.holds_player(WorldId(0), uuid));
+    assert_eq!(
+        services
+            .unload(&Caller::server(), handle(&services, lobby), true)
+            .map_err(|e| e.code),
+        Err(status::INVALID_ARGUMENT)
+    );
+    assert!(server.unload_world(lobby, true).is_err());
+    services
+        .move_to(
+            &Caller::server(),
+            Uuid::from_u128(uuid),
+            &to(&services, WorldId(0)),
+        )
+        .unwrap();
+    server.step_until_held(WorldId(0), uuid);
+    assert!(server.holds_player(WorldId(0), uuid));
+
+    // Unloading releases the folder; loading again keeps the index and the seed.
+    assert_eq!(
+        services
+            .unload(&Caller::server(), handle(&services, WorldId(1)), true)
+            .map_err(|e| e.code),
+        Err(soulshale_abi::status::DENIED)
+    );
+    services
+        .unload(&Caller::server(), handle(&services, lobby), true)
+        .unwrap();
+    server.step_once();
+    assert!(!dims.is_loaded(lobby));
+    assert_eq!(dims.world("minecraft:lobby"), None);
+    drop(lock_world(&lobby_dir).expect("an unloaded world's folder is free"));
+    assert_eq!(
+        open(&services, "missing", world_create_flag::EXISTING).map(|h| h.index),
+        Err(status::NOT_FOUND)
+    );
+    assert_eq!(
+        open(&services, "lobby", world_create_flag::EXISTING).map(|h| h.index),
+        Ok(u32::from(lobby.0))
+    );
+    server.step_once();
+    assert_eq!(dims.world("minecraft:lobby"), Some(lobby));
+    assert_eq!(dims.seed(lobby), Some(42));
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A new world goes into the default world's dimension folder of its key also when that folder
+/// exists already, empty (Multiverse-Core 5 checks that folder and refused a world kept in
+/// `<name>/` beside it); it loads there after a restart. A world in its own folder from before
+/// stays and loads there.
+#[test]
+fn new_worlds_are_dimension_folders_and_old_ones_stay() {
+    let (dir, mut server) = start("layout", "");
+    let hub_dir = dir.join("world/dimensions/minecraft/hub");
+    fs::create_dir_all(&hub_dir).unwrap();
+    let old_dir = dir.join("Old");
+    crate::world_setup::WorldGen::create_single(
+        &old_dir,
+        ("minecraft:old", "minecraft:the_nether"),
+        None,
+        5,
+        true,
+    )
+    .unwrap();
+    soulshale_storage::level_dat::LevelData::new("Old")
+        .write(&old_dir)
+        .unwrap();
+
+    let services = server.services();
+    let hub = open(&services, "Hub", world_create_flag::SEED).unwrap();
+    let hub = WorldId(u16::try_from(hub.index).unwrap());
+    server.step_until_loaded(hub);
+    assert!(!dir.join("Hub").exists());
+    assert_paper_world(&hub_dir, "minecraft:the_nether");
+    assert!(
+        hub_dir.join("soulshale/format").is_file(),
+        "a new world takes storage.world-format"
+    );
+    let old = open(&services, "Old", world_create_flag::EXISTING).unwrap();
+    let old = WorldId(u16::try_from(old.index).unwrap());
+    server.step_until_loaded(old);
+    assert_eq!(server.global.world.dimensions.seed(old), Some(5));
+    let (_, _, _, folder, dimension_dir) = info(&services, old);
+    assert_eq!(
+        (folder.as_str(), dimension_dir.as_str()),
+        ("Old", "Old/dimensions/minecraft/old")
+    );
+    assert!(!dir.join("world/dimensions/minecraft/old").exists());
+    server.shutdown();
+
+    // After a restart both load where they are.
+    let mut server = start_in(&dir, "");
+    let services = server.services();
+    for (name, seed) in [("Hub", 7), ("Old", 5)] {
+        let id = open(&services, name, world_create_flag::EXISTING).unwrap();
+        let id = WorldId(u16::try_from(id.index).unwrap());
+        server.step_until_loaded(id);
+        assert_eq!(
+            server.global.world.dimensions.seed(id),
+            Some(seed),
+            "{name}"
+        );
+    }
+    assert!(!dir.join("Hub").exists());
+    assert!(!dir.join("world/dimensions/minecraft/old").exists());
+
+    // Deleted after unloading (Multiverse's /mv delete), it is created anew in the same place.
+    let hub = server
+        .global
+        .world
+        .dimensions
+        .world("minecraft:hub")
+        .unwrap();
+    services
+        .unload(&Caller::server(), handle(&services, hub), false)
+        .unwrap();
+    server.step_once();
+    fs::remove_dir_all(&hub_dir).unwrap();
+    let again = open(&services, "Hub", world_create_flag::SEED).unwrap();
+    assert_eq!(again.index, u32::from(hub.0));
+    server.step_until_loaded(hub);
+    assert_paper_world(&hub_dir, "minecraft:the_nether");
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn extra_worlds_tick_on_their_own_threads() {
+    let (dir, mut server) = start(
+        "parallel",
+        "[performance.tick]\nparallel-dimensions = true\n\n[extra-worlds.lobby]\ngenerator = \"void\"\n",
+    );
+    let dims = server.global.world.dimensions.clone();
+    let lobby = dims
+        .world("minecraft:lobby")
+        .expect("the configured world is loaded");
+    for _ in 0..3 {
+        server.step_once();
+    }
+    server.unload_world(lobby, true).unwrap();
+    assert!(!dims.is_loaded(lobby));
+    server.step_once();
+    let spec =
+        crate::worlds::WorldSpec::from_config(&soulshale_config::ExtraWorld::new("lobby")).unwrap();
+    assert_eq!(server.open_world(&spec, false).unwrap(), lobby);
+    server.step_once();
+    assert!(dims.is_loaded(lobby));
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn folders_of_the_default_world_are_no_extra_worlds() {
+    let (dir, mut server) = start("names", "");
+    for name in ["world", "WORLD"] {
+        let spec = crate::worlds::WorldSpec::from_config(&soulshale_config::ExtraWorld::new(name))
+            .unwrap();
+        assert!(server.open_world(&spec, true).is_err(), "{name}");
+    }
+    assert!(crate::worlds::dimension_key("../up").is_err());
+    assert!(crate::worlds::dimension_key("").is_err());
+    assert_eq!(
+        crate::worlds::dimension_key("Lobby_1").unwrap(),
+        "minecraft:lobby_1"
+    );
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// #344: a world created while the server runs searches its spawn on its own thread, not on
+/// the server thread, and the loads of a spawn search (before a world ticks, also the default
+/// world's at the first start) are not reported as loads that blocked a tick.
+#[test]
+fn new_worlds_prepare_off_the_server_thread() {
+    let (dir, mut server) = start("prepare", "");
+    let (loads, to_report) = server.sync_loads_to_report(WorldId(0));
+    assert!(loads > 0, "the first start searched the spawn");
+    assert_eq!(to_report, 0, "the spawn search blocked no tick");
+
+    // A void world finds no spawn column: its search loads all 121 chunks of the spiral.
+    let spec = crate::worlds::WorldSpec {
+        name: "Void".to_owned(),
+        environment: Environment::Normal,
+        generator: "void".to_owned(),
+        seed: Some(1),
+        generate_structures: true,
+        dimension_type: None,
+        spawn: None,
+        base: String::new(),
+    };
+    let void = server.open_world_in_background(&spec, true).unwrap();
+    assert!(!server.global.world.dimensions.is_loaded(void));
+    assert_eq!(server.preparing.get("minecraft:void"), Some(&void));
+    assert_eq!(
+        server.open_world_in_background(&spec, true).unwrap(),
+        void,
+        "a world being prepared is opened once"
+    );
+    server.step_until_loaded(void);
+    assert!(server.preparing.is_empty());
+    let (loads, to_report) = server.sync_loads_to_report(void);
+    assert_eq!(loads, 121, "the spawn search ran");
+    assert_eq!(to_report, 0, "the spawn search blocked no tick");
+    assert!(
+        dir.join("world/dimensions/minecraft/void/level.dat")
+            .exists()
+    );
+
+    // #700: a spawn its creator gives (Bukkit's getFixedSpawnLocation) is taken as it is: the
+    // world opens at once and loads no chunk.
+    let fixed = crate::worlds::WorldSpec {
+        name: "Fixed".to_owned(),
+        spawn: Some(([0.5, 96.0, 0.5], 90.0)),
+        base: String::new(),
+        ..spec
+    };
+    let fixed = server.open_world_in_background(&fixed, true).unwrap();
+    assert!(
+        server.global.world.dimensions.is_loaded(fixed),
+        "nothing to prepare"
+    );
+    assert_eq!(server.sync_loads_to_report(fixed).0, 0, "no spawn search");
+    assert!(
+        dir.join("world/dimensions/minecraft/fixed/level.dat")
+            .exists()
+    );
+
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn global_callbacks_use_every_world_and_open_worlds_at_once() {
+    use soulshale_plugin_host::GlobalWorlds;
+    for (name, toml) in [
+        ("lend-sequential", ""),
+        (
+            "lend-parallel",
+            "[performance.tick]\nparallel-dimensions = true\n",
+        ),
+    ] {
+        let (dir, mut server) = start(name, toml);
+        server.step_once();
+        let dims = server.global.world.dimensions.clone();
+        let creator = WorldCreator {
+            name: "Arena",
+            environment: environment::NORMAL,
+            generator: "void",
+            seed: Some(7),
+            structures: true,
+            dimension_type: "",
+            spawn: None,
+            base: "",
+        };
+        {
+            let mut worlds = lent::LentWorlds::new(&mut server);
+            worlds.lend();
+            for world in 0..3 {
+                let mut seen = None;
+                let found = worlds.with_world(world, &mut |w| {
+                    seen = Some(w.handle().index);
+                    status::OK
+                });
+                assert_eq!((found, seen), (status::OK, Some(world)), "{name}");
+            }
+            assert_eq!(worlds.with_world(9, &mut |_| status::OK), status::NOT_FOUND);
+
+            // Bukkit's createWorld: loaded and usable before the call returns.
+            let arena = worlds.open_world(&creator, true).unwrap();
+            assert!(dims.is_loaded(WorldId(u16::try_from(arena).unwrap())));
+            let mut spawn = None;
+            let found = worlds.with_world(arena, &mut |w| {
+                let world = w.handle();
+                spawn = WorldsRead::spawn(&*w, world).ok();
+                status::OK
+            });
+            assert_eq!(
+                (found, spawn.map(|s| s.world.index)),
+                (status::OK, Some(arena))
+            );
+            assert_eq!(worlds.open_world(&creator, true), Ok(arena));
+            let missing = WorldCreator {
+                name: "missing",
+                ..creator
+            };
+            assert_eq!(worlds.open_world(&missing, false), Err(status::NOT_FOUND));
+        }
+        // The worlds tick again after they were given back.
+        for _ in 0..2 {
+            server.step_once();
+        }
+        assert_eq!(dims.world("minecraft:arena").map(|w| w.0), Some(3));
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// #473: RCON gets the output of commands that find a player in another dimension or run
+/// there (`execute in`, `execute as ... at @s`), in both tick modes: like Vanilla, console
+/// input runs between the ticks with every level at hand.
+#[test]
+fn rcon_sees_commands_in_other_dimensions() {
+    for (name, toml) in [
+        ("rcon-sequential", ""),
+        (
+            "rcon-parallel",
+            "[performance.tick]\nparallel-dimensions = true\n",
+        ),
+    ] {
+        let (dir, mut server) = start(name, toml);
+        let rcon = |server: &mut Server, line: &str| {
+            let out = Arc::new(Mutex::new(None));
+            let sink = Arc::clone(&out);
+            server.run_rcon_command(
+                line.to_owned(),
+                "127.0.0.1:25575".to_owned(),
+                Box::new(move |text| *sink.lock().unwrap() = Some(text)),
+            );
+            let text = out.lock().unwrap().take();
+            text.unwrap_or_else(|| panic!("{name}: `{line}` answered at once"))
+        };
+        let uuid = 0x4730;
+        let _inbound = server.join_unread("Traveller", uuid, None, 2);
+        for _ in 0..3 {
+            server.step_once();
+        }
+        let tp = rcon(
+            &mut server,
+            "execute in minecraft:the_nether run tp Traveller 0 100 0",
+        );
+        assert!(tp.contains("commands.teleport.success"), "{name}: {tp}");
+        let nether = WorldId(1);
+        let deadline = Instant::now() + WAIT;
+        let mut got = String::new();
+        while Instant::now() < deadline {
+            server.step_once();
+            got = rcon(&mut server, "data get entity Traveller Pos");
+            if server.world_of(uuid) == Some(nether) && got.contains("commands.data.entity.query") {
+                break;
+            }
+        }
+        assert!(got.contains("commands.data.entity.query"), "{name}: {got}");
+        let found = rcon(
+            &mut server,
+            "execute in minecraft:the_nether if entity @a[name=Traveller,distance=0..]",
+        );
+        assert!(
+            found.contains("commands.execute.conditional.pass"),
+            "{name}: {found}"
+        );
+        let missing = rcon(
+            &mut server,
+            "execute in minecraft:overworld if entity @a[name=Traveller,distance=0..]",
+        );
+        assert!(
+            missing.contains("commands.execute.conditional.fail"),
+            "{name}: {missing}"
+        );
+        let at = rcon(
+            &mut server,
+            "execute as Traveller at @s run data get entity @s Pos",
+        );
+        assert!(at.contains("commands.data.entity.query"), "{name}: {at}");
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// #517: a console command that came in while the server started runs in the first tick, like
+/// Vanilla's console input in its first tick: `tick freeze` typed at once stops the game from the
+/// second tick on (the first already runs; it decided so when it began).
+#[test]
+fn console_input_from_the_start_runs_in_the_first_tick() {
+    let (dir, mut server) = start("startup-console", "");
+    let time = server.global.world.level.game_time();
+    server.handle().console("tick freeze".to_owned());
+    server.take_startup_messages();
+    server.tick_server();
+    assert!(server.global.ticking.tick_rate().is_frozen());
+    server.tick_server();
+    assert_eq!(
+        server.global.world.level.game_time(),
+        time + 1,
+        "only the first tick runs"
+    );
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// With the worlds ticking in parallel, another world can get to its tick before the overworld
+/// advanced the shared game time: it still runs on the advanced time, like after the overworld in
+/// Vanilla. Otherwise the stored ticks it unpacks start one tick early and a fluid tick stored
+/// with delay 0 is saved back with -1.
+#[test]
+#[allow(clippy::panic, reason = "test")]
+fn other_worlds_run_on_the_advanced_time_before_the_overworld_ticks() {
+    let (dir, mut server) = start("other-world-time", "");
+    let time = server.global.world.level.game_time();
+    let Worlds::Sequential(worlds) = &mut server.worlds else {
+        panic!("sequential worlds expected");
+    };
+    let nether = worlds[1].as_mut().expect("the Nether is loaded");
+    let mut outbox = Vec::new();
+    let mut ctx = TickContext::new(
+        nether.id(),
+        server.tick_count + 1,
+        time,
+        true,
+        server.next_tick,
+        &server.compute,
+        &server.global,
+        &server.frame,
+        &mut outbox,
+    );
+    nether.tick(&mut ctx);
+    assert_eq!(
+        server.global.world.level.game_time(),
+        time,
+        "not advanced yet"
+    );
+    assert_eq!(nether.level().game_time(), time + 1);
+    assert_eq!(nether.survival.tick_time, Some(time + 1));
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A new player placed away from the world spawn (a plugin's spawn location, the parity
+/// harness's scenario player) has its spawn chunks prepared where it will stand, not around
+/// the world spawn (`PrepareSpawnTask`): it is placed only once the chunk under it is there.
+/// Chunks prepared at the world spawn instead would go live (and run their generation's
+/// post-processing) for a player that is never there, and the player would stand above
+/// chunks that are not loaded yet.
+#[test]
+fn a_new_player_placed_elsewhere_waits_for_its_own_chunks() {
+    let (dir, mut server) = start("join-new-at", "");
+    let here = soulshale_base::ChunkPos::new(250, 250);
+    let loaded = |server: &Server| match &server.worlds {
+        Worlds::Sequential(worlds) => worlds[0]
+            .as_ref()
+            .is_some_and(|w| w.level().chunks.chunk(here).is_some()),
+        Worlds::Parallel(_) => unreachable!("sequential test server"),
+    };
+    assert!(!loaded(&server), "the player's chunk is new terrain");
+    let uuid = 0x5a7e;
+    let _inbound = server.join_new_at(
+        "Walker",
+        uuid,
+        None,
+        2,
+        ("minecraft:overworld", [4000.5, 100.0, 4000.5], [0.0, 0.0]),
+    );
+    let deadline = Instant::now() + WAIT;
+    while !server.holds_player(WorldId(0), uuid) && Instant::now() < deadline {
+        server.step_once();
+    }
+    assert!(
+        server.holds_player(WorldId(0), uuid),
+        "the player is placed"
+    );
+    assert!(loaded(&server), "placed only above its own loaded chunk");
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}

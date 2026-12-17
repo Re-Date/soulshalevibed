@@ -1,0 +1,140 @@
+# Worlds, blocks and entities
+
+[Plugin development](plugins.md) › Worlds, blocks and entities
+
+## Worlds
+
+`World` handles work from any thread: `World::all()`, `World::find("world_nether")`, `time`,
+`set_time`, `weather`, `set_weather`, `game_rule`, `set_game_rule`, `info`. `World::create`
+creates or loads an extra world with its own folder; `unload` unloads it.
+
+On the world's owner, `ctx.world(world)` reaches its blocks, entities and chunks.
+
+## Blocks
+
+```rust
+let stone = BlockState::parse("minecraft:stone")?;     // once, in load
+let w = ctx.world(world);
+if w.block(pos)? == BlockState::parse("minecraft:dirt")? {
+    w.set_block(pos, stone)?;                           // with Vanilla's updates
+}
+```
+
+- `set_block_quietly` sets a block without updating its neighbours.
+- `blocks(area)` and `set_blocks(area, states)` read and write a whole box in one call (x
+  fastest, then z, then y); positions outside loaded chunks read as `BlockState::NONE` and are
+  skipped when written. Keep boxes moderate and split large edits into slices.
+- `block_entity` and `merge_block_entity` read and change a block entity's data as SNBT.
+  Since `soulshale.blocks` 1.10 `entity_nbt_bytes` and `merge_entity_nbt_bytes` do the same with
+  binary NBT, without formatting and parsing text.
+- Since `soulshale.blocks` 1.10 block entities have persistent data as entities and items do
+  (`data`, `set_data`, `remove_data`, `data_keys`), saved in `PublicBukkitValues` as Bukkit
+  servers save it.
+- Since `soulshale.blocks` 1.10 `heights` reads one of Vanilla's four heightmaps
+  (`heightmap::WORLD_SURFACE`, `OCEAN_FLOOR`, `MOTION_BLOCKING`, `MOTION_BLOCKING_NO_LEAVES`)
+  of a loaded chunk in one call: 256 heights, the first Y above the highest matching block.
+- `biome`, `set_biome`, `light`.
+- Explosions (`explode`), ray traces (`raytrace`), the border (`border`, `set_border`) and the
+  spawn point (`spawn_point`, `set_spawn_point`).
+
+## Chunks
+
+`chunk_state`, `is_chunk_loaded`, `load_chunk` (loads or generates a chunk now),
+`set_force_loaded`. Whole chunk sections are read and written in bulk with
+`raw::chunks::read` and `write`, on the owner or queued from the plugin's own threads.
+
+### Reading chunks on other threads
+
+Work that reads many chunks (rendering, indexing, exports) belongs on the plugin's own threads,
+not on a world's owner. A capture is a cheap shared copy of a loaded chunk as it is now, or the
+saved record of one that is not loaded; it is completed into Vanilla's chunk NBT (blocks,
+biomes, block entities, heightmaps, light) on any thread:
+
+```rust
+// On one of the plugin's own threads, never inside a callback:
+let captures = world.capture_chunks(&[(0, 0), (0, 1), (1, 0)])?; // one hop to the owner
+for capture in captures {
+    let nbt = capture.nbt()?; // reads storage when needed; may run in parallel
+    // decode with any NBT library
+}
+```
+
+`World::capture_chunks` captures up to 4096 chunks per call in one task on the world's owner;
+`ctx.world(world).capture_chunk(x, z)` captures one inside a callback. A capture dropped
+unread is freed. Chunks that were never generated end with `NOT_FOUND`. The region files of a
+world lie in its folder (`World::info`), which tells which regions exist.
+
+`event::ChunksSaved` reports, once per tick and world, the chunks that were handed to storage
+with changed blocks (autosave, `/save-all`, unloading): what a map or an index needs to bring
+up to date. Without a handler the world does not track them.
+
+## Entities
+
+`ctx.entity(uuid)` on the entity's owner: `location`, `kind`, `teleport`, `set_velocity`,
+`remove`, properties (`get(prop::HEALTH)`, `set(prop::GLOWING, &Value::Bool(true))`), names,
+passengers, attributes and modifiers, effects, persistent data, equipment slots, and SNBT for
+import and export. `ctx.world(world).spawn(kind, pos, yaw, pitch, nbt)` spawns one;
+`entities_near` and `entities_in` find them.
+
+Since `soulshale.entities` 1.17 `get_many` reads several properties in one call, and
+`nbt_bytes` and `merge_nbt_bytes` read and merge an entity's data as binary NBT.
+
+Since `soulshale.worlds` 1.17 `particles` and `play_sound` show particles or play a sound to the
+players of a world in range (Vanilla's range, or a `Broadcast::range` of the plugin's) in one
+call from any thread, as Bukkit's `World.spawnParticle` and `playSound` do.
+
+Players are entities too: `ctx.player(uuid)` adds their movement state, statistics,
+advancements, inventories and menus; `Player::new(uuid)` works from any thread for messages,
+titles, sounds, particles, kicks, transfers and moves to other worlds (`move_to`).
+
+## Loot and raids
+
+`raw::loot::roll` rolls a loot table of the loaded data packs in a world: a chest-like context
+at an origin with luck, or an entity's with the looted entity and its killer; a seed makes the
+roll reproducible. The stacks are item stack handles of the plugin. `raw::raids` lists a
+world's raids (center, state, waves, bad omen level, health of the raiders), their raiders
+and heroes, and sets a raid's bad omen level.
+
+## Structure templates
+
+`raw::structures` (`soulshale.structures` 1.0) works with structure templates, the format of
+structure blocks and Vanilla's `.nbt` files, each step in one call: `load` reads template NBT
+(gzip or not), `capture` copies an area of a world (up to 512×384×512 blocks, with its
+entities on request), `find` takes one of the data packs or the world's `generated` folder,
+`store` registers one under a key (and saves it with `store_flag::SAVE`), `forget` drops it
+again. `place` puts a template into a world like a structure block does: rotation, mirror,
+integrity with a seed, a palette and the entities. Block entities placed get the template's
+data, entities a new UUID each; what stood there before is replaced without dropping its
+contents. `info` tells the size, palettes, blocks and entities, `save` the template's NBT.
+A template handle belongs to the plugin until `release`.
+
+## Maps
+
+`raw::maps` reads and changes a map by its id (scale, centre, dimension, tracking, lock),
+creates maps, reads their colours and the players their updates go to. A plugin that draws a
+map itself (Bukkit's `MapRenderer`s) sets `set_plugin_drawn`: the server then sends no
+colours of its own for that map, and the plugin sends its pixels and cursors with
+`raw::client::map_update` ([Client views](plugins-packets.md#client-views)).
+
+## Trimming chunks
+
+`raw::trim` (`soulshale.trim` 1.0) is the world storage side of removing barely visited
+chunks; the trim plugin (`plugins/soulshale-trim`) is its user. A plugin never writes region
+files: `scan_region` judges the stored chunks of a region (time players spent near them, block
+entities and entities of players, unknown or unreadable data) and gives each a fingerprint of
+its records; `places` and `poi_places` name the chunks that stay around places of players, the
+spawn and online players. `remove` takes the chunks of one region with their fingerprints:
+the server reads them again, keeps every chunk whose records changed since the scan or that
+the rules keep now, writes the others into the undo store (`trim/` in the server folder) and
+syncs it, and only then deletes, on the world's thread, those that are not loaded, have no
+player near and were not saved meanwhile. `restore` puts an undo file back where the world
+holds no chunk now; `run_create`, `runs`, `run_read`, `run_write` and `run_remove` keep a
+trim's state (`run.json`), `backup` makes a named backup, `busy` tells when ticks are slow.
+Worlds of plugin generators are refused.
+
+## AI
+
+Mobs follow goals: `ctx.entity(mob).add_goal(Goal::new(priority, flags, can_use, tick))` adds
+one that reads the mob's state each tick and answers with actions (move, look, jump, target).
+`set_target`, `navigate`, `move_to`, `attack` and `clear_goals` steer a mob directly;
+`raw::ai::spawn_npc` spawns a player-like NPC. See the example `npc`.

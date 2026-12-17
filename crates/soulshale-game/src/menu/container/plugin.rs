@@ -1,0 +1,420 @@
+//! Plugin menus (`inventories.open_menu`): menus whose container slots belong to no block, either
+//! the menu's own or those of a plugin container ([`SharedContainer`]) that the menus of all its
+//! viewers show and change together, like the `SimpleContainer` behind a plugin's inventory on
+//! Paper.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use soulshale_base::BlockPos;
+use soulshale_protocol::packets::play::clientbound::OpenScreen;
+use soulshale_protocol::packets::play::serverbound::ContainerInput;
+use soulshale_protocol::text::Component;
+use soulshale_world::entity::EntityId;
+
+use super::{
+    ContainerMenu, ContainerView, MenuKind, MenuRequest, Storage, close, open_with, slot_item,
+    with_player, with_view,
+};
+use crate::inventory::Drop;
+use crate::item::ItemStack;
+use crate::level::Level;
+use crate::menu::{ClickContext, MenuSlots};
+use crate::player::PacketSink;
+
+/// The slots of a plugin container and their version, which every change raises.
+#[derive(Debug, Default)]
+pub struct SharedItems {
+    /// The stacks by slot.
+    pub items: Vec<ItemStack>,
+    /// Raised by every change.
+    pub version: u64,
+}
+
+/// A plugin container: slots that live outside any world, shown by the plugin menus of all its
+/// viewers. A click locks it while it runs, so two viewers (also in two worlds) never take the
+/// same stack; every viewer's menu takes the change over with its next tick.
+#[derive(Debug, Default)]
+pub struct SharedContainer(Mutex<SharedItems>);
+
+impl SharedContainer {
+    /// A container of `size` empty slots.
+    pub fn new(size: usize) -> Arc<SharedContainer> {
+        Arc::new(SharedContainer(Mutex::new(SharedItems {
+            items: vec![ItemStack::EMPTY; size],
+            version: 1,
+        })))
+    }
+
+    /// Its slots, locked.
+    pub fn lock(&self) -> MutexGuard<'_, SharedItems> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The number of slots.
+    pub fn size(&self) -> usize {
+        self.lock().items.len()
+    }
+
+    /// The version of its slots.
+    pub fn version(&self) -> u64 {
+        self.lock().version
+    }
+
+    /// A copy of the stack in a slot; `None` outside the container.
+    pub fn get(&self, slot: usize) -> Option<ItemStack> {
+        self.lock().items.get(slot).cloned()
+    }
+
+    /// Puts a stack into a slot; `false` outside the container.
+    pub fn set(&self, slot: usize, stack: ItemStack) -> bool {
+        let mut items = self.lock();
+        let Some(s) = items.items.get_mut(slot) else {
+            return false;
+        };
+        *s = stack;
+        items.version += 1;
+        true
+    }
+}
+
+/// Takes the plugin container's slots over into a menu that shows one, when they changed.
+pub(super) fn pull(menu: &mut ContainerMenu) {
+    if let Some(shared) = &menu.shared {
+        let items = shared.lock();
+        if items.version != menu.shared_version {
+            menu.local.clone_from(&items.items);
+            menu.shared_version = items.version;
+        }
+    }
+}
+
+/// Runs `f` on a menu with its plugin container locked: the menu starts from the container's
+/// slots and what `f` changes goes back. `f` must not call plugins.
+fn locked<R>(view: &mut ContainerView<'_>, f: impl FnOnce(&mut ContainerView<'_>) -> R) -> R {
+    let Some(shared) = view.menu.shared.clone() else {
+        return f(view);
+    };
+    let mut items = shared.lock();
+    if items.version != view.menu.shared_version {
+        view.menu.local.clone_from(&items.items);
+    }
+    let result = f(view);
+    if view.menu.local != items.items {
+        items.items.clone_from(&view.menu.local);
+        items.version += 1;
+    }
+    view.menu.shared_version = items.version;
+    result
+}
+
+/// [`crate::menu::click`] on an open container menu; on a plugin container's menu with the
+/// container locked.
+pub fn click(
+    view: &mut ContainerView<'_>,
+    slot: i16,
+    button: i8,
+    input: ContainerInput,
+    ctx: ClickContext,
+    drops: &mut Vec<Drop>,
+) {
+    locked(view, |view| {
+        crate::menu::click(view, slot, button, input, ctx, drops);
+    });
+}
+
+/// The menu type of a plugin menu (`menu_open`) by its `minecraft:menu` name.
+pub fn plugin_kind(name: &str) -> Option<MenuKind> {
+    Some(match name {
+        "minecraft:generic_9x1" => MenuKind::Generic { rows: 1 },
+        "minecraft:generic_9x2" => MenuKind::Generic { rows: 2 },
+        "minecraft:generic_9x3" => MenuKind::Generic { rows: 3 },
+        "minecraft:generic_9x4" => MenuKind::Generic { rows: 4 },
+        "minecraft:generic_9x5" => MenuKind::Generic { rows: 5 },
+        "minecraft:generic_9x6" => MenuKind::Generic { rows: 6 },
+        "minecraft:jukebox" => MenuKind::Jukebox,
+        "minecraft:generic_3x3" => MenuKind::Dispenser,
+        "minecraft:crafter_3x3" => MenuKind::Crafter,
+        "minecraft:hopper" => MenuKind::Hopper,
+        "minecraft:shulker_box" => MenuKind::ShulkerBox,
+        // Workstations that need no block (Paper's `MenuType.create`): they work as at a block
+        // and give their inputs back when they close.
+        "minecraft:anvil" => MenuKind::Anvil,
+        "minecraft:crafting" => MenuKind::Crafting,
+        "minecraft:grindstone" => MenuKind::Grindstone,
+        "minecraft:stonecutter" => MenuKind::Stonecutter,
+        "minecraft:smithing" => MenuKind::Smithing,
+        "minecraft:loom" => MenuKind::Loom,
+        "minecraft:cartography_table" => MenuKind::CartographyTable,
+        _ => return None,
+    })
+}
+
+/// Opens a plugin menu (`menu_open`) like `ServerPlayer.openMenu`: the open menu closes, the
+/// screen opens with `title` and the contents are sent. Its container slots are the menu's own
+/// (`items`, padded or cut to the menu's size); nothing is saved and they are gone when it
+/// closes. Returns the container id; `None` when the player is not in the level.
+pub fn open_plugin(
+    level: &mut Level,
+    player: EntityId,
+    kind: MenuKind,
+    title: Component,
+    items: Vec<ItemStack>,
+) -> Option<i32> {
+    open_plugin_menu(level, player, kind, title, items, None)
+}
+
+/// Opens a plugin menu over a plugin container (as [`open_plugin`]); `None` also when the
+/// container's size is not the menu's.
+pub fn open_shared(
+    level: &mut Level,
+    player: EntityId,
+    kind: MenuKind,
+    title: Component,
+    container: &Arc<SharedContainer>,
+) -> Option<i32> {
+    let items = {
+        let items = container.lock();
+        if items.items.len() != kind.container_slots() {
+            return None;
+        }
+        items.items.clone()
+    };
+    open_plugin_menu(level, player, kind, title, items, Some(container))
+}
+
+fn open_plugin_menu(
+    level: &mut Level,
+    player: EntityId,
+    kind: MenuKind,
+    title: Component,
+    mut items: Vec<ItemStack>,
+    shared: Option<&Arc<SharedContainer>>,
+) -> Option<i32> {
+    items.resize(kind.container_slots(), ItemStack::EMPTY);
+    let request = MenuRequest {
+        player: Some(player),
+        menu: kind,
+        storage: Storage::Local,
+        title,
+        pos: BlockPos::default(),
+        block: soulshale_data::block::ids::AIR,
+    };
+    with_player(level, player, |inv, level, who, _, drops, sink| {
+        open_with(inv, level, request, who, drops, sink, Some(items));
+        let menu = inv.container.as_mut().filter(|m| m.plugin)?;
+        if let Some(shared) = shared {
+            menu.shared = Some(Arc::clone(shared));
+            pull(menu);
+        }
+        Some(menu.state.container_id)
+    })
+    .flatten()
+}
+
+/// Opens a workstation menu (the plugin workstations of [`plugin_kind`] and the enchanting
+/// table) as the block at `pos` opens it (Bukkit's `openAnvil(location)` and the like): it
+/// works as that block's menu and closes when the block is gone or the player walks away
+/// (`stillValid`). Returns the container id; `None` when it did not open (no workstation, the
+/// player is not in the level or a plugin cancelled the opening).
+pub fn open_bound(
+    level: &mut Level,
+    player: EntityId,
+    kind: MenuKind,
+    title: Component,
+    pos: BlockPos,
+) -> Option<i32> {
+    if !(kind.is_workstation() || kind == MenuKind::Crafting) {
+        return None;
+    }
+    let request = MenuRequest {
+        player: Some(player),
+        menu: kind,
+        storage: Storage::Local,
+        title,
+        pos,
+        block: level.block(pos).block(),
+    };
+    with_player(level, player, |inv, level, who, _, drops, sink| {
+        open_with(inv, level, request, who, drops, sink, None);
+        let menu = inv.container.as_ref()?;
+        (menu.kind == kind && menu.pos == pos).then_some(menu.state.container_id)
+    })
+    .flatten()
+}
+
+/// Opens a plugin's merchant menu over `offers` (Bukkit's `openMerchant` of a merchant of
+/// `Server.createMerchant`): trades work as Vanilla's and count the offers' uses, without
+/// levels or experience of a villager. Returns the container id as [`open_plugin`].
+pub fn open_merchant(
+    level: &mut Level,
+    player: EntityId,
+    title: Component,
+    offers: crate::trading::MerchantOffers,
+) -> Option<i32> {
+    let id = open_plugin(level, player, MenuKind::Merchant, title, Vec::new())?;
+    with_player(level, player, |inv, _, _, _, _, _| {
+        let menu = inv
+            .container
+            .as_mut()
+            .filter(|m| m.kind == MenuKind::Merchant)?;
+        menu.merchant.own = Some(Box::new(offers));
+        menu.merchant.send_offers = true;
+        Some(id)
+    })
+    .flatten()
+}
+
+/// Replaces the offers of the player's open plugin merchant menu: it makes its result again
+/// and sends them. `None` without one.
+pub fn set_own_offers(
+    level: &mut Level,
+    player: EntityId,
+    offers: crate::trading::MerchantOffers,
+) -> Option<()> {
+    with_player(level, player, |inv, _, _, _, _, _| {
+        let menu = inv
+            .container
+            .as_mut()
+            .filter(|m| m.kind == MenuKind::Merchant && m.merchant.own.is_some())?;
+        menu.merchant.own = Some(Box::new(offers));
+        crate::menu::merchant::offers_replaced(menu);
+        Some(())
+    })
+    .flatten()
+}
+
+/// The offers of the player's open plugin merchant menu with their uses; `None` without one.
+pub fn own_offers(level: &Level, player: EntityId) -> Option<crate::trading::MerchantOffers> {
+    let menu = super::open_container(level, player)?;
+    menu.merchant.own.as_deref().cloned()
+}
+
+/// Runs `f` on the slots of a player's open menu (its inventory menu when no container is
+/// open) with its packet sink. `None` when the player is not in the level.
+pub fn with_open_menu<R>(
+    level: &mut Level,
+    player: EntityId,
+    f: impl FnOnce(&mut dyn MenuSlots, &dyn PacketSink) -> R,
+) -> Option<R> {
+    with_player(level, player, |inv, level, _, pos, _, sink| {
+        if inv.container.is_some() {
+            with_view(inv, level, pos, None, None, |view| {
+                locked(view, |view| f(view, sink))
+            })
+        } else {
+            Some(f(inv, sink))
+        }
+    })
+    .flatten()
+}
+
+/// `CRAFT_PREPARE` of the crafting result a plugin's change to the grid of the player's open
+/// menu computed (its 2 × 2 grid without a container), at once as `slotsChanged` does.
+pub fn craft_prepare_now(
+    level: &mut Level,
+    player: EntityId,
+    hooks: &dyn crate::hooks::GameHooks,
+    uuid: u128,
+) {
+    // The result goes out with it, so the player's tick does not ask the plugins again.
+    with_player(level, player, |inv, level, _, pos, _, sink| {
+        if inv.container.is_some() {
+            // The crafting table's handlers ran when the plugin's change computed the result.
+            with_view(inv, level, pos, None, None, |view| {
+                if view.menu.kind == MenuKind::Crafting && !view.menu.plugin {
+                    view.flush_result_updates(sink);
+                }
+            });
+        } else {
+            inv.craft_prepare_event(hooks, uuid);
+            inv.flush_result_updates(sink);
+        }
+    });
+}
+
+/// The stack in a slot of a player's open menu (its inventory menu when no container is
+/// open); `None` when the player is not in the level or the menu has no such slot.
+pub fn open_menu_item(level: &Level, player: EntityId, slot: usize) -> Option<ItemStack> {
+    let inv = &level.entities.player(player)?.inventory;
+    match inv.container.as_deref() {
+        Some(menu) if slot < menu.kind.container_slots() && menu.shared.is_some() => {
+            menu.shared.as_ref().and_then(|s| s.get(slot))
+        }
+        Some(menu) => (slot < menu.slot_count()).then(|| slot_item(menu, inv, level, slot).clone()),
+        None => (slot < inv.slot_count()).then(|| MenuSlots::item(inv, slot).clone()),
+    }
+}
+
+/// The number of slots of a player's open menu (its inventory menu when no container is
+/// open); `None` when the player is not in the level.
+pub fn open_menu_size(level: &Level, player: EntityId) -> Option<usize> {
+    let inv = &level.entities.player(player)?.inventory;
+    Some(match inv.container.as_deref() {
+        Some(menu) => menu.slot_count(),
+        None => inv.slot_count(),
+    })
+}
+
+/// `ServerPlayer.closeContainer`: the server closes a player's open container menu and tells
+/// the client. Returns whether the player is in the level.
+pub fn close_for(level: &mut Level, player: EntityId) -> bool {
+    with_player(level, player, |inv, level, who, _, drops, sink| {
+        close(inv, level, who, drops, Some(sink));
+    })
+    .is_some()
+}
+
+/// `ServerPlayer.closeContainer` as a plugin calls it: the open container menu closes, or with
+/// none the player's own inventory menu (`InventoryMenu.removed`: the carried stack and the
+/// crafting grid go back). Returns whether the player is in the level.
+pub fn close_any_for(level: &mut Level, player: EntityId) -> bool {
+    with_player(level, player, |inv, level, who, _, drops, sink| {
+        if inv.container.is_some() {
+            close(inv, level, who, drops, Some(sink));
+            return;
+        }
+        sink.send(
+            &soulshale_protocol::packets::play::clientbound::ContainerCloseClientbound {
+                container_id: 0,
+            },
+        );
+        inv.close(who.infinite, drops);
+    })
+    .is_some()
+}
+
+/// `InventoryView.setTitle` (Paper's `sendInventoryTitleChange`): the open container menu's
+/// screen opens again with `title` under the same container id and its contents are sent.
+/// `None` when the player is not in the level or has no container open.
+pub fn set_title(level: &mut Level, player: EntityId, title: Component) -> Option<()> {
+    with_player(level, player, |inv, level, _, pos, _, sink| {
+        let menu = inv.container.as_deref()?;
+        if matches!(menu.storage, Storage::Mount(_)) {
+            return None;
+        }
+        sink.send(&OpenScreen {
+            container_id: menu.state.container_id,
+            menu: menu.kind.type_id(),
+            title,
+        });
+        with_view(inv, level, pos, None, None, |view| {
+            crate::menu::send_all(view, sink);
+        })
+    })
+    .flatten()
+}
+
+/// The stack on a player's cursor (its open menu's carried stack); `None` when the player is
+/// not in the level.
+pub fn cursor(level: &Level, player: EntityId) -> Option<ItemStack> {
+    Some(level.entities.player(player)?.inventory.carried().clone())
+}
+
+/// `HumanEntity.setItemOnCursor`: the open menu's carried stack, sent at once
+/// (`broadcastCarriedItem`). `None` when the player is not in the level.
+pub fn set_cursor(level: &mut Level, player: EntityId, stack: ItemStack) -> Option<()> {
+    with_open_menu(level, player, |slots, sink| {
+        slots.state().carried = stack;
+        crate::menu::broadcast_changes(slots, sink);
+    })
+}

@@ -1,0 +1,612 @@
+//! A player's actions on entities: attacks, interactions, reach checks and picking.
+
+#[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
+use super::*;
+use soulshale_world::entity::Rotation;
+
+/// One attack, interaction, entity item use, spectate or pick of a player
+/// (`handleAttack`, `handleInteract`, `handleUseItem`, ...), as [`WorldMobs::player_actions`]
+/// runs it. The scenario harness drives its packet-level players through it too. The
+/// `projectile_spawned` effects of the arrows it shot follow.
+pub fn player_entity_action(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut soulshale_game::survival::player::Env<'_>,
+    cx: &mut MobContext,
+    network_ids: &Arc<soulshale_world::entity::NetworkIds>,
+    player: EntityId,
+    action: EntityAction,
+) {
+    // A queued item use acts on the hands as they were when its packet came.
+    with_held(ents, player, action.held(), |ents| {
+        entity_action(level, ents, env, cx, network_ids, player, action);
+    });
+    soulshale_game::mob::projectile::run_projectile_spawned(level, ents, env, cx);
+}
+
+/// Runs `f` with the hands of `held` (its hotbar slot selected, a later swap with the
+/// offhand undone): a use queued for the world acts on the stacks the client used, even after
+/// a later hotbar change or hand swap of the tick. The undone swap is redone after `f`, on
+/// whatever `f` left in the two slots.
+fn with_held<R>(
+    ents: &mut Entities,
+    player: EntityId,
+    held: Option<soulshale_game::player::HeldAt>,
+    f: impl FnOnce(&mut Entities) -> R,
+) -> R {
+    let Some(held) = held else {
+        return f(ents);
+    };
+    let swap = |ents: &mut Entities| {
+        if let (Some(slot), Some(p)) = (held.swapped, ents.player_mut(player)) {
+            let inv = &mut p.inventory;
+            if let Some(main) = inv.items.get_mut(slot) {
+                std::mem::swap(main, &mut inv.offhand);
+            }
+        }
+    };
+    let selected = |ents: &mut Entities, to: usize| {
+        ents.player_mut(player)
+            .map(|p| std::mem::replace(&mut p.inventory.selected, to))
+    };
+    swap(ents);
+    let before = selected(ents, held.slot);
+    let r = f(ents);
+    if let Some(b) = before {
+        selected(ents, b);
+    }
+    swap(ents);
+    r
+}
+
+fn entity_action(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut soulshale_game::survival::player::Env<'_>,
+    cx: &mut MobContext,
+    network_ids: &Arc<soulshale_world::entity::NetworkIds>,
+    player: EntityId,
+    action: EntityAction,
+) {
+    let usable = ents
+        .player(player)
+        .is_some_and(|p| p.game_mode != GameMode::Spectator && !p.survival.is_dead_or_dying());
+    unknown_entity_event(env.hooks, ents, player, &action);
+    match action {
+        EntityAction::Attack {
+            entity: network_id,
+            pose,
+        } => {
+            if !usable {
+                return;
+            }
+            attack(level, ents, env, cx, player, network_id, &pose);
+        }
+        EntityAction::Interact {
+            entity,
+            hand,
+            sneaking,
+            location,
+        } => {
+            interact(
+                level,
+                ents,
+                env,
+                cx,
+                player,
+                (entity, hand, sneaking, location),
+            );
+        }
+        EntityAction::HitBlock(pos, state) => {
+            if !usable {
+                return;
+            }
+            hit_block(level, ents, env, cx, player, pos, state);
+        }
+        EntityAction::Punch => {
+            // `handlePunch`: `resetAttackStrengthTicker` (also for spectators).
+            if let Some(p) = ents.player_mut(player) {
+                p.survival.attack_ticker = 0;
+            }
+        }
+        EntityAction::UseItem {
+            hand,
+            known_movement,
+            pos,
+            rot,
+            ..
+        } => {
+            if usable {
+                // Thrown projectiles start where the packet came.
+                as_at_packet(ents, player, (known_movement, pos, rot), |ents| {
+                    item_use::use_item(level, ents, env, cx, network_ids, player, hand);
+                });
+            }
+        }
+        EntityAction::UseItemOn {
+            hand,
+            pos,
+            face,
+            location,
+            op,
+            ..
+        } => {
+            if usable {
+                item_use::use_item_on(
+                    level,
+                    ents,
+                    env,
+                    network_ids,
+                    player,
+                    hand,
+                    pos,
+                    face,
+                    location,
+                    op,
+                );
+            }
+        }
+        EntityAction::StartUsing(hand, _) => {
+            if usable {
+                using::start(ents, env, network_ids, player, hand);
+            }
+        }
+        EntityAction::BindToFence(pos) => {
+            if usable {
+                tame::bind_player_mobs(ents, Some(level), env, network_ids, player, pos);
+            }
+        }
+        EntityAction::StartFallFlying => {
+            if usable {
+                soulshale_game::elytra::start_fall_flying(ents, Some(level), player);
+            }
+        }
+        EntityAction::Stab => {
+            if usable {
+                soulshale_game::spear::player_stab(level, ents, env, cx, player);
+            }
+        }
+        EntityAction::StopUsing { main_hand_only } => {
+            let using = ents.player(player).and_then(|p| p.survival.using_item);
+            if let Some(u) = using
+                && (!main_hand_only
+                    || u.hand == soulshale_protocol::packets::play::serverbound::Hand::MainHand)
+            {
+                let stack = soulshale_game::item::ItemStack::new(u.item, 1);
+                using::stop(ents, env, player, &stack);
+            }
+        }
+        EntityAction::ReleaseUseItem {
+            known_movement,
+            pos,
+            rot,
+            ..
+        } => {
+            // A bow shoots from where the packet came.
+            as_at_packet(ents, player, (known_movement, pos, rot), |ents| {
+                using::release(ents, env, network_ids, player);
+            });
+        }
+        EntityAction::Spectate(network_id) => {
+            if let Some(target) = in_reach_bordered(level, ents, player, network_id) {
+                crate::spectator::spectate(ents, &level.border, env.hooks, player, target);
+            }
+        }
+        EntityAction::PickItem {
+            entity,
+            include_data,
+        } => {
+            pick_item_from_entity(env.hooks, ents, player, (entity, include_data));
+        }
+        EntityAction::OpenVehicleInventory => {
+            // `openCustomInventoryScreen` of a chest boat or mount the player
+            // rides.
+            if let Some(v) = ents.vehicle_of(player) {
+                if ents.boat(v).is_some_and(|b| b.kind.chest) {
+                    minecart::open_container(ents, env, cx, player, v);
+                } else if let Some(request) = soulshale_game::menu::mount::request(ents, v, player)
+                {
+                    cx.menus.push(request);
+                }
+            }
+        }
+    }
+}
+
+/// `handleAttack` of `player` on the entity (or dragon part) `network_id`.
+fn attack(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut soulshale_game::survival::player::Env<'_>,
+    cx: &mut MobContext,
+    player: EntityId,
+    network_id: i32,
+    pose: &soulshale_game::player::AttackPose,
+) {
+    // `handleAttack` runs when the packet arrives: the attacker as it was then.
+    soulshale_game::mob::attack::with_attack_pose(ents, player, pose, |ents| {
+        let Some(target) = attack_target(level, ents, player, network_id) else {
+            return;
+        };
+        if player_entity_event(env.hooks, ents, player, target, None) {
+            return;
+        }
+        // The part the player hit takes the damage (`EnderDragon.hurt(part)`).
+        if let Some(i) = dragon::part_of(ents, target, network_id)
+            && let Some(s) = ents.mob_mut(target).and_then(|m| m.boss.dragon_mut())
+        {
+            s.hit_part = Some(i);
+        }
+        item_use::attack_entity(level, ents, env, cx, player, target);
+    });
+}
+
+/// `handleInteract` of `player` on the entity `entity` with `hand`, sneaking or not, at
+/// `location` on it.
+fn interact(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut soulshale_game::survival::player::Env<'_>,
+    cx: &mut MobContext,
+    player: EntityId,
+    (entity, hand, sneaking, location): (
+        i32,
+        soulshale_protocol::packets::play::serverbound::Hand,
+        bool,
+        Vec3,
+    ),
+) {
+    let Some(target) = in_reach_bordered(level, ents, player, entity) else {
+        return;
+    };
+    if player_entity_event(env.hooks, ents, player, target, Some((hand, location))) {
+        return;
+    }
+    // `handleInteract`: the stack before the interaction for
+    // `player_interacted_with_entity`.
+    let interacted = TriggerKind::PLAYER_INTERACTED_WITH_ENTITY;
+    let used = view::listens(ents, player, interacted).then(|| animal::held(ents, player, hand));
+    // The target as it was, for a target the interaction removes (a bucketed fish
+    // still matches: Vanilla passes the removed entity object).
+    let before = used
+        .is_some()
+        .then(|| view::snapshot(ents, target))
+        .flatten();
+    // `Player.interactOn`: a spectator only opens menus.
+    let spectator = ents
+        .player(player)
+        .is_none_or(|p| p.game_mode == GameMode::Spectator);
+    let knot = ents
+        .store
+        .get(target)
+        .is_some_and(|e| e.kind() == ids::LEASH_KNOT);
+    let r = if spectator && (knot || ents.decor(target).is_some()) {
+        animal::Interaction::Pass
+    } else if knot {
+        tame::knot_interact(ents, env, &mut cx.discarded, player, target, hand, sneaking)
+    } else if ents.decor(target).is_some() {
+        soulshale_game::decoration::interact(level, ents, env, cx, player, target, hand, sneaking)
+    } else if ents
+        .mob(target)
+        .is_some_and(|m| m.kind == soulshale_game::mob::Kind::ArmorStand && m.is_alive())
+        && let r @ (animal::Interaction::Success | animal::Interaction::Consume) =
+            soulshale_game::decoration::stand::interact(ents, env, player, target, hand, location)
+    {
+        r
+    } else {
+        animal::interact_on(level, ents, env, cx, player, target, hand, sneaking)
+    };
+    if r.consumes()
+        && let Some(used) = used
+    {
+        view::fire(ents, player, interacted, |ents| {
+            Event::EntityItem(interacted, view::snapshot(ents, target).or(before), used)
+        });
+    }
+    if r == animal::Interaction::Success
+        && let Some(p) = ents.player_mut(player)
+    {
+        // `swingAndResetAttackStrength`.
+        p.survival.attack_ticker = 0;
+    }
+}
+
+/// The enchantment effects of the weapon of `player` hitting the block `state` at `pos`.
+fn hit_block(
+    level: &Level,
+    ents: &mut Entities,
+    env: &mut soulshale_game::survival::player::Env<'_>,
+    cx: &mut MobContext,
+    player: EntityId,
+    pos: BlockPos,
+    state: soulshale_data::block::BlockState,
+) {
+    // `EnchantmentHelper.onHitBlock(level, mainHand, player, player, MAINHAND,
+    // atCenterOf(pos), state)`.
+    let Some(weapon) = ents
+        .player(player)
+        .map(|p| p.inventory.selected_item().clone())
+    else {
+        return;
+    };
+    soulshale_game::mob::attack::hit_block_effects(
+        level,
+        ents,
+        env,
+        cx,
+        &weapon,
+        player,
+        Some(player),
+        Some(soulshale_game::item::EquipmentSlot::MainHand),
+        pos,
+        state,
+        Vec3::new(
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y) + 0.5,
+            f64::from(pos.z) + 0.5,
+        ),
+    );
+}
+
+/// The entity (or dragon part) with `network_id` other than `player` and its box: a dragon
+/// part (`getEntityOrPart`) is reached by its own box; the hit goes to the dragon.
+fn entity_or_part(ents: &Entities, player: EntityId, network_id: i32) -> Option<(EntityId, Aabb)> {
+    let target = ents.by_network_id(network_id)?;
+    if target == player {
+        return None;
+    }
+    let te = ents.store.get(target)?;
+    let target_box = match dragon::part_of(ents, target, network_id) {
+        Some(i) => ents
+            .mob(target)
+            .and_then(|m| m.boss.dragon())
+            .map_or(te.aabb(), |s| s.part_box(i)),
+        None => te.aabb(),
+    };
+    Some((target, target_box))
+}
+
+/// `getEyePosition` of a player.
+fn eye_of(ents: &Entities, player: EntityId) -> Option<Vec3> {
+    let pe = ents.store.get(player)?;
+    Some(Vec3::new(
+        pe.pos().x,
+        pe.pos().y + f64::from(pe.kind().info().eye_height) * f64::from(pe.dims().height / 1.8),
+        pe.pos().z,
+    ))
+}
+
+/// The player's `entityInteractionRange()`.
+fn entity_range(ents: &Entities, player: EntityId) -> f64 {
+    ents.player(player).map_or(3.0, |p| {
+        soulshale_game::player::play::interaction_ranges(&p.inventory, p.game_mode).1
+    })
+}
+
+/// `level.getWorldBorder().isWithinBounds(target.blockPosition())`.
+fn in_border(level: &Level, ents: &Entities, target: EntityId) -> bool {
+    ents.store.get(target).is_some_and(|e| {
+        let p = BlockPos::containing(e.pos().x, e.pos().y, e.pos().z);
+        level
+            .border
+            .is_within_bounds(f64::from(p.x), f64::from(p.z))
+    })
+}
+
+/// The entity with `network_id` if `player` can reach it (`isWithinEntityInteractionRange`
+/// with a buffer of 3: the entity interaction range plus 3 from the eyes to its box).
+fn in_reach(ents: &Entities, player: EntityId, network_id: i32) -> Option<EntityId> {
+    let (target, target_box) = entity_or_part(ents, player, network_id)?;
+    let max = entity_range(ents, player) + 3.0;
+    (distance_sqr_to_box(&target_box, eye_of(ents, player)?) < max * max).then_some(target)
+}
+
+/// [`in_reach`] inside the world border (`handleInteract`, `handleSpectatorAction`).
+fn in_reach_bordered(
+    level: &Level,
+    ents: &Entities,
+    player: EntityId,
+    network_id: i32,
+) -> Option<EntityId> {
+    in_reach(ents, player, network_id).filter(|&t| in_border(level, ents, t))
+}
+
+/// `handleAttack`'s checks: the target is inside the world border and within the main hand's
+/// `attack_range` (`isWithinAttackRange(mainHand, box, 3)`), the main hand holds no
+/// `piercing_weapon` and its `minimum_attack_charge` is reached (`cannotAttackWithItem(5)`);
+/// the player itself, items, experience orbs and arrows that cannot be attacked are refused.
+fn attack_target(
+    level: &Level,
+    ents: &Entities,
+    player: EntityId,
+    network_id: i32,
+) -> Option<EntityId> {
+    let (target, target_box) = entity_or_part(ents, player, network_id)?;
+    if target == player || !in_border(level, ents, target) {
+        return None;
+    }
+    let p = ents.player(player)?;
+    let main_hand = p.inventory.selected_item();
+    let range = soulshale_game::spear::attack_range(
+        main_hand,
+        // `AttackRange.defaultFor`: the entity interaction range.
+        entity_range(ents, player) as f32,
+    );
+    let creative = p.game_mode == GameMode::Creative;
+    let (min, max) = if creative {
+        (range.min_creative_reach, range.max_creative_reach)
+    } else {
+        (range.min_reach, range.max_reach)
+    };
+    let distance = distance_sqr_to_box(&target_box, eye_of(ents, player)?).sqrt();
+    let margin = f64::from(range.hitbox_margin);
+    if distance < f64::from(min) - margin - 3.0 || distance > f64::from(max) + margin + 3.0 {
+        return None;
+    }
+    if soulshale_game::spear::piercing_weapon(main_hand).is_some() {
+        return None;
+    }
+    let kind = ents.store.get(target)?.kind();
+    if [
+        ids::ITEM,
+        ids::EXPERIENCE_ORB,
+        ids::ARROW,
+        ids::SPECTRAL_ARROW,
+        ids::TRIDENT,
+    ]
+    .contains(&kind)
+    {
+        return None;
+    }
+    // `cannotAttackWithItem(mainHand, 5)`.
+    let required = soulshale_game::spear::minimum_attack_charge(main_hand);
+    let optimistic = (p.survival.attack_ticker as f32 + 5.0)
+        / soulshale_game::mob::attack::attack_strength_delay(ents, player);
+    if required > 0.0 && optimistic < required {
+        return None;
+    }
+    Some(target)
+}
+
+/// `Entity.getPickResult`: a mob's spawn egg, or the item of a vehicle or decoration.
+fn pick_result(ents: &Entities, target: EntityId) -> Option<ItemStack> {
+    use soulshale_data::registry::ITEM;
+    let kind = ents.store.get(target)?.kind();
+    if kind == soulshale_data::entity::ids::PLAYER {
+        return None;
+    }
+    if ents.decor(target).is_some() {
+        return soulshale_game::decoration::pick_result(ents, target);
+    }
+    let name = kind.name();
+    let item = match name.strip_prefix("minecraft:").unwrap_or(name) {
+        "end_crystal" => "minecraft:end_crystal".to_owned(),
+        "leash_knot" => "minecraft:lead".to_owned(),
+        "painting" => "minecraft:painting".to_owned(),
+        "armor_stand" => "minecraft:armor_stand".to_owned(),
+        "spawner_minecart" => "minecraft:minecart".to_owned(),
+        "item_frame" | "glow_item_frame" => name.to_owned(),
+        other => {
+            let egg = format!("minecraft:{other}_spawn_egg");
+            if ITEM.id(&egg).is_some() {
+                egg
+            } else if other.ends_with("minecart")
+                || other.ends_with("boat")
+                || other.ends_with("raft")
+            {
+                name.to_owned()
+            } else {
+                return None;
+            }
+        }
+    };
+    ITEM.id(&item).map(|id| ItemStack::new(id, 1))
+}
+
+/// `handlePickItemFromEntity` + `tryPickItem`: the entity's item goes to the hotbar.
+fn pick_item_from_entity(
+    hooks: &dyn soulshale_game::hooks::GameHooks,
+    ents: &mut Entities,
+    player: EntityId,
+    (network_id, include_data): (i32, bool),
+) {
+    let Some(target) = in_reach(ents, player, network_id) else {
+        return;
+    };
+    let Some(stack) = pick_result(ents, target) else {
+        return;
+    };
+    let (Some(uuid), Some(picked)) = (
+        ents.store.get(player).map(|e| e.uuid()),
+        ents.store
+            .get(target)
+            .map(|t| soulshale_game::player::Picked::Entity(t.uuid(), t.kind())),
+    ) else {
+        return;
+    };
+    let Some(slots) = ents.player(player).map(|p| p.inventory.pick_slots(&stack)) else {
+        return;
+    };
+    let Some((target_slot, source)) = soulshale_game::player::pick_event(
+        hooks,
+        soulshale_game::hooks::HookWorld::entities(ents),
+        uuid,
+        picked,
+        &stack,
+        include_data,
+        slots,
+    ) else {
+        return;
+    };
+    let Some(p) = ents.player_mut(player) else {
+        return;
+    };
+    let infinite = p.game_mode == GameMode::Creative;
+    p.inventory
+        .pick_item_at(stack, infinite, target_slot, source);
+    let slot = i32::try_from(p.inventory.selected).unwrap_or(0);
+    let sink = Arc::clone(&p.connection.sink);
+    sink.send(&soulshale_protocol::packets::play::clientbound::SetHeldSlot { slot });
+    p.inventory.broadcast_changes(sink.as_ref());
+}
+
+/// The player's position and rotation now, and moves it to those of a packet's time.
+/// Runs `f` with the player's known movement, position and rotation of a packet's time, then
+/// puts back the later ones of the tick.
+fn as_at_packet(
+    ents: &mut Entities,
+    player: EntityId,
+    (known_movement, pos, rot): (Vec3, Vec3, (f32, f32)),
+    f: impl FnOnce(&mut Entities),
+) {
+    let known = ents
+        .player_mut(player)
+        .map(|p| std::mem::replace(&mut p.connection.movement.known_movement, known_movement));
+    let later = at_packet_time(ents, player, pos, rot);
+    f(ents);
+    if let (Some(k), Some(p)) = (known, ents.player_mut(player)) {
+        p.connection.movement.known_movement = k;
+    }
+    if let Some(later) = later {
+        back_to_later(ents, player, (pos, rot), later);
+    }
+}
+
+fn at_packet_time(
+    ents: &mut Entities,
+    player: EntityId,
+    pos: Vec3,
+    (y_rot, x_rot): (f32, f32),
+) -> Option<(Vec3, Rotation)> {
+    let mut e = ents.store.get_mut(player)?;
+    let later = (e.as_ref().pos(), e.as_ref().rot());
+    if later.0 != pos {
+        e.set_pos(pos);
+    }
+    e.set_rot(Rotation {
+        y_rot,
+        x_rot,
+        ..later.1
+    });
+    Some(later)
+}
+
+/// Puts the player back to the later position and rotation of the tick, unless using the
+/// item moved or turned it.
+fn back_to_later(
+    ents: &mut Entities,
+    player: EntityId,
+    (pos, (y_rot, x_rot)): (Vec3, (f32, f32)),
+    (later_pos, later_rot): (Vec3, Rotation),
+) {
+    let Some(mut e) = ents.store.get_mut(player) else {
+        return;
+    };
+    let (now_pos, now_rot) = (e.as_ref().pos(), e.as_ref().rot());
+    if now_pos == pos && now_pos != later_pos {
+        e.set_pos(later_pos);
+    }
+    if now_rot.y_rot == y_rot && now_rot.x_rot == x_rot {
+        e.set_rot(later_rot);
+    }
+}
