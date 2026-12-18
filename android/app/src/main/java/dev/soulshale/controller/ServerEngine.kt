@@ -167,6 +167,26 @@ object ServerEngine {
             pb.redirectErrorStream(true)
             val env = pb.environment()
             env["SOULSHALE_ADMIN__CONTROL_SOCKET"] = socketFile.absolutePath
+            env["SOULSHALE_NATIVE_LIB_DIR"] = app.applicationInfo.nativeLibraryDir
+            try {
+                val jre = AndroidRuntime.prepare(app, rootDir)
+                env["JAVA_HOME"] = jre.absolutePath
+                // AndroidRuntime puts a real libjvm.so in <jre>/lib/server so HotSpot derives
+                // java.home from it; name the runtime and its native libraries explicitly too.
+                val jrePath = jre.absolutePath
+                val jvmOptions = listOf(
+                    "-Djava.home=$jrePath",
+                    "-Dsun.boot.library.path=$jrePath/lib",
+                    "-Djava.library.path=$jrePath/lib",
+                    "-Djava.io.tmpdir=${app.cacheDir.absolutePath}",
+                    "-Duser.home=${app.filesDir.absolutePath}",
+                ).joinToString(" ")
+                val existing = env["OPENBUKKIT_JVM_OPTIONS"]
+                env["OPENBUKKIT_JVM_OPTIONS"] =
+                    if (existing.isNullOrBlank()) jvmOptions else "$existing $jvmOptions"
+            } catch (e: Exception) {
+                appendLog("[app] Java/Open Bukkit Layer not prepared: ${e.message}")
+            }
             if (env["SOULSHALE_LOG"].isNullOrBlank()) env["SOULSHALE_LOG"] = "info"
 
             try {

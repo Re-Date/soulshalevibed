@@ -1,0 +1,13 @@
+# The package description the server reads before it loads the library.
+id = "openbukkit"
+name = "Open Bukkit Layer"
+version = "0.1.37"
+# Plugin API (ABI) version the library needs.
+api = "1.0"
+# Base name of the library: libopenbukkit_jvm.so
+library = "openbukkit_jvm"
+# Oldest Java feature release the layer runs on, and the one it is compiled for. The only place
+# it is written: the build and hosts that install a Java runtime for the layer read it from here.
+java = 25
+# Bukkit plugins expect one main thread: every call into the layer is serialized.
+threading = "serialized"

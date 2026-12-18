@@ -191,9 +191,9 @@ fn new_builder(dir: &Path, host: &soulshale_server::Host, safe_mode: bool) -> Se
     builder
 }
 
-/// Android defaults for an embedded server: no updates, no plugin runtimes, no sleep mode.
-/// Keys the operator set in `soulshale.toml` stay as they are; the start disables sleep and
-/// plugins on Android regardless.
+/// Android defaults for an embedded server: no update checks, no downloads of the Open Bukkit
+/// Layer or its Java runtime, no sleep mode (the app ships both itself). Keys the operator set
+/// in `soulshale.toml` stay as they are; the start disables sleep on Android regardless.
 #[cfg(target_os = "android")]
 fn android_defaults(config: &mut soulshale_config::Config) {
     use soulshale_config::toml::Value;
@@ -214,7 +214,6 @@ fn android_defaults(config: &mut soulshale_config::Config) {
     adapt(config, "updates.auto-update", |_| {
         Some(Value::Boolean(false))
     });
-    adapt(config, "plugins.enabled", |_| Some(Value::Boolean(false)));
     adapt(config, "plugins.openbukkit.auto-setup", |_| {
         Some(Value::Boolean(false))
     });
@@ -266,7 +265,7 @@ fn run(
     // `soulshale-gnu`. In this order the process that logs is the one that decided.
     let baseline = cpu::dispatch(update_note.as_deref());
     let runtime = runtime::dispatch(&dir, &version(), update_note.as_deref());
-    let plugins = !cfg!(target_os = "android") && runtime.plugins();
+    let plugins = runtime.plugins();
     let host = runtime::host();
     let program = host.program.clone();
     #[cfg(unix)]

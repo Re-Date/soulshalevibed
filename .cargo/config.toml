@@ -4,3 +4,18 @@ xtask = "run --quiet --package xtask --"
 # tokio's sockets on WASI (accepting on the listener the host opened) are behind its unstable cfg.
 [target.wasm32-wasip1-threads]
 rustflags = ["--cfg", "tokio_unstable"]
+
+# Android 15+ uses 16 KiB pages; keep page size small enough for the NDK linker.
+[target.aarch64-linux-android]
+linker = "rust-lld"
+rustflags = [
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+]
+
+[target.x86_64-linux-android]
+linker = "rust-lld"
+rustflags = [
+    "-C", "link-arg=-fuse-ld=lld",
+    "-C", "link-arg=-Wl,-z,max-page-size=16384",
+]
