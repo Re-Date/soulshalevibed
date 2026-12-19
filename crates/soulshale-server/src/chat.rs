@@ -59,6 +59,10 @@ pub(crate) fn handle_requests(
                     level, global, frame, id, world, uuid, &command,
                 ) {
                     result
+                } else if let Some(result) = crate::skins::handle_player_command(
+                    level, global, frame, id, world, uuid, &command,
+                ) {
+                    result
                 } else {
                     crate::commands::run_player_command(
                         level,

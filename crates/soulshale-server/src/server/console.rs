@@ -13,6 +13,10 @@ impl Server {
     /// A console command: `soulshale plugin reload <id>` here, everything else (also
     /// `soulshale reload config`) through the command tree on the overworld.
     pub(crate) fn run_console_command(&mut self, line: &str) {
+        if let Some(message) = crate::skins::run_console_command(&self.frame, &self.global, line) {
+            log::info!("{message}");
+            return;
+        }
         if let Some(message) = self.run_authme_command(line) {
             log::info!("{message}");
             return;
@@ -47,6 +51,12 @@ impl Server {
         out: crate::commands::RconOutput,
         reply: RconReply,
     ) {
+        if let Some(message) = crate::skins::run_console_command(&self.frame, &self.global, &line)
+        {
+            out.push_message(&*self.frame, &Component::text(message));
+            reply(out.answer());
+            return;
+        }
         if let Some(message) = self.run_authme_command(&line) {
             out.push_message(&*self.frame, &Component::text(message));
             reply(out.answer());

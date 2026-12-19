@@ -24,6 +24,8 @@ pub struct Frame {
     pub(crate) operator: crate::operator::OperatorState,
     /// AuthMe-like accounts of offline-mode players (`authme.json`).
     pub auth: Arc<crate::auth::AuthStore>,
+    /// SkinsRestorer-like player skins (`skins.json`).
+    pub skins: Arc<crate::skins::SkinStore>,
     /// The shared state the commands run against.
     pub(crate) global: Arc<Global>,
     /// This frame itself, for work handed to other worlds and threads.
@@ -36,11 +38,13 @@ impl Frame {
         global: &Arc<Global>,
         operator: crate::operator::OperatorState,
         auth: Arc<crate::auth::AuthStore>,
+        skins: Arc<crate::skins::SkinStore>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
             handle: OnceLock::new(),
             operator,
             auth,
+            skins,
             global: Arc::clone(global),
             this: this.clone(),
         })

@@ -45,6 +45,7 @@ mod progress;
 mod server;
 mod session_recording;
 pub mod slot;
+mod skins;
 mod spawn_speed;
 mod startup;
 mod survival;

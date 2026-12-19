@@ -1062,7 +1062,8 @@ fn new_global(
     });
     phases.lap("global");
     let auth = Arc::new(crate::auth::AuthStore::load(dir));
-    let frame = crate::frame::Frame::new(&global, operator, auth);
+    let skins = Arc::new(crate::skins::SkinStore::load(dir));
+    let frame = crate::frame::Frame::new(&global, operator, auth, skins);
     let services = crate::plugins::services(&frame, env.compute, config, dir, env.player_store);
     global.plugin.plugins.set_server(Arc::new(services));
     if let Some(packs) = packs {

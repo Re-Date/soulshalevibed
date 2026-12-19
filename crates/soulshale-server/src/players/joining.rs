@@ -52,6 +52,14 @@ impl WorldPlayers {
         if let Some(mode) = frame.operator.retired.take_game_mode(arrival.uuid) {
             arrival.game_mode = mode;
         }
+        // A stored custom skin (`/skin`) replaces the profile's textures for this join.
+        if let Some(property) = frame
+            .skins
+            .textures_property(&arrival.profile.name, arrival.uuid)
+        {
+            arrival.profile.properties.retain(|p| p.name != "textures");
+            arrival.profile.properties.push(property);
+        }
         let mut survival = arrival
             .saved
             .as_ref()

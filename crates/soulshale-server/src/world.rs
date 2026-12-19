@@ -67,6 +67,7 @@ mod profile;
 mod raids;
 mod recording;
 mod refresh;
+mod skin;
 mod tickets;
 mod tracker_overload;
 mod travel;
