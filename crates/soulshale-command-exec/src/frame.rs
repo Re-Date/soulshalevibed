@@ -6,10 +6,10 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use crate::syntax::CommandId;
 use soulshale_base::Vec3;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Parsed, SuggestionsBuilder};
-use soulshale_game::commands::CommandId;
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
 use soulshale_nbt::Compound;
@@ -55,7 +55,7 @@ pub enum UnknownCommand {
 pub type SurvivalAction<'f> = &'f mut dyn FnMut(
     &Level,
     &mut Entities,
-    &mut soulshale_game::survival::player::Env<'_>,
+    &mut soulshale_game::survival::Env<'_>,
     &mut soulshale_game::mob::MobContext,
 );
 
@@ -73,9 +73,9 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// Queues `task` on the owner of `world`; false when the server or the world is gone.
     fn queue_in_world(&self, world: WorldId, task: WorldTask) -> bool;
 
-    /// Saves every world (`/save-all`, `flush`: and waits for the disk), then runs `then` on
-    /// the server thread; false when the server is gone.
-    fn save_all(&self, flush: bool, then: Box<dyn FnOnce() + Send>) -> bool;
+    /// Saves every world (`/save-all`, `flush`: and waits for the disk), then passes the result
+    /// to `then`. Returns false when the request could not be queued.
+    fn save_all(&self, flush: bool, then: Box<dyn FnOnce(bool) + Send>) -> bool;
 
     /// Stops the server (`/stop`).
     fn stop(&self);
@@ -110,7 +110,7 @@ pub trait CommandFrame: Send + Sync + 'static {
     /// `log_key` as the log line's translation.
     fn broadcast_chat(
         &self,
-        message: &soulshale_game::player::chat::ChatMessage,
+        message: &soulshale_game::player::ChatMessage,
         chat_type: &soulshale_protocol::chat::ChatTypeBound,
         log_key: &str,
     );
@@ -179,10 +179,22 @@ pub trait CommandFrame: Send + Sync + 'static {
     ) -> Option<i32>;
 
     /// Whether a player has a plugin permission node (`operator`: whether it is an operator).
-    fn has_permission(&self, player: u128, node: &str, operator: bool) -> bool;
+    fn has_permission(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<soulshale_plugin_host::Location>,
+    ) -> bool;
 
     /// What the plugins answer for a player's permission node, `None` when none decides.
-    fn permission_answer(&self, player: u128, node: &str, operator: bool) -> Option<bool>;
+    fn permission_answer(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<soulshale_plugin_host::Location>,
+    ) -> Option<bool>;
 
     /// Whether plugins compute tab completions off the tick (Paper's async tab complete).
     fn async_suggestions(&self) -> bool;
@@ -247,7 +259,7 @@ pub trait CommandFrame: Send + Sync + 'static {
         level: &mut Level,
         dimension: &str,
         id: EntityId,
-        source: soulshale_game::survival::damage::DamageSource,
+        source: soulshale_game::survival::DamageSource,
         amount: f32,
     ) -> bool;
 
@@ -291,7 +303,7 @@ impl dyn CommandFrame {
         f: impl FnOnce(
             &Level,
             &mut Entities,
-            &mut soulshale_game::survival::player::Env<'_>,
+            &mut soulshale_game::survival::Env<'_>,
             &mut soulshale_game::mob::MobContext,
         ) -> R,
     ) -> R {

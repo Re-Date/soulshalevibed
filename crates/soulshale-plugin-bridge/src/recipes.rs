@@ -225,6 +225,17 @@ fn recipe_json(r: &Recipe, result: &ItemStack) -> Result<Value> {
                 "smithing_transform"
             }
         }
+        recipe_type::BREWING => {
+            if ingredients.len() != 2 {
+                return Err(Error::invalid("brewing needs an input and a reagent"));
+            }
+            return Ok(serde_json::json!({
+                "type": soulshale_data::registry::qualify("brewing"),
+                "input": {"item": ing(0)?},
+                "reagent": {"item": ing(1)?},
+                "output": template(result)?,
+            }));
+        }
         _ => return Err(Error::invalid("unknown recipe type")),
     };
     if cooking {
@@ -235,7 +246,10 @@ fn recipe_json(r: &Recipe, result: &ItemStack) -> Result<Value> {
     if r.recipe_type != recipe_type::SMITHING_TRIM {
         m.insert("result".to_owned(), template(result)?);
     }
-    m.insert("type".to_owned(), Value::from(format!("minecraft:{kind}")));
+    m.insert(
+        "type".to_owned(),
+        Value::from(soulshale_data::registry::qualify(kind)),
+    );
     if let Some(category) = category_name(r.category, cooking) {
         m.insert("category".to_owned(), Value::from(category));
     }
@@ -255,11 +269,10 @@ pub(super) fn add(global: &dyn PluginFrame, id: String, json: Value) -> Result<b
     let plugin = &global.parts().systems.packs.plugin_recipes;
     // The loaded recipes keep a plugin recipe that was just removed until the rebuild: adding
     // it again (remove then add, as plugins replace a recipe) must not see it as a data pack's.
-    if plugin.contains(&id) || game.recipes.contains(&id) && !plugin.ever_added(&id) {
+    if plugin.contains(&id) || game.recipes.contains(&id) && !plugin.is_removed(&id) {
         return Ok(false);
     }
-    let tags = std::sync::Arc::clone(&game.item_tags);
-    Recipes::check(&id, &json, &|tag| tags.get(tag).cloned())
+    Recipes::check(&id, &json, &|tag| game.tag_entries("minecraft:item", tag))
         .map_err(|e| Error::invalid(format!("the recipe manager rejects the recipe: {e}")))?;
     if !global.parts().systems.packs.plugin_recipes.insert(id, json) {
         return Ok(false);
@@ -442,6 +455,9 @@ fn info(
     out: &mut dyn FnMut(&Recipe),
 ) -> Result<()> {
     let game = global.parts().world.game();
+    if global.parts().systems.packs.plugin_recipes.is_removed(id) {
+        return Err(Error::not_found("recipe was removed"));
+    }
     let d = describe(&game.recipes, id).ok_or_else(|| Error::not_found("no such recipe"))?;
     let info = game.recipes.info.get(id);
     let group = info.and_then(|i| i.group.as_deref()).unwrap_or("");
@@ -494,8 +510,15 @@ fn info(
 
 impl RecipesGlobal for Services {
     fn list(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&Str)) -> Result<()> {
-        let game = self.live()?.parts().world.game();
-        for id in game.recipes.info.keys() {
+        let global = self.live()?;
+        let parts = global.parts();
+        let game = parts.world.game();
+        for id in parts
+            .systems
+            .packs
+            .plugin_recipes
+            .visible(game.recipes.info.keys())
+        {
             out(&Str::new(id));
         }
         Ok(())
@@ -544,6 +567,10 @@ impl RecipesGlobal for Services {
 // ----- Players' recipe books
 
 fn discovered(w: &impl ReadWorld, player: u128, out: &mut dyn FnMut(&Str)) -> Result<()> {
+    if let Some(play) = w.lent_play(player) {
+        play.known_recipes(&mut |id| out(&Str::new(id)));
+        return Ok(());
+    }
     let entities = w.entities()?;
     let p = entities
         .player_by_uuid(player)
@@ -577,7 +604,7 @@ fn match_grid(
         .collect::<Result<Vec<_>>>()?;
     let input = CraftingInput::of(size, size, &items);
     let level = w.level()?;
-    let data = soulshale_game::player::play::game_data()
+    let data = crate::game_data_of(w)
         .ok_or_else(|| Error::new(status::WRONG_PHASE, "the game data is not loaded yet"))?;
     let recipe = data.recipes.crafting_for_in(&input, &|m| {
         soulshale_game::map::info(level, m).map(|i| i.scale)
@@ -596,9 +623,11 @@ fn craft(
     let Some((mut items, input, recipe, size)) = match_grid(w, stacks, grid)? else {
         return Ok(());
     };
-    let data = soulshale_game::player::play::game_data()
+    let data = crate::game_data_of(w)
         .ok_or_else(|| Error::new(status::WRONG_PHASE, "the game data is not loaded yet"))?;
-    let result = data.recipes.assemble(recipe, &input);
+    let result = data
+        .recipes
+        .assemble(crate::game_data_of(w).as_deref(), recipe, &input);
     if result.is_empty() {
         return Ok(());
     }
@@ -639,7 +668,7 @@ fn craft_recipe(
     let Some((_, _, recipe, _)) = match_grid(w, stacks, grid)? else {
         return Ok(String::new());
     };
-    let data = soulshale_game::player::play::game_data()
+    let data = crate::game_data_of(w)
         .ok_or_else(|| Error::new(status::WRONG_PHASE, "the game data is not loaded yet"))?;
     Ok(data
         .recipes
@@ -675,11 +704,19 @@ macro_rules! recipes_read {
 recipes_read!(PluginWorld<'_>);
 recipes_read!(LevelView<'_>);
 
-impl RecipesWrite for LevelView<'_> {}
+impl RecipesWrite for LevelView<'_> {
+    fn discover(&mut self, player: AbiUuid, key: &str, discovered: bool) -> Result<bool> {
+        self.acting_player(player.to_u128())?
+            .discover(&qualified(key, "minecraft")?, discovered)
+            .ok_or_else(Error::wrong_owner)
+    }
+}
 
 impl RecipesWrite for PluginWorld<'_> {
     /// `/recipe give` and `/recipe take` of one recipe.
     fn discover(&mut self, player: AbiUuid, key: &str, discovered: bool) -> Result<bool> {
+        let data_arc = crate::game_data_of(self);
+        let data = data_arc.as_deref();
         let key = qualified(key, "minecraft")?;
         let id = self
             .0
@@ -692,9 +729,9 @@ impl RecipesWrite for PluginWorld<'_> {
         let changed =
             soulshale_game::player::with_player_hooks(entities, id, &kinds, |p, events| {
                 if discovered {
-                    p.unlock_recipes(events, &[&key])
+                    p.unlock_recipes(data, events, &[&key])
                 } else {
-                    p.lock_recipes(&[&key])
+                    p.lock_recipes(data, &[&key])
                 }
             })
             .ok_or_else(|| Error::not_found("no such player"))?;
@@ -714,6 +751,22 @@ impl RecipesWrite for PluginWorld<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_recipes_are_hidden_before_rebuild() {
+        let recipes = soulshale_command_exec::plugin_recipes::PluginRecipes::default();
+        let id = String::from("test:removed");
+        let listed = || recipes.visible(std::iter::once(&id));
+        assert!(recipes.remove_data_pack(&id));
+        assert_eq!(listed(), Vec::<&String>::new());
+        assert!(recipes.insert(id.clone(), serde_json::json!({})));
+        assert_eq!(listed(), [&id]);
+        assert!(recipes.remove(&id));
+        assert!(recipes.is_removed(&id));
+        recipes.clear();
+        assert!(!recipes.remove_data_pack(&id));
+        assert_eq!(listed(), Vec::<&String>::new());
+    }
 
     #[test]
     fn nbt_becomes_json() {

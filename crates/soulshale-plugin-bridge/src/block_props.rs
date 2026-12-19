@@ -5,7 +5,7 @@
 
 use soulshale_abi::blocks::block_prop;
 use soulshale_abi::{BlockPos, Uuid, Value, value_tag};
-use soulshale_game::block::{brewing, campfire, creaking_heart, furnace};
+use soulshale_game::block;
 use soulshale_game::level::{BlockEntity, Level};
 use soulshale_nbt::Tag;
 use soulshale_plugin_host::api::{Error, Result};
@@ -43,16 +43,14 @@ pub(super) fn get(w: &impl ReadWorld, pos: BlockPos, prop: u32) -> Result<Value>
             }),
             _ => Err(no_prop()),
         },
-        block_prop::LID_OPEN => soulshale_game::block::container::plugin_open(level, pos)
+        block_prop::LID_OPEN => soulshale_game::block::plugin_open(level, pos)
             .map(flag)
             .ok_or_else(no_prop),
         block_prop::CHEST_BLOCKED => {
             if level.block_entity(pos).is_none() {
                 return Err(no_prop());
             }
-            Ok(flag(soulshale_game::block::container::chest_blocked(
-                level, pos,
-            )))
+            Ok(flag(soulshale_game::block::chest_blocked(level, pos)))
         }
         _ => paper_state(level, pos, prop),
     }
@@ -72,7 +70,7 @@ fn paper_state(level: &Level, pos: soulshale_base::BlockPos, prop: u32) -> Resul
         (block_prop::SCULK_LISTENER_RANGE, Some(BlockEntity::SculkSensor(s))) => {
             Ok(int(i64::from(s.listener_radius())))
         }
-        (block_prop::CREAKING_HEART_CREAKING, _) => creaking_heart::creaking_of(level, pos)
+        (block_prop::CREAKING_HEART_CREAKING, _) => block::creaking_of(level, pos)
             .map(|c| uuid(c.unwrap_or(0)))
             .ok_or_else(no_prop),
         // `EnderChestBlock.useWithoutItem`: a block that conducts redstone above it.
@@ -91,6 +89,37 @@ pub(super) fn set(w: &mut impl LevelWrite, pos: BlockPos, prop: u32, value: &Val
         return Err(Error::not_found("the chunk is not loaded"));
     }
     match prop {
+        block_prop::CLEAR_CUSTOM_NAME..=block_prop::CLEAR_FLOWER => {
+            if value.tag != value_tag::BOOL || value.i != 1 {
+                return Err(Error::invalid(
+                    "expected true to clear a block entity field",
+                ));
+            }
+            match (prop, level.block_entity_mut(pos).ok_or_else(no_prop)?) {
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Beacon(c)) => c.custom_name = None,
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::CommandBlock(c)) => {
+                    c.base.custom_name = None;
+                }
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Container(c)) => c.custom_name = None,
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Hopper(c)) => c.custom_name = None,
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Furnace(c)) => c.custom_name = None,
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::BrewingStand(c)) => {
+                    c.custom_name = None;
+                }
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Crafter(c)) => c.custom_name = None,
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Skull(c)) => c.custom_name = None,
+                (block_prop::CLEAR_CUSTOM_NAME, BlockEntity::Banner(c)) => c.custom_name = None,
+                (block_prop::CLEAR_PROFILE, BlockEntity::Skull(s)) => s.profile = None,
+                (block_prop::CLEAR_NOTE_BLOCK_SOUND, BlockEntity::Skull(s)) => {
+                    s.note_block_sound = None;
+                }
+                (block_prop::CLEAR_EXIT_PORTAL, BlockEntity::EndGateway(g)) => g.exit = None,
+                (block_prop::CLEAR_FLOWER, BlockEntity::Beehive(h)) => h.flower_pos = None,
+                _ => return Err(no_prop()),
+            }
+            level.block_entity_changed(pos);
+            Ok(())
+        }
         block_prop::SIGN_EDITOR => match level.block_entity_mut(pos) {
             Some(BlockEntity::Sign(s)) if value.tag == value_tag::UUID => {
                 let u = value.uuid.to_u128();
@@ -101,7 +130,7 @@ pub(super) fn set(w: &mut impl LevelWrite, pos: BlockPos, prop: u32, value: &Val
         },
         block_prop::LID_OPEN => {
             let open = boolean(value).map_err(|_| Error::invalid("not a boolean"))?;
-            if soulshale_game::block::container::set_plugin_open(level, pos, open) {
+            if soulshale_game::block::set_plugin_open(level, pos, open) {
                 Ok(())
             } else {
                 Err(no_prop())
@@ -128,6 +157,7 @@ fn set_paper_state(
     prop: u32,
     value: &Value,
 ) -> Result<()> {
+    let level_data = level.game_data_arc().cloned();
     let (key, tag) = match (prop, level.block_entity_mut(pos)) {
         (block_prop::FURNACE_COOK_SPEED, Some(BlockEntity::Furnace(f))) => {
             let m = match value.tag {
@@ -138,9 +168,9 @@ fn set_paper_state(
             if !(0.0..=200.0).contains(&m) {
                 return Err(Error::invalid("the multiplier must be between 0 and 200"));
             }
-            f.set_cook_speed(m);
+            f.set_cook_speed(level_data.as_deref(), m);
             (
-                furnace::COOK_SPEED_KEY,
+                block::COOK_SPEED_KEY,
                 ((m - 1.0).abs() > f64::EPSILON).then_some(Tag::Double(m)),
             )
         }
@@ -149,13 +179,13 @@ fn set_paper_state(
                 .ok()
                 .filter(|m| *m <= 0xF)
                 .ok_or_else(|| Error::invalid("the mask has bits of slots 0 to 3 only"))?;
-            (campfire::STOPPED_KEY, c.set_stopped_mask(mask))
+            (block::STOPPED_KEY, c.set_stopped_mask(mask))
         }
         (block_prop::BREWING_RECIPE_TIME, Some(BlockEntity::BrewingStand(b))) => {
             b.recipe_time = at_least(value, 1)?;
             (
-                brewing::RECIPE_TIME_KEY,
-                (b.recipe_time != brewing::BREW_TIME).then_some(Tag::Int(b.recipe_time)),
+                block::RECIPE_TIME_KEY,
+                (b.recipe_time != block::BREW_TIME).then_some(Tag::Int(b.recipe_time)),
             )
         }
         (block_prop::SCULK_LISTENER_RANGE, Some(BlockEntity::SculkSensor(_))) => {
@@ -186,7 +216,7 @@ fn set_creaking(level: &mut Level, pos: soulshale_base::BlockPos, value: &Value)
                 .ok_or_else(|| Error::invalid("the creaking is not in this world"))?,
         )
     };
-    if creaking_heart::set_creaking(level, pos, id) {
+    if block::set_creaking(level, pos, id) {
         Ok(())
     } else {
         Err(Error::invalid("not a creaking heart and a creaking"))

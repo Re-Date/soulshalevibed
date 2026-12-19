@@ -14,6 +14,7 @@ use crate::player::world::SoundSource;
 use crate::stats::{Stat, StatType};
 use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
+use soulshale_data::block::property::{AGE, HAS_BOOK, HAS_RECORD, TEST_BLOCK_MODE, WATERLOGGED};
 use soulshale_data::block::{BlockKind, BlockState};
 use soulshale_protocol::components::ids;
 use soulshale_protocol::packets::play::serverbound::Hand;
@@ -29,7 +30,7 @@ impl Digging {
     ) -> bool {
         // `canSurvive` with the light the placement rules take as met: crops and pitcher
         // pods need light 8, mushrooms less than 13 (`getRawBrightness(pos, 0)`).
-        use soulshale_worldgen::behaviour::{Class, class_of_block};
+        use soulshale_block::{Class, class_of_block};
         let target = place_ctx.pos;
         if target.y < ctx.level.min_y() || target.y > ctx.level.max_y() {
             return false;
@@ -52,7 +53,8 @@ impl Digging {
         {
             return false;
         }
-        let Some(mut state) = place::state_for_placement(place_ctx, &LevelReader(&*ctx.level))
+        let Some(mut state) =
+            place::state_for_placement(Some(ctx.data), place_ctx, &LevelReader(&*ctx.level))
         else {
             // The head's age is drawn before the placement turns out not to survive.
             if place::draws_growing_plant_age(place_ctx, &LevelReader(&*ctx.level)) {
@@ -74,14 +76,16 @@ impl Digging {
                 ctx.actor.permission_level,
             )
             && crate::level::block_entity::block_entity_data_contains(stack, "Book")
-            && let Some(with) = state.with("has_book", "true")
+            && let Some(with) = state.with(HAS_BOOK, true)
         {
             state = with;
         }
         // `TestBlock.getStateForPlacement`: the mode of the item's block state.
         if state.block() == soulshale_data::block::ids::TEST_BLOCK
             && let Some(placed) = apply_block_state_component(stack, state)
-            && let Some(with) = placed.value("mode").and_then(|m| state.with("mode", m))
+            && let Some(with) = placed
+                .get(TEST_BLOCK_MODE)
+                .and_then(|m| state.with(TEST_BLOCK_MODE, m))
         {
             state = with;
         }
@@ -97,7 +101,10 @@ impl Digging {
             }
         }
         buildable = buildable && ctx.level.is_unobstructed(state, target);
-        if !dig_events::can_build(ctx, target, state, hand_index(hand), buildable) {
+        let allowed = dig_events::can_build(ctx, target, state, hand_index(hand), buildable);
+        if !allowed.unwrap_or(buildable)
+            || (allowed.is_some() && !ctx.placement_unchanged(hand, target, existing, stack))
+        {
             // Bukkit's `BlockCanBuildEvent` turned a placement the client predicted down.
             self.plugin_denied |= buildable;
             return false;
@@ -107,10 +114,7 @@ impl Digging {
             hand: hand_index(hand),
             item: stack,
         };
-        if !ctx
-            .hooks
-            .block_place(ctx.hook_world(), ctx.actor.uuid, target, state, &placed)
-        {
+        if !ctx.allow_place(hand, target, state, &placed) {
             self.plugin_denied = true;
             return false;
         }
@@ -201,7 +205,7 @@ impl Digging {
             return None;
         }
         // `EntityType.canSpawn`: monsters not in Peaceful.
-        if level.spawner_env.difficulty == crate::survival::rules::Difficulty::Peaceful
+        if level.spawner_env.difficulty == crate::rules::Difficulty::Peaceful
             && !crate::mob::spawn::allowed_in_peaceful(entity.trim_start_matches("minecraft:"))
         {
             return Some(false);
@@ -251,7 +255,7 @@ impl Digging {
             crate::block::trial_spawner::set_entity_id(level, pos, entity, &extra);
         }
         level.block_entity_changed(pos);
-        level.game_event_at(player, crate::level::game_event::events().block_change, pos);
+        level.game_event_at(player, crate::game_events::events().block_change, pos);
         if !ctx.actor.creative() {
             let mut held = item_use::held(ctx, hand);
             held.shrink(1);
@@ -373,7 +377,7 @@ fn placement_extras(
     // `GrowingPlantHeadBlock.getStateForPlacement`: a new head gets a random age.
     {
         use soulshale_data::block::ids;
-        use soulshale_worldgen::behaviour::StateExt;
+
         if [
             ids::KELP,
             ids::WEEPING_VINES,
@@ -383,13 +387,12 @@ fn placement_extras(
         .contains(&state.block())
         {
             let age = ctx.level.random_int(25);
-            state = state.set_int("age", age);
+            state = state.set(AGE, age);
         }
     }
     // `CoralBlock.getStateForPlacement`: without water next to it the die tick is scheduled
     // (`scanForWater`).
-    if soulshale_worldgen::behaviour::class_of_block(state.block())
-        == soulshale_worldgen::behaviour::Class::Coral
+    if soulshale_block::class_of_block(state.block()) == soulshale_block::Class::Coral
         && !Direction::ALL
             .iter()
             .any(|&d| crate::mob::is_water(ctx.level.block(target.relative(d))))
@@ -492,19 +495,19 @@ fn set_placed_by(
         // `JukeboxBlock.setPlacedBy`: a record in the item's block entity data.
         if placed.block() == soulshale_data::block::ids::JUKEBOX
             && crate::level::block_entity::block_entity_data_contains(stack, "RecordItem")
-            && let Some(with) = placed.with("has_record", "true")
+            && let Some(with) = placed.with(HAS_RECORD, true)
         {
             level.set_block(target, with, crate::level::update::CLIENTS);
         }
         // `DriedGhastBlock.setPlacedBy`: its own sound to everyone.
         if placed.block() == soulshale_data::block::ids::DRIED_GHAST {
-            let sound = if placed.value("waterlogged") == Some("true") {
+            let sound = if placed.get(WATERLOGGED) == Some(true) {
                 "block.dried_ghast.place_in_water"
             } else {
                 "block.dried_ghast.place"
             };
             let sound = crate::block::sound_id(sound);
-            level.play_block_sound(None, target, sound, crate::level::SOUND_BLOCKS, 1.0, 1.0);
+            level.play_block_sound(None, target, sound, crate::output::SOUND_BLOCKS, 1.0, 1.0);
         }
         // `SignBlock.setPlacedBy`: the editor of the front opens unless the sign is waxed
         // or its front has text that is not plain.

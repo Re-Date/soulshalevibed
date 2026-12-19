@@ -1,11 +1,15 @@
 //! Block changes of a level: setting, removing and destroying blocks and the neighbour updates they cause.
 
+use crate::actions::{Game, MobActions};
+
 use super::{BlockEntity, Level, UPDATE_LIMIT, game_event, neighbors, update};
 use crate::block;
 use soulshale_base::{BlockPos, ChunkPos, Direction};
+use soulshale_block::{self as shared, StateExt};
+use soulshale_data::block::property::POTENT_SULFUR_STATE;
+use soulshale_data::block::values::PotentSulfurState;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::{self as shared, StateExt};
 
 impl Level {
     /// `setBlock(pos, state, flags)` with Vanilla's update depth.
@@ -27,6 +31,35 @@ impl Level {
         state: BlockState,
         flags: u32,
         limit: i32,
+    ) -> bool {
+        self.change_block(pos, state, flags, limit, |level, old| {
+            level.block_entity_removed(old, state, pos, flags, None);
+            false
+        })
+    }
+
+    pub(crate) fn remove_for_player(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        drops: &mut block::drops::BreakDrops,
+    ) -> bool {
+        self.change_block(pos, state, update::ALL, UPDATE_LIMIT, |level, old| {
+            level.block_entity_removed(old, state, pos, update::ALL, Some(drops));
+            true
+        })
+    }
+
+    /// The callback installs the block entity before any neighbour sees the new state.
+    /// A committed snapshot remains successful if subsequent physics replaces it.
+    #[inline]
+    pub(super) fn change_block(
+        &mut self,
+        pos: BlockPos,
+        state: BlockState,
+        flags: u32,
+        limit: i32,
+        install: impl FnOnce(&mut Self, BlockState) -> bool,
     ) -> bool {
         if !self.in_height(pos.y) {
             return false;
@@ -51,13 +84,13 @@ impl Level {
         let new_block = state.block();
         let block_changed = old.block() != new_block;
         let moved = flags & update::MOVE_BY_PISTON != 0;
-        self.block_entity_removed(old, state, pos, flags);
+        let committed = install(self, old);
         if (block_changed || block::is_rail(new_block)) && (flags & update::NEIGHBORS != 0 || moved)
         {
             self.affect_neighbors_after_removal(old, pos, moved);
         }
         if self.block(pos).block() != new_block {
-            return false;
+            return committed;
         }
         if flags & update::SKIP_ON_PLACE == 0 {
             self.on_place(state, pos, old, moved);
@@ -70,7 +103,7 @@ impl Level {
             if flags & update::CLIENTS != 0 {
                 self.send_block_updated(pos);
                 if old.collision_shape() != state.collision_shape() {
-                    crate::mob::nav::block_shape_changed(self, pos);
+                    Game::block_shape_changed(self, pos);
                 }
             }
             if flags & update::NEIGHBORS != 0 {
@@ -123,7 +156,7 @@ impl Level {
         let skip = update::SKIP_BLOCK_ENTITY_SIDEEFFECTS;
         for &(pos, old, new) in &changes {
             if old.block().info().block_entity != u16::MAX {
-                self.block_entity_removed(old, new, pos, skip);
+                self.block_entity_removed(old, new, pos, skip, None);
             }
             self.block_entity_placed(new, pos);
             self.send_block_updated(pos);
@@ -338,10 +371,10 @@ impl Level {
         // new countdown.
         if state.block() == soulshale_data::block::ids::POTENT_SULFUR
             && !matches!(
-                state.value("potent_sulfur_state"),
-                Some("erupting" | "dormant")
+                state.get(POTENT_SULFUR_STATE),
+                Some(PotentSulfurState::Erupting | PotentSulfurState::Dormant)
             )
-            && new.value("potent_sulfur_state") == Some("dormant")
+            && new.get(POTENT_SULFUR_STATE) == Some(PotentSulfurState::Dormant)
             && let Some(BlockEntity::PotentSulfur { countdown }) = self.block_entity_mut(pos)
         {
             *countdown = -1;

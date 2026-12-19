@@ -67,14 +67,7 @@ impl ServerWorld {
 
     /// The state of the world a session recording keeps besides its chunks.
     pub(super) fn session_start(&self, global: &Global) -> crate::session_recording::SessionStart {
-        let day_time = global
-            .world
-            .level
-            .clocks()
-            .clocks
-            .iter()
-            .find(|c| c.id == "minecraft:overworld")
-            .map_or(0, |c| c.total_ticks);
+        let day_time = global.world.level.clocks().overworld_ticks();
         let weather = &self.survival.weather;
         crate::session_recording::SessionStart {
             seed: self.level.chunks.info().seed,
@@ -88,10 +81,10 @@ impl ServerWorld {
                 "clear"
             },
             difficulty: match global.world.level.difficulty() {
-                soulshale_game::survival::rules::Difficulty::Peaceful => "peaceful",
-                soulshale_game::survival::rules::Difficulty::Easy => "easy",
-                soulshale_game::survival::rules::Difficulty::Normal => "normal",
-                soulshale_game::survival::rules::Difficulty::Hard => "hard",
+                soulshale_game::survival::Difficulty::Peaceful => "peaceful",
+                soulshale_game::survival::Difficulty::Easy => "easy",
+                soulshale_game::survival::Difficulty::Normal => "normal",
+                soulshale_game::survival::Difficulty::Hard => "hard",
             },
             settings: self.session_settings(global),
             packs: global.systems.packs.selected_sources(),
@@ -103,7 +96,7 @@ impl ServerWorld {
     /// not at their default, the enabled data packs and feature flags, and whether the server
     /// has operators (spawn protection only applies then).
     fn session_settings(&self, global: &Global) -> String {
-        use soulshale_game::survival::rules::{RULES, Rule};
+        use soulshale_game::survival::{RULES, Rule};
         let (view, simulation) = global
             .world
             .dimensions
@@ -130,6 +123,8 @@ impl ServerWorld {
         let border = &self.level.border;
         let packs = global.systems.packs.repository().selected().to_vec();
         serde_json::json!({
+            "overworld_random_state": self.level.random_ref().state(),
+            "entity_seed": self.level.seeds.parity().and_then(|_| self.level.seeds.parity_mut().resume_seed()),
             "view_distance": view,
             "simulation_distance": simulation,
             "spawn": spawn,

@@ -1,29 +1,41 @@
 //! The attribute modifiers of a player's equipment (`LivingEntity.collectEquipmentChanges`)
 //! and their `update_attributes`.
 
+use crate::actions::{Game, LocationEffects};
+
 use soulshale_data::entity::ids;
 use soulshale_protocol::packets::play::clientbound::UpdateAttributes;
 
 use super::{player_attributes, slots};
 use crate::effect::attribute::{self, Attribute};
-use crate::player::PlayerData;
+use crate::state::PlayerData;
 
 /// `collectEquipmentChanges` → `ItemStack.forEachModifier`: the attribute modifiers of a
 /// player's equipment (item and enchantment modifiers per slot) with those of the active
 /// location-based enchantments (Soul Speed).
-pub fn player_equipment_modifiers(player: &PlayerData) -> attribute::Modifiers {
+pub fn player_equipment_modifiers(
+    data: Option<&soulshale_gamedata::GameData>,
+    player: &PlayerData,
+) -> attribute::Modifiers {
     let mut out = attribute::Modifiers::default();
     let mut list = Vec::new();
-    for slot in crate::player::encode::EQUIPMENT_SLOTS {
-        item_modifiers(player.inventory.equipment(slot), slot, &mut out, &mut list);
+    for slot in crate::entity_data::EQUIPMENT_SLOTS {
+        item_modifiers(
+            data,
+            player.inventory.equipment(slot),
+            slot,
+            &mut out,
+            &mut list,
+        );
     }
-    crate::enchant::location::location_modifiers(player, &mut out);
+    Game::location_modifiers(data, player, &mut out);
     out.take_dirty();
     out
 }
 
 /// `ItemStack.forEachModifier` of the item in `slot` into `out`.
 fn item_modifiers(
+    data: Option<&soulshale_gamedata::GameData>,
     stack: &crate::item::ItemStack,
     slot: crate::item::EquipmentSlot,
     out: &mut attribute::Modifiers,
@@ -37,7 +49,7 @@ fn item_modifiers(
             break;
         };
         list.clear();
-        crate::item::attribute_modifier_ids(stack, slot, a.name, list);
+        crate::item::attribute_modifier_ids(data, stack, slot, a.name, list);
         for (key, op, amount) in list.iter() {
             let operation = match op {
                 0 => crate::effect::Operation::AddValue,
@@ -54,6 +66,7 @@ fn item_modifiers(
 /// modifiers of the items of changed `slots` and adds them again at the end, those of the other
 /// slots keep their place in `old`.
 fn insertion_order(
+    data: Option<&soulshale_gamedata::GameData>,
     old: &attribute::Modifiers,
     fresh: &attribute::Modifiers,
     player: &PlayerData,
@@ -61,9 +74,10 @@ fn insertion_order(
 ) -> attribute::Modifiers {
     let mut readded = attribute::Modifiers::default();
     let mut list = Vec::new();
-    for slot in crate::player::encode::EQUIPMENT_SLOTS {
+    for slot in crate::entity_data::EQUIPMENT_SLOTS {
         if slots.contains(&slot.ordinal()) {
             item_modifiers(
+                data,
                 player.inventory.equipment(slot),
                 slot,
                 &mut readded,
@@ -94,14 +108,16 @@ fn insertion_order(
 /// and adds the modifiers of their items again, which marks those attributes dirty even when
 /// the modifiers stay the same (a worn item that lost durability).
 pub fn player_equipment_update(
+    data: Option<&soulshale_gamedata::GameData>,
     network_id: i32,
     player: &mut PlayerData,
     full: bool,
     slots: &[u8],
 ) -> Option<UpdateAttributes> {
     let new = insertion_order(
+        data,
         &player.survival.equipment_modifiers,
-        &player_equipment_modifiers(player),
+        &player_equipment_modifiers(data, player),
         player,
         slots,
     );
@@ -111,7 +127,7 @@ pub fn player_equipment_update(
         // The base values a command or plugin set (`getSyncableAttributes`).
         changed.extend(player.survival.effects.modifiers.bases().map(|(a, _)| a));
     }
-    slots::touched_attributes(player, slots, &mut changed);
+    slots::touched_attributes(data, player, slots, &mut changed);
     for m in old.iter().chain(new.iter()) {
         if changed.contains(&m.attribute) {
             continue;

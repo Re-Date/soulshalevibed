@@ -9,7 +9,7 @@ use soulshale_abi::players::{
 };
 use soulshale_abi::{BlockPos as AbiPos, ItemStack as Handle, Items, Text as AbiText};
 use soulshale_base::SectionPos;
-use soulshale_game::block::sign::{DYE_COLORS, Sign, SignText};
+use soulshale_game::block::{DYE_COLORS, Sign, SignText};
 use soulshale_game::level::BlockEntity;
 use soulshale_plugin_host::Text;
 use soulshale_plugin_host::api::{Error, Result};
@@ -266,7 +266,7 @@ pub(super) fn set_list_entry(
         global.parts().roster.players.broadcast_info(
             &PlayerInfoUpdate {
                 actions,
-                ..soulshale_game::player::join::player_info_add([&entry])
+                ..soulshale_game::player::player_info_add([&entry])
             },
             None,
         );
@@ -295,7 +295,7 @@ pub(super) fn set_player_listed(w: &PluginWorld<'_>, viewer: u128, other: u128, 
             });
         }
         (false, Some(entry)) => {
-            sink.send(&soulshale_game::player::join::player_info_add([&entry]));
+            sink.send(&soulshale_game::player::player_info_add([&entry]));
         }
         _ => {}
     }
@@ -310,7 +310,7 @@ pub(super) fn cooldown(w: &impl ReadWorld, player: u128, group: &str) -> Result<
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
     Ok(p.survival
         .cooldowns
-        .remaining(&super::player_props::qualified(group)))
+        .remaining(&soulshale_data::registry::qualify(group)))
 }
 
 /// Starts (or with 0 ticks ends) an item cooldown group of a player.
@@ -323,7 +323,7 @@ pub(super) fn set_cooldown(
     if ticks < 0 {
         return Err(Error::invalid("a cooldown is never negative"));
     }
-    let group = super::player_props::qualified(group);
+    let group = soulshale_data::registry::qualify(group);
     if soulshale_protocol::types::Identifier::new(&group).is_err() {
         return Err(Error::invalid("the group is no resource location"));
     }

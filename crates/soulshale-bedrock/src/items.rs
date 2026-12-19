@@ -2,6 +2,7 @@
 //! the Bedrock item stack formats.
 
 use soulshale_data::item::ItemId;
+use soulshale_data::registry::qualify;
 use soulshale_protocol::item::ItemStack;
 
 use soulshale_protocol::components::ids;
@@ -343,7 +344,7 @@ fn creative_components(
     let component = match kind {
         1 => {
             let name = BEDROCK_POTIONS.get(usize::try_from(first).ok()?)?;
-            let id = soulshale_data::registry::POTION.id(&format!("minecraft:{name}"))?;
+            let id = soulshale_data::registry::POTION.id(name)?;
             v.push(1);
             write_varint(&mut v, i32::from(id));
             v.extend_from_slice(&[0, 0, 0]);
@@ -389,7 +390,7 @@ fn creative_components(
         7 => {
             let (effect, duration) = *STEW_EFFECTS.get(usize::try_from(first).ok()?)?;
             let entry = Compound::new()
-                .with("id", format!("minecraft:{effect}"))
+                .with("id", qualify(effect).into_owned())
                 .with("duration", duration);
             let tag = Tag::List(soulshale_nbt::List(vec![Tag::Compound(entry)]));
             return set_java(stack, ids::SUSPICIOUS_STEW_EFFECTS, &tag);
@@ -401,7 +402,7 @@ fn creative_components(
                 .map(|(pattern, colour)| {
                     Tag::Compound(
                         Compound::new()
-                            .with("pattern", format!("minecraft:{pattern}"))
+                            .with("pattern", qualify(pattern).into_owned())
                             .with("color", *colour),
                     )
                 })
@@ -1432,11 +1433,8 @@ pub fn lodestone_target(stack: &ItemStack) -> Option<(i32, [i32; 3])> {
         "minecraft:the_end" => 2,
         _ => 0,
     };
-    let v = r.i64().ok()?;
-    let x = i32::try_from(v >> 38).ok()?;
-    let y = i32::try_from(v.wrapping_shl(52) >> 52).ok()?;
-    let z = i32::try_from(v.wrapping_shl(26) >> 38).ok()?;
-    Some((dim, [x, y, z]))
+    let pos = soulshale_protocol::types::BlockPos::from_long(r.i64().ok()?);
+    Some((dim, [pos.x, pos.y, pos.z]))
 }
 
 /// The Bedrock tracking handle of a lodestone target (the client asks for its position by it).

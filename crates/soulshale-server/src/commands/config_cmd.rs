@@ -11,9 +11,9 @@
 use soulshale_command::SuggestionsBuilder;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Parsed};
+use soulshale_command_exec::syntax::{CommandId, SoulshaleOp, suggest};
 use soulshale_config::edit::{self, KeyPath, Source};
 use soulshale_config::{Config, SOULSHALE_FILE, toml};
-use soulshale_game::commands::{CommandId, SoulshaleOp, suggest};
 use soulshale_protocol::text::style;
 use soulshale_protocol::text::{ClickEvent, Component};
 
@@ -391,11 +391,7 @@ fn normalize(section: &str) -> (String, Option<String>) {
         },
         None => rest.split_once('.').unwrap_or((rest, "")),
     };
-    let dimension = if dimension.contains(':') {
-        dimension.to_owned()
-    } else {
-        format!("minecraft:{dimension}")
-    };
+    let dimension = soulshale_data::registry::qualify(dimension).into_owned();
     let mut canonical = world_section(&dimension);
     let tail = tail.trim_start_matches('.');
     if !tail.is_empty() {

@@ -6,18 +6,18 @@ use super::{
     attacker_name, blame, entity_source, equipment_drop_chances, mob_experience, named_table_loot,
     names, source_names, table_loot,
 };
-use crate::advancements::predicate::EntityView;
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::advancements::view;
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::Effect;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::output::Effect;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 use names::mob_name;
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
+use soulshale_gamedata::advancements::predicate::EntityView;
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::EntityEvent;
 use soulshale_world::entity::{EntityId, Pose};
@@ -30,9 +30,10 @@ pub(super) fn mob_totem(
     env: &mut Env<'_>,
     cx: &mut MobContext,
     target: EntityId,
-    kind: crate::survival::damage::DamageKind,
+    kind: crate::state::damage::DamageKind,
 ) -> bool {
     use crate::item::EquipmentSlot;
+    let env_data = env.data;
     if !crate::totem::can_protect(env.types, kind) {
         return false;
     }
@@ -40,6 +41,7 @@ pub(super) fn mob_totem(
         return false;
     };
     let hand = crate::totem::protecting_hand(
+        env_data,
         m.equipment.get(EquipmentSlot::MainHand),
         m.equipment.get(EquipmentSlot::OffHand),
     );
@@ -89,7 +91,7 @@ pub(super) fn mob_totem(
                 let source = ents.mob(target).map(super::super::MobData::sound_source);
                 if let (Some(at), Some(source)) = (ents.store.get(target).map(|e| e.pos()), source)
                 {
-                    crate::totem::play_consume_sound(env.out, at, s, source);
+                    crate::totem::play_consume_sound(env.seeds, env.out, at, s, source);
                 }
             }
             _ => {
@@ -101,7 +103,7 @@ pub(super) fn mob_totem(
                 let roll =
                     matches!(effect, ConsumeEffect::Apply(..)).then(|| m.random.next_float());
                 crate::effect::living::with_host(level, ents, env, cx, target, |host| {
-                    crate::effect::consume::apply_status(effect, kind, host, &mut || {
+                    crate::effect::consume::apply_status(env_data, effect, kind, host, &mut || {
                         roll.unwrap_or(0.0)
                     });
                 });
@@ -128,7 +130,7 @@ pub fn blame_and_die(
     target: EntityId,
     source: DamageSource,
 ) {
-    blame(ents, env.types, target, &source);
+    blame(env.data, ents, env.types, target, &source);
     die(level, ents, env, cx, target, source);
 }
 
@@ -178,13 +180,14 @@ pub(super) fn die(
     // `getExperienceReward` (it draws from the mob's random) only where Vanilla asks for it:
     // a sculk catalyst at the death, else `dropExperience` after the loot.
     let types = env.types;
+    let data = env.data;
     let killer = source.cause;
     let reward_of = |ents: &mut Entities| {
         let reward = ents.mob_mut(target).map_or(0, kinds::experience_reward);
         if baby {
             0
         } else {
-            mob_experience(ents, types, target, killer, reward)
+            mob_experience(data, ents, types, target, killer, reward)
         }
     };
     if let Some(cause) = source.cause
@@ -198,6 +201,8 @@ pub(super) fn die(
     };
     let pos = e.pos();
     let network_id = e.network_id().0;
+    let victim_uuid = e.uuid();
+    let victim_kind = e.kind();
     // `getKillCredit().awardKillScore(this, source)`: the player that hurt it last, else the
     // last attacking mob.
     let credit = ents.mob(target).and_then(|m| {
@@ -228,7 +233,7 @@ pub(super) fn die(
     }
     cx.actions.push(super::super::WorldAction::Level(
         super::super::boss::warden::LevelAction::GameEvent {
-            event: crate::level::game_event::events().entity_die,
+            event: crate::game_events::events().entity_die,
             pos,
             context: crate::level::game_event::GameEventContext::of(Some(target)),
         },
@@ -245,6 +250,10 @@ pub(super) fn die(
         } else {
             0
         };
+    let killer = credit.or(source.cause);
+    let killer_uuid = killer
+        .and_then(|id| ents.store.get(id))
+        .map_or(0, |e| e.uuid());
     if let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityDrops)
         && let Some(e) = ents.store.get(target)
     {
@@ -261,28 +270,30 @@ pub(super) fn die(
             to: crate::hooks::Place::at(pos),
             ..crate::hooks::Event::new(crate::hooks::EventKind::EntityDrops)
         };
-        hooks.event(crate::hooks::HookWorld::split(level, ents), &mut ev);
+        hooks.event_entities(Some(level), ents, &mut ev);
         if let Some(new) = crate::hooks::drops_out(&ev) {
             drops = new;
         }
         experience = crate::hooks::experience_value(ev.value);
     }
-    spawn_death_drops(
-        ents,
-        env,
-        target,
-        credit.or(source.cause),
-        pos,
-        drops,
-        experience,
-    );
+    spawn_death_drops(env, victim_uuid, killer_uuid, pos, drops, experience);
     create_wither_rose(level, ents, env, cx, pos, credit);
+    let victim = if ents.store.detached(target) {
+        None
+    } else {
+        ents.store.get_mut(target)
+    };
     env.out.push(Effect::Died {
         victim: target,
-        killer: credit.or(source.cause),
+        removed_victim: victim.is_none().then_some((victim_uuid, victim_kind)),
+        killer,
         killer_kind: None,
         message: None,
     });
+    let Some(mut victim) = victim else {
+        return;
+    };
+    victim.set_pose(Pose::Dying);
     env.out.push(Effect::Tracking {
         entity: target,
         with_self: false,
@@ -291,9 +302,6 @@ pub(super) fn die(
             event: event::DEATH,
         }),
     });
-    if let Some(mut e) = ents.store.get_mut(target) {
-        e.set_pose(Pose::Dying);
-    }
     env.out.push(Effect::DyingPose(target));
 }
 
@@ -376,7 +384,7 @@ fn charged_creeper_heads(
             if let Some(c) = ents.mob_mut(cause) {
                 super::super::fam::classic::creeper_mut(c).dropped_skulls = true;
             }
-            let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+            let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
             env.out.push(Effect::DropItem {
                 dropper: None,
                 random: item_random,
@@ -414,12 +422,12 @@ fn sculk_catalyst_advancement(
                 Some(k) => DamageSource::of(k),
                 None => entity_source(ents, types.player_attack, player, player),
             };
-            let victim = view::snapshot(ents, target)
+            let victim = view::snapshot(env.data, ents, target)
                 .unwrap_or_else(|| Box::new(EntityView::new(mob_kind.name(), pos)));
             Event::Killed(
                 kind,
                 victim,
-                Box::new(view::damage_view(ents, types, &blow)),
+                Box::new(view::damage_view(env.data, ents, types, &blow)),
             )
         });
     }
@@ -447,11 +455,11 @@ fn death_loot(
         .mob(target)
         .filter(|m| m.kind.family() != super::super::Family::Decor)
         .map(|m| m.equipment.drop_chances)
-        .map(|c| equipment_drop_chances(ents, env.types, source, c));
+        .map(|c| equipment_drop_chances(env.data, ents, env.types, source, c));
     if let Some(chances) = chances
         && let Some(m) = ents.mob_mut(target)
     {
-        super::super::equipment::death_drops(m, killed_by_player, &chances, &mut loot);
+        super::super::equipment::death_drops(env.data, m, killed_by_player, &chances, &mut loot);
         if let Some(block) =
             super::super::fam::classic::try_enderman_mut(m).and_then(|e| e.carried.take())
             && let Some(item) = soulshale_data::registry::ITEM.id(block.block().info().name)
@@ -503,12 +511,12 @@ fn player_killed_entity(
     {
         let types = env.types;
         view::fire(ents, player, TriggerKind::PLAYER_KILLED_ENTITY, |ents| {
-            let victim = view::snapshot(ents, target)
+            let victim = view::snapshot(env.data, ents, target)
                 .unwrap_or_else(|| Box::new(EntityView::new(mob_kind.name(), pos)));
             Event::Killed(
                 TriggerKind::PLAYER_KILLED_ENTITY,
                 victim,
-                Box::new(view::damage_view(ents, types, source)),
+                Box::new(view::damage_view(env.data, ents, types, source)),
             )
         });
     }
@@ -516,17 +524,16 @@ fn player_killed_entity(
 
 /// `dropAllDeathLoot` of a mob: the item entities of the drops, then the experience orbs.
 fn spawn_death_drops(
-    ents: &Entities,
     env: &mut Env<'_>,
-    target: EntityId,
-    killer: Option<EntityId>,
+    target: u128,
+    killer: u128,
     pos: Vec3,
     drops: Vec<crate::item::ItemStack>,
     experience: i32,
 ) {
     for stack in drops {
         // `spawnAtLocation`: an item entity with the default random motion.
-        let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+        let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
         env.out.push(Effect::DropItem {
             dropper: None,
             random: item_random,
@@ -539,12 +546,10 @@ fn spawn_death_drops(
         });
     }
     if experience > 0 {
-        let uuid =
-            |id: Option<EntityId>| id.and_then(|i| ents.store.get(i)).map_or(0, |e| e.uuid());
-        let cause = crate::paper_more::orb_cause(
+        let cause = crate::output::orb_cause(
             crate::hooks::codes::xp_orb_reason::ENTITY_DEATH,
-            uuid(Some(target)),
-            uuid(killer),
+            target,
+            killer,
         );
         env.out.push(Effect::Experience {
             pos,
@@ -576,7 +581,7 @@ pub fn create_wither_rose(
     let rose = ids::WITHER_ROSE.default_state();
     if env.rules.bool(Rule::MOB_GRIEFING)
         && level.block(block_pos).is_air()
-        && crate::block::place::can_survive(rose, block_pos, level)
+        && crate::block::place::can_survive(env.data, rose, block_pos, level)
     {
         cx.actions.push(super::super::WorldAction::SetBlock(
             block_pos,
@@ -588,7 +593,7 @@ pub fn create_wither_rose(
     let Some(item) = soulshale_data::registry::ITEM.id("minecraft:wither_rose") else {
         return;
     };
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
     env.out.push(Effect::DropItem {
         dropper: None,
         random: item_random,
@@ -603,6 +608,6 @@ pub fn create_wither_rose(
 
 /// `ExperienceOrb.award`: the world splits `amount` into orbs from the [`Effect::Experience`].
 pub fn award_experience(env: &mut Env<'_>, pos: Vec3, amount: i32) {
-    let cause = crate::paper_more::OrbCause::default();
+    let cause = crate::output::OrbCause::default();
     env.out.push(Effect::Experience { pos, amount, cause });
 }

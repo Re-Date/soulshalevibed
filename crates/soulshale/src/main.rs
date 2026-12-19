@@ -10,7 +10,6 @@ mod license;
 mod logfile;
 mod logger;
 mod runtime;
-mod settings;
 #[cfg(unix)]
 mod sleep;
 mod terminal;
@@ -45,10 +44,6 @@ Commands:
                    Minecraft version in this version (otherwise chunks are upgraded
                    when they are saved)
   version          Print the version
-  settings get     Print the server settings as one JSON object
-  settings set <json>
-                   Write the keys of a JSON object to server.properties and soulshale.toml
-                   (with --dir <path> the server folder, default: current folder)
   license          Print the licence (LICENSE) and notices (NOTICE); with --third-party
                    the licences of the third-party software in the program
 
@@ -106,7 +101,6 @@ fn main() -> ExitCode {
         Some("export") => export(args),
         Some("upgrade-world") => upgrade_world(args),
         Some("backup") => backup(args),
-        Some("settings") => settings::command(args),
         // For the server it updates to: whether this program can take its players over.
         Some("handover-format") => {
             println!("{}", soulshale_net::handover::FORMAT);
@@ -186,46 +180,7 @@ fn new_builder(dir: &Path, host: &soulshale_server::Host, safe_mode: bool) -> Se
         .version(version())
         .host(host.clone())
         .safe_mode(safe_mode);
-    #[cfg(target_os = "android")]
-    builder.configure(android_defaults);
     builder
-}
-
-/// Android defaults for an embedded server: no updates, no plugin runtimes, no sleep mode.
-/// Keys the operator set in `soulshale.toml` stay as they are; the start disables sleep and
-/// plugins on Android regardless.
-#[cfg(target_os = "android")]
-fn android_defaults(config: &mut soulshale_config::Config) {
-    use soulshale_config::toml::Value;
-
-    fn adapt(
-        config: &mut soulshale_config::Config,
-        key: &str,
-        change: impl Fn(&soulshale_config::toml::Value) -> Option<soulshale_config::toml::Value>,
-    ) {
-        match config.adapt_default(key, change) {
-            Ok(Some((old, new))) => log::debug!("Android default: {key} {old} -> {new}"),
-            Ok(None) => {}
-            Err(e) => log::warn!("Android defaults: {e}"),
-        }
-    }
-
-    adapt(config, "updates.check", |_| Some(Value::Boolean(false)));
-    adapt(config, "updates.auto-update", |_| {
-        Some(Value::Boolean(false))
-    });
-    adapt(config, "plugins.enabled", |_| Some(Value::Boolean(false)));
-    adapt(config, "plugins.openbukkit.auto-setup", |_| {
-        Some(Value::Boolean(false))
-    });
-    adapt(config, "plugins.openbukkit.auto-update", |_| {
-        Some(Value::Boolean(false))
-    });
-    adapt(config, "performance.sleep.after", |value| {
-        value
-            .is_integer()
-            .then(|| Value::String("disabled".to_owned()))
-    });
 }
 
 /// The server folder of `run` (`--dir`) and whether `--safeMode` is given; `None` after an
@@ -254,19 +209,15 @@ fn run(
         return ExitCode::FAILURE;
     };
     // A waiting update (`<program>.new`) replaces the program before anything else.
-    let update_note = if cfg!(target_os = "android") {
-        None
-    } else {
-        match update::on_start() {
-            update::Start::Exit(code) => return code,
-            update::Start::Run(note) => note,
-        }
+    let update_note = match update::on_start() {
+        update::Start::Exit(code) => return code,
+        update::Start::Run(note) => note,
     };
     // The CPU build first, then the plugin runtime: with plugins, the static build gives way to
     // `soulshale-gnu`. In this order the process that logs is the one that decided.
     let baseline = cpu::dispatch(update_note.as_deref());
     let runtime = runtime::dispatch(&dir, &version(), update_note.as_deref());
-    let plugins = !cfg!(target_os = "android") && runtime.plugins();
+    let plugins = runtime.plugins();
     let host = runtime::host();
     let program = host.program.clone();
     #[cfg(unix)]
@@ -332,24 +283,17 @@ fn run(
                 }
                 #[cfg(unix)]
                 {
-                    builder.sleep(!cfg!(target_os = "android"));
+                    builder.sleep(true);
                     if let Some(inherited) = inherited.take() {
                         builder.inherit(inherited);
                     }
                 }
-                builder.memory_release(alloc::release_memory);
-                #[cfg(any(alloc = "jemalloc", alloc = "mimalloc"))]
-                builder.thread_memory_release(alloc::release_thread_memory);
-                #[cfg(alloc = "jemalloc")]
-                builder.allocator_memory(alloc::memory);
+                alloc::install(&mut builder);
                 if let Some(package) = handed.take() {
                     builder.adopt(package);
                 }
                 match builder.start() {
-                    Ok(server) => {
-                        #[cfg(not(target_os = "android"))]
-                        let mut server = server;
-                        #[cfg(not(target_os = "android"))]
+                    Ok(mut server) => {
                         server.check_updates();
                         break server;
                     }

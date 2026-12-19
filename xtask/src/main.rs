@@ -29,12 +29,6 @@
 //! cargo xtask worldgen packs [--sets a,b] [--world-seed N] [--size N] [--area X,Z,N]... [--keep]
 //! cargo xtask light sweep [--seed N] [--seeds N] [--world-seed N]... [--size N] [--kinds a,b] [--keep]
 //! cargo xtask dev [--release] [-- <server args>]
-//! cargo xtask deploy [--host <host>] [--port <port>] [--release]
-//! cargo xtask testserver [--host <host>] provision|status|logs|start|stop|restart [<port>]
-//! cargo xtask testserver [--host <host>] run [--fetch <path>]... -- <xtask args>
-//! cargo xtask testserver [--host <host>] nightly [status | fetch [<run>]]
-//! cargo xtask testserver replays [list [<count>] | divergences | cost | status]
-//! cargo xtask testserver incidents [list [<count>] | show <id> | fetch [<id>...]]
 //! cargo xtask docker [--proxy] [--push] [--in-docker] [--tag <tag>]...
 //! cargo xtask egg [--check] | egg smoke [--image <ref>]
 //! cargo xtask web [--serve <addr>] [--smoke <server folder> [--runs <n>]] [--smoke-browser] [--e2e <relay>]
@@ -43,7 +37,7 @@
 //! cargo xtask loadtest [--server soulshale|paper|folia|both] [--steps <n,...>] [--hold <s>] ...
 //! cargo xtask loadtest weak [--minutes <n>] [--binary <file>] [--rule <key>=<value>]... [--small] [--expect-view-distance <n>] [--hold-view-distance <n>] [--max-owned-mib <n>]
 //! cargo xtask bench all|<scenario>... [--servers <a,b>] [--publish] [--no-deploy] [--repeat <n>]
-//! cargo xtask bench list | report | publish <time|latest|results.json> | nightly [--no-push]
+//! cargo xtask bench list | report | publish <time|latest|results.json>
 //! cargo xtask bench gate <results.json> [--baseline <latest.json>] [--history <history.json>] [--steps <done.txt>] [--present-only | --scenarios <a,b>]
 //! cargo xtask bench commands <scenario>
 //! cargo xtask bench pins [<minecraft version>]
@@ -51,6 +45,7 @@
 //! cargo xtask size [--update] | size --binary <file> --key <os-arch/file> [--update] [--warn]
 //! cargo xtask idle-cpu [--binary <file>] [--loadbot <file>] [--seconds N]
 //! cargo xtask join-stall [--binary <file>] [--loadbot <file>]
+//! cargo xtask light-check [--runs <n>] [--radius <blocks>] [--workers <n>] [--binary <file>]
 //! cargo xtask callgrind -p <package> (--test <name> | --bench <name> | --lib) [--base <rev>] [--set K=V,...]... [-- <args>]
 //! cargo xtask microbench ab <A> <B> [<filter>] [-p <package>]... [--rounds <n>] [--measure-ms <ms>] [--host <host>]
 //! cargo xtask setup [--global] | regen
@@ -78,10 +73,14 @@ mod data;
 mod devenv;
 mod docker;
 mod egg;
+mod facade_check;
 mod golden;
 mod host_locks;
+mod ident_check;
 mod idlecpu;
 mod joinstall;
+mod layer_check;
+mod lightcheck;
 mod lints;
 mod loadtest;
 mod merge;
@@ -201,11 +200,13 @@ pub const USAGE: &str = "usage:
       always when a side does not run: a recorder JVM that does not start or dies, an input
       that cannot be queued, or no scenario compared (#1036). parity replay and parity
       fluids take --report-divergences too.
+  cargo xtask diagnose <run directory> <step> [seed [repro.json] | recording directory]
+      Repeat a recorded check in an isolated checkout of HEAD, without publication.
   cargo xtask parity replay <recording dir | port:name | port:latest>... [--ticks N] [--jobs N]
       Replay recorded server sessions (debug.session-recording, #152) in Vanilla and
       Soulshale on its world snapshot and compare them tick by tick; a divergence is shrunk
-      like a random one. `30001:latest` (or `30001:<name>`) fetches a recording of the test
-      server into target/recordings/ first. --ticks replays only the first N ticks. Writes
+      like a random one. `30001:latest` (or `30001:<name>`) fetches a recording from SOULSHALE_TEST_HOST
+      into target/recordings/ first. --ticks replays only the first N ticks. Writes
       target/parity-fuzz/ (sessions/<name>.json, found/, summary.md with one line per
       session and the distinct divergences).
   cargo xtask parity kit <dir>
@@ -219,7 +220,6 @@ pub const USAGE: &str = "usage:
       Vanilla's per-tick checksums are recorded once per golden key into $SOULSHALE_GOLDENS/
       <key>/soak/; Soulshale stops at the first differing tick, Vanilla is re-run to that
       tick and the full diff goes to target/parity-soak/<scenario>.md (summary.md lists all).
-      Runs nightly on soulshale-test2 (scripts/testserver/nightly.sh).
   cargo xtask parity quick [-- <command>...]
       The quick tier of the parity scenarios (#257; by hand, the full check runs them all): the fast
       scenarios without the slow ones of crates/soulshale-test/scenarios/quick-skip.txt against
@@ -262,7 +262,7 @@ pub const USAGE: &str = "usage:
       every tick is compared; divergences are shrunk into target/parity-fluids/found/
       (summary.md). --synthetic skips the Vanilla preparation. --adopt N makes the first N
       equal synthetic scenarios fast parity scenarios (scenarios/fluid_fuzz_<seed>.json)
-      with their goldens. Runs nightly on soulshale-test2.
+      with their goldens.
   cargo xtask parity coverage [--jobs N] [--heap SIZE] [--fuzz-minutes N] [--report-only]
                               [--history FILE] [<scenario>...]
   cargo xtask parity coverage --trend [FILE]
@@ -275,8 +275,7 @@ pub const USAGE: &str = "usage:
       class and method). --report-only re-reads the coverage data of the last run; scenario
       names record just those. --heap sets each recorder JVM's -Xmx (default 4g). --history
       appends the run's gameplay and per-system figures (instructions/branches %) as one JSON
-      line to FILE (the nightly: /var/lib/soulshale-nightly/coverage-history.jsonl); --trend
-      prints that history as Markdown (default FILE target/parity-coverage/history.jsonl).
+      line to FILE; --trend prints that history as Markdown (default FILE target/parity-coverage/history.jsonl).
   cargo xtask roundtrip [--legs a,b] [--jobs N] [--release] [--compare-only]
       World round trips (#476): a test world built from xtask/roundtrip/seed.commands (block
       entities, entities, items with components, a player, game rules, saved data, PDC) goes
@@ -291,11 +290,11 @@ pub const USAGE: &str = "usage:
       downloaded at run time into ~/.cache/soulshale/roundtrip/. --jobs runs that many legs at
       once, --release builds Soulshale with release-fast. Writes target/roundtrip/summary.md
       and diff-<pair>-<world>.txt; --compare-only compares the worlds of the last run again
-      (after an allow-list change). Runs nightly on soulshale-test2.
+      (after an allow-list change).
   cargo xtask robustness [--only a,b] [--jobs N] [--debug] [--no-bukkit] [--plugin JAR] [--list]
       What server owners do to their folder (#713): config files, world parts and folders
       deleted, files truncated or garbled, invalid TOML/properties/JSON/YAML, read-only files
-      and folders, kill -9 during a save, a full disk (tmpfs, needs sudo), two servers on one
+      and folders, kill -9 during a save, a full disk (tmpfs, Linux user namespaces), two servers on one
       folder, level-name/profile/layout/world-format switched back and forth, worlds copied
       from and to Vanilla and Paper. Each scenario copies a base folder (a world with markers
       in every dimension, a player with items, a Bukkit plugin with the layer), applies its
@@ -304,7 +303,7 @@ pub const USAGE: &str = "usage:
       copy of every damaged file it replaces and not panic. --only picks scenarios or groups
       (--list shows them), --jobs runs that many at once (default 2), --no-bukkit leaves the
       plugin out. Findings listed in xtask/robustness/known.txt do not fail the run. Writes
-      target/robustness/summary.md and result.json. Runs nightly on soulshale-test2.
+      target/robustness/summary.md and result.json.
   cargo xtask worldgen sweep [--seed N] [--seeds N] [--world-seed N]... [--size N] [--kinds a,b] [--keep]
       World generation against Vanilla (#223): for --seeds world seeds (default 3, derived from
       --seed, default the day number; or the given --world-seed values) and every kind
@@ -314,7 +313,6 @@ pub const USAGE: &str = "usage:
       soulshale-worldgen/tests/vanilla_sweep.rs generates them with Soulshale and compares
       blocks, biomes, heightmaps, ticks, structure starts and references and block entities.
       Writes target/worldgen-sweep/summary.md (--keep keeps the Vanilla areas in vanilla/).
-      Runs nightly on soulshale-test2.
   cargo xtask worldgen packs [--sets a,b] [--world-seed N] [--size N] [--area X,Z,N]... [--keep]
       The worldgen sweep with popular worldgen data packs (sets vanilla, terralith, tectonic,
       terralith+tectonic, incendium, nullscape, structory; --sets picks some): the newest pack
@@ -330,7 +328,7 @@ pub const USAGE: &str = "usage:
       LightSweep.java), then the ignored test soulshale-light/tests/vanilla_light_sweep.rs
       lights the same blocks with Soulshale, replays the changes and compares the light a
       client receives after generation and after every batch. Writes
-      target/light-sweep/summary.md. Runs nightly on soulshale-test2.
+      target/light-sweep/summary.md.
   cargo xtask vectors
       Record the packet test vectors (play packets, system chat texts, command trees and
       suggestions in crates/*/tests/vectors) again from the pinned Vanilla server, with two
@@ -343,38 +341,6 @@ pub const USAGE: &str = "usage:
       crates/soulshale-test/goldens/blessed/ (intended differences, non-vanilla profiles).
   cargo xtask dev [--release] [-- <server args>]
       Build and run the server in ./run (debug build; --release uses the release-fast profile).
-  cargo xtask deploy [--host <host>] [--port <port>] [--release]
-      Build the server (release-fast; --release for the full release profile) and install it on
-      the test server as soulshale@<port>.service. <port> is 30003-30999, default 30003
-      (30001, 30002 and the proxy follow dev automatically).
-      The SSH host is --host, else SOULSHALE_TEST_HOST, else soulshale-test (soulshale-test2:
-      the internal server for experiments, offline mode).
-  cargo xtask testserver [--host <host>] provision|status|logs|start|stop|restart [<port>]
-      provision runs scripts/testserver/provision.sh on the test server (idempotent; on
-      soulshale-test2 scripts/testserver/provision-test2.sh; on soulshale-bench, the benchmark
-      server, provision.sh with the role bench: benchmark instances and hardening only); status
-      lists the services, ports,
-      the last auto-deploys and incidents (soulshale-test2: lock, disk, last nightly run); the
-      others act on soulshale@<port> (default 30001). Host as for deploy.
-  cargo xtask testserver [--host <host>] run [--fetch <path>]... -- <xtask args>
-      Heavy tests and experiments on soulshale-test2 (default host): wait for its lock, copy
-      this checkout (without target/ and .git/) to /opt/soulshale-work/src there, run
-      `cargo xtask <xtask args>` in it, then copy the --fetch paths (relative to the checkout,
-      e.g. target/parity-fuzz) back. Example: testserver run --fetch target/parity-fuzz --
-      parity fuzz --minutes 30.
-  cargo xtask testserver [--host <host>] nightly [status | fetch [<run>]]
-      The nightly heavy tests on soulshale-test2 (scripts/testserver/nightly.sh, 00:30
-      Europe/Berlin): summaries of the newest runs, or download one run (default the newest)
-      into target/nightly/.
-  cargo xtask testserver replays [list [<count>] | divergences | cost | status]
-      The replay worker on soulshale-test2 (#392, every 20 minutes outside the nightly window):
-      the replayed sessions with their verdicts (default the newest 30), the divergences to
-      ticket (kept with recording and repro), the replay cost per minute of playtime, or
-      whether it runs and what is left to replay.
-  cargo xtask testserver incidents [list [<count>] | show <id> | fetch [<id>...]]
-      Crashes and suspicious disconnects that soulshale-incidents saved on the test server:
-      list the newest (default 20), show one (summary and backtrace), or download bundles into
-      target/incidents/<id>/ (without ids: all not downloaded yet).
   cargo xtask web [--serve <addr>] [--smoke <server folder> [--runs <n>]]
       Build the web shell (the server in a browser tab) into target/web/ with the WASI SDK in
       WASI_SDK_PATH. --serve serves it with cross-origin isolation (default 127.0.0.1:8080);
@@ -393,7 +359,7 @@ pub const USAGE: &str = "usage:
       <registry>/<name>). --proxy builds the proxy image instead (target proxy), named
       $SOULSHALE_IMAGE-proxy.
       The static binaries are cross-compiled here with cargo-zigbuild (--in-docker builds them
-      in the image instead). Builds on $DOCKER_HOST, the local engine, or else the test server
+      in the image instead). Builds on $DOCKER_HOST, the local engine, or SOULSHALE_TEST_HOST
       over SSH. --push logs in as $SOULSHALE_REGISTRY_USER (default deploy) with the password
       from $PRIVATE_DOCKER_REPO_KEY and pushes; without it the image is loaded into the engine.
   cargo xtask egg [--check]
@@ -414,12 +380,12 @@ pub const USAGE: &str = "usage:
                        [--movement <movement>] [--hold <s>] [--settle <s>]
                        [--join-rate <per s>] [--chat <s>]
                        [--view-distance <n>] [--release] [--no-deploy] [--no-gate]
-                       [--limits 4c8g|10c8g|3c6g|1c1g] [--rule <key>=<value>]...
+                       [--limits 4c8g|10c8g|3c6g|2c4g|1c1g] [--rule <key>=<value>]...
                        [--fresh-players] [--fresh-world] [--binary <file>]
                        [--plugin <dir> [--plugin-set <toml line>]...]...
       Scaling benchmark: tools/loadbot bots against soulshale@30901 (deployed from this
       checkout) and the Paper reference paper-loadtest on 30900, both offline mode on the
-      benchmark server soulshale-bench (SOULSHALE_BENCH_HOST overrides it) and only running
+      benchmark server (SOULSHALE_BENCH_HOST) and only running
       during the run; the bots run there too, on the CPUs the server's profile leaves free. Steps default to 50,100,250,500,1000,2000,5000,
       each held 60 s after --settle seconds (default 0); chat is off by default (--chat sets
       seconds between messages per bot). The server runs under the fixed hardware profile
@@ -462,8 +428,8 @@ pub const USAGE: &str = "usage:
                             [--hold-view-distance <n>] [--max-owned-mib <n>]
       Weak hardware under a realistic mixed load, on this machine (#270): the server from
       this checkout (or --binary) with a fresh world on one CPU (--cpu, default the first one
-      allowed) and 1 GiB (systemd-run scope as root or via the soulshale-limited helper of
-      soulshale-test2; else only pinned), offline mode on --port (default 30950), difficulty
+      allowed) and 1 GiB (systemd-run scope as root or via the soulshale-limited helper;
+      else only pinned), offline mode on --port (default 30950), difficulty
       normal. tools/loadbot on the other CPUs: 3 explorers fly at sprint speed through new
       terrain (view distance 10), 3 survival players walk, build, break and fight mobs near
       the spawn (view distance 8), one player each stands at an animal farm (500 cows) and a
@@ -478,15 +444,14 @@ pub const USAGE: &str = "usage:
       performance.overload.memory-percent), fell below --hold-view-distance after reaching
       it, or the memory the server holds itself (its
       cgroup's anon + shmem) went above --max-owned-mib; the smallest machines: --small --memory-mib 128
-      --expect-view-distance 4. On soulshale-test2:
-      cargo xtask testserver run --fetch target/loadtest-weak -- loadtest weak
+      --expect-view-distance 4.
   cargo xtask bench all|<scenario>... [--servers <server,...>] [--publish] [--no-deploy]
                                      [--limits 4c8g|1c1g] [--repeat <n>]
       Benchmark suite (`bench list` shows the scenarios): every scenario against Soulshale
       (soulshale@30901, deployed from this checkout) with the vanilla and with the paper rule
       profile, Vanilla and Paper (taking turns on 30900), or the proxies Velocity and soulshale-proxy,
       with the same settings and a new world each (`soulshale-bench` on the benchmark server
-      soulshale-bench, SOULSHALE_BENCH_HOST overrides it). Player load from tools/loadbot
+      set by SOULSHALE_BENCH_HOST). Player load from tools/loadbot
       there; command-built scenarios (redstone, mobs, farm, monsters, villagers, mobs-far,
       items, hoppers, TNT, fluids, light) use console commands and one observer bot. A server
       that lacks a
@@ -507,10 +472,11 @@ pub const USAGE: &str = "usage:
       reliable runs as their base.
   cargo xtask ab <A> <B> [--rounds <n>] [--until <pct> [--max-rounds <n>]] [--a-rule <k=v>]...
                  [--b-rule <k=v>]... [--host <host>] -- loadtest <args> | bench <scenario>... <args>
-      Before/after comparison of two server builds on the first free A/B machine:
-      soulshale-bench2, or the benchmark mini-PC outside its nightly series (a pair starts
-      there only with an hour left before 03:00 Europe/Berlin and gives it up when its runs say
-      it would not end in time; --host takes only the one machine). A and B always run on the
+                 | pregen [--workers <n,...>] [--radius <blocks,...>] [--cpus <list>|auto]
+                 | micro -p <package> --bench <name> [<filter>] [--rounds <n>]
+      Before/after comparison of two server builds on the first free A/B machine
+      (SOULSHALE_AB_HOST, SOULSHALE_NIGHTLY_HOST outside its reserved window,
+      or just the machine selected by --host). A and B always run on the
       same machine; the summary names it and its noise (A/A spread). <A> and <B> are git
       revisions (built with release-fast in the worktree target/ab/tree on the build box through
       buildbox-run, here when the box is not available; cached per commit in target/ab/bin) or
@@ -536,10 +502,30 @@ pub const USAGE: &str = "usage:
       pair waits for its lock takes nothing it needs) and deletes it when the pair ends; a file
       missing from it fails the pair with its name. Fails when no run produced a result, when the CPU model changed
       during the pair; numbers of different days only compare on the same CPU model.
+      Once both builds are done the pair joins the team's A/B queue (SOULSHALE_AB_QUEUE,
+      default ~/.local/state/soulshale-ab): first come, first served over all A/B machines; only
+      the earliest waiting pair that may use a machine asks for its lock, so the next free
+      machine takes the next pair. Run it with start_job and end the turn: the job ends with
+      the summary. `pregen` measures pre-generation with scripts/bench/pregen-ab.py on the A/B
+      machine: fresh world (fixed seed), the server pinned to --cpus (auto: one thread of each
+      of the first five physical cores), a warm-up area, then a square of --radius blocks
+      (default 1024) per --workers count (default 1,4); compares chunks/s, CPU ms per chunk and
+      peak RSS; revisions are built with release and the published allocator
+      (release-allocator), so a pregen pair compares the published build.
+      `micro` runs one micro bench binary (tools/microbench) of both revisions (release-fast,
+      all features of the package) pinned to one thread of every physical core but the first,
+      500 ms per benchmark, 6 rounds unless --rounds; compares each benchmark's median time per
+      iteration (not the plugin host's dispatch bench: use cargo xtask microbench ab).
       E.g. cargo xtask ab origin/dev HEAD -- loadtest --steps 100,500 --fresh-world
+           cargo xtask ab origin/dev HEAD -- pregen --radius 1024,2048
+           cargo xtask ab origin/dev HEAD -- micro -p soulshale-light --bench light
+  cargo xtask ab status
+      The A/B queue: the pairs measuring (machine, since, expected end) and waiting in order
+      with their expected start and machine (estimates from the measuring times of earlier
+      pairs with the same command), and each A/B machine's own lock, queue and nightly series.
   cargo xtask bench locks
-      The benchmark lock of every benchmark machine (soulshale-bench2, soulshale-bench,
-      soulshale-minipc): who holds it, whether the nightly series is under way, who waits. A run
+      The benchmark lock of each configured benchmark machine: who holds it, whether the
+      nightly series is under way, who waits. A run
       that finds the nightly series holding a lock gives up at once instead of waiting for hours
       (SOULSHALE_BENCH_WAIT_SERIES=1 waits).
   cargo xtask bench publish <time|latest|results.json>
@@ -562,21 +548,11 @@ pub const USAGE: &str = "usage:
       benchmarks/results/history.json); thresholds in benchmarks/gate.toml. --present-only checks only the scenarios in the run (the 1c1g
       runs); --scenarios only these, each of which must be in the run (a night measures a few
       sections of the series, #896). Prints the verdict and fails when the run is not normal.
-      scripts/bench/publish-nightly.sh runs it before publishing a nightly run.
   cargo xtask bench pins [<minecraft version>]
       Pins PaperMC, the benchmark's Paper reference, to the newest build (any channel; the
       channel goes into the published results) of the pinned Minecraft version
-      (data/vanilla/version.toml) in scripts/testserver/provision.sh and provision-test2.sh.
-      Vanilla needs no pin: `testserver provision` installs the server jar of
-      data/vanilla/version.toml. Provision the benchmark machines afterwards: `bench` reads the
-      reference jars before the first scenario and refuses to start while one speaks another
-      protocol than the bots. `version update` runs it.
-  cargo xtask bench nightly [--no-push]
-      When origin/dev has code newer than the published results: runs `bench all --publish` in
-      the worktree target/bench/tree and commits the results on the branch
-      bench/results-<date> (pushed unless --no-push; then hand it to the normal landing).
-      Then runs `loadtest --steps 1000,2000,5000` on the same commit (#88 is judged from these
-      quiet night runs; results under /opt/soulshale/bench/results on the test server).
+      (data/vanilla/version.toml) in scripts/bench/references.env. Update the comparison
+      servers after pinning. `bench` checks their protocols before the first scenario.
   cargo xtask lints [--since <rev>]
       The clean-code check (#502): runs clippy over the workspace and fails on any warning
       and on any source file longer than 1500 lines. --since lints only the packages a
@@ -620,6 +596,12 @@ pub const USAGE: &str = "usage:
       respawn. Fails when no tick finished for 1 s (watchdog), the server falls behind, or a
       player does not get in or is disconnected. Builds both binaries (release-fast) unless
       given. Linux only.
+  cargo xtask light-check [--runs <n>] [--radius <blocks>] [--workers <n>] [--binary <file>]
+      The stored light guard: pregenerates a fresh Anvil world per run (fixed seed, a square
+      of the radius around 1000000,1000000; defaults 4 runs, 384 blocks, 4 workers) and
+      relights every chunk from its stored blocks (soulshale-light stored_world_light); fails
+      when the stored light of any chunk differs in any run. Builds the server (release-fast)
+      unless given.
   cargo xtask callgrind -p <package> (--test <name> | --bench <name> | --lib) [--base <rev>]
                         [--profile <name>] [--set K=V[,K=V...]]... [--top N] [--jobs N]
                         [-- <test binary args>]
@@ -644,7 +626,7 @@ pub const USAGE: &str = "usage:
       target/microbench/runs/<time>/summary.md: per benchmark the medians of both sides, the
       change, the noise (robust spread of a side's rounds) and a verdict (faster/SLOWER when a
       rank test separates the rounds and the change exceeds the noise). --host runs the binaries on
-      that machine under its benchmark lock (e.g. the quiet A/B machine soulshale-bench2).
+      that machine under its benchmark lock.
   cargo xtask setup [--global]
       Install the git merge driver `soulshale` for the files .gitattributes marks (Cargo.lock,
       golden KEYS.toml, the egg, Cargo.toml, module lists, the rule catalogue): parallel
@@ -702,6 +684,12 @@ fn main() -> ExitCode {
         ["golden", "bless", names @ ..] => golden::bless(&repo_root(), names),
         ["vectors"] => vectors::capture(&repo_root()),
         ["place-tags"] => place_tags::run(&repo_root()),
+        ["diagnose", rest @ ..] => devenv::run(
+            std::process::Command::new("python3")
+                .current_dir(repo_root())
+                .arg("scripts/diagnose.py")
+                .args(rest),
+        ),
         ["parity", "fuzz", rest @ ..] => parity::fuzz(&repo_root(), rest),
         ["parity", "replay", rest @ ..] => parity::replay(&repo_root(), rest),
         ["parity", "kit", out] => parity::kit(&repo_root(), Path::new(out)),
@@ -718,8 +706,6 @@ fn main() -> ExitCode {
         ["worldgen", "packs", rest @ ..] => worldgen::packs(&repo_root(), rest),
         ["light", "sweep", rest @ ..] => worldgen::light_sweep(&repo_root(), rest),
         ["dev", rest @ ..] => devenv::dev(&repo_root(), rest),
-        ["deploy", rest @ ..] => devenv::deploy(&repo_root(), rest),
-        ["testserver", rest @ ..] => devenv::testserver(&repo_root(), rest),
         ["docker", rest @ ..] => docker::run_docker(&repo_root(), rest),
         ["egg", rest @ ..] => egg::run(&repo_root(), rest),
         ["web", rest @ ..] => web::run(&repo_root(), rest),
@@ -737,6 +723,7 @@ fn main() -> ExitCode {
         ["size", rest @ ..] => size::run(&repo_root(), rest),
         ["idle-cpu", rest @ ..] => idlecpu::run(&repo_root(), rest),
         ["join-stall", rest @ ..] => joinstall::run(&repo_root(), rest),
+        ["light-check", rest @ ..] => lightcheck::run(&repo_root(), rest),
         ["callgrind", rest @ ..] => callgrind::run(&repo_root(), rest),
         ["microbench", rest @ ..] => microbench::run(&repo_root(), rest),
         ["setup", rest @ ..] => merge::setup(rest),
@@ -745,7 +732,15 @@ fn main() -> ExitCode {
         ["merge-driver", base, ours, theirs, marker, path] => {
             merge::driver(base, ours, theirs, marker, path)
         }
-        _ => Err(USAGE.to_owned()),
+        [_, ..] => match std::env::var_os("SOULSHALE_XTASK") {
+            Some(handler) => devenv::run(
+                std::process::Command::new(handler)
+                    .current_dir(repo_root())
+                    .args(&args),
+            ),
+            None => Err(USAGE.to_owned()),
+        },
+        [] => Err(USAGE.to_owned()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -831,6 +826,3 @@ mod profile_guard_tests {
         }
     }
 }
-
-#[cfg(test)]
-mod nightly_status_tests;

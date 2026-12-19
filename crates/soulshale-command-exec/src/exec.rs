@@ -12,8 +12,7 @@ use soulshale_command::values::GameMode as ArgGameMode;
 use soulshale_config::GameMode;
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
-use soulshale_game::player::chat::ChatMessage;
-use soulshale_game::player::join::{self, display_name, game_mode_name, set_game_mode};
+use soulshale_game::player::{self, ChatMessage, display_name, game_mode_name, set_game_mode};
 use soulshale_protocol::chat::ChatTypeBound;
 use soulshale_protocol::packets::play::clientbound::{PlayerInfoUpdate, info_action};
 use soulshale_protocol::text::{Arg, ClickEvent, Color, Component, HoverEvent, NamedColor};
@@ -63,7 +62,7 @@ pub fn broadcast_game_mode(global: &Parts<'_>, uuid: u128, mode: GameMode) {
         global.roster.players.broadcast_info(
             &PlayerInfoUpdate {
                 actions: info_action::UPDATE_GAME_MODE,
-                ..join::player_info_add([&entry])
+                ..player::player_info_add([&entry])
             },
             None,
         );
@@ -83,7 +82,7 @@ fn apply_game_mode(
     let Some(id) = find_player(&level.entities, uuid) else {
         return false;
     };
-    let near_ground = mode != GameMode::Spectator && join::in_range_of_ground(level, id);
+    let near_ground = mode != GameMode::Spectator && player::in_range_of_ground(level, id);
     let Some(player) = level.entities.player_mut(id) else {
         return false;
     };
@@ -131,6 +130,17 @@ pub fn enforce_game_mode(
     if target.game_mode == mode || !frame.game_mode_change(target.uuid, target.game_mode, mode) {
         return false;
     }
+    apply_approved_game_mode(level, global, frame, target, mode)
+}
+
+/// Applies a change after the caller fired the cancellable event with its world access.
+pub fn apply_approved_game_mode(
+    level: &mut Level,
+    global: &Parts<'_>,
+    frame: &dyn crate::CommandFrame,
+    target: &Target,
+    mode: GameMode,
+) -> bool {
     if target.entity.is_some() {
         return apply_game_mode(
             level,
@@ -159,28 +169,8 @@ pub fn game_mode(
 ) -> i32 {
     let mut count = 0;
     for target in targets {
-        if target.game_mode == mode || !frame.game_mode_change(target.uuid, target.game_mode, mode)
-        {
+        if !enforce_game_mode(level, global, frame, &target, mode) {
             continue;
-        }
-        if target.entity.is_some() {
-            let changed = apply_game_mode(
-                level,
-                (global, target.world),
-                frame,
-                target.uuid,
-                mode,
-                || {
-                    broadcast_game_mode(global, target.uuid, mode);
-                },
-            );
-            if !changed {
-                continue;
-            }
-        } else {
-            // On another world: the tab list changes now, the player on its world.
-            broadcast_game_mode(global, target.uuid, mode);
-            apply_in_world(frame, &target, mode);
         }
         count += 1;
         if source.uuid() == Some(target.uuid) {
@@ -197,7 +187,7 @@ pub fn game_mode(
                 .world
                 .level
                 .rules()
-                .bool(soulshale_game::survival::rules::Rule::SEND_COMMAND_FEEDBACK);
+                .bool(soulshale_game::survival::Rule::SEND_COMMAND_FEEDBACK);
             if feedback && let Some((sink, _)) = global.roster.players.connection(Uuid(target.uuid))
             {
                 sink.send(
@@ -261,7 +251,6 @@ pub fn teleport_local(
     x_rot: f32,
     cause: u32,
 ) -> Result<(), CommandError> {
-    use soulshale_protocol::packets::play::clientbound::relative;
     if !in_spawnable_bounds(pos) {
         return Err(CommandError::new(
             "commands.teleport.invalidPosition",
@@ -271,40 +260,80 @@ pub fn teleport_local(
     let Some(id) = target.entity else {
         return Ok(());
     };
-    let (mut pos, mut y_rot, mut x_rot) = (pos, y_rot, x_rot);
-    if level.entities.player(id).is_some()
-        && let Some(hooks) = level.hooks_for(soulshale_game::hooks::EventKind::PlayerTeleport)
-    {
-        let to = soulshale_game::hooks::Place::looking(pos, y_rot, x_rot);
-        let hooks: &dyn soulshale_game::hooks::GameHooks = &*hooks;
-        let Some(place) = soulshale_game::player::movement::teleport_event(
-            Some(hooks),
-            soulshale_game::hooks::HookWorld::of(level),
-            id,
-            cause,
-            to,
-        ) else {
+    let Some(place) = teleport_destination(level, id, pos, y_rot, x_rot, cause) else {
+        return Ok(());
+    };
+    if let Some(world) = place.world {
+        if let Some(world) = plugin_world(global, world) {
+            move_to_world(
+                global,
+                frame,
+                target,
+                world,
+                place.vec(),
+                Some((place.yaw, place.pitch)),
+                None,
+            );
             return Ok(());
-        };
-        if let Some(world) = place.world {
-            if let Some(world) = plugin_world(global, world) {
-                move_to_world(
-                    global,
-                    frame,
-                    target,
-                    world,
-                    place.vec(),
-                    Some((place.yaw, place.pitch)),
-                    None,
-                );
-                return Ok(());
-            }
-        } else {
-            (pos, y_rot, x_rot) = (place.vec(), place.yaw, place.pitch);
         }
+        apply_teleport(level, id, pos, relatives, y_rot, x_rot);
+    } else {
+        apply_teleport(level, id, place.vec(), relatives, place.yaw, place.pitch);
     }
+    Ok(())
+}
+
+fn teleport_destination(
+    level: &Level,
+    id: soulshale_world::entity::EntityId,
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+    cause: u32,
+) -> Option<soulshale_game::hooks::Place> {
+    use soulshale_game::hooks::{EventKind, HookWorld, Place};
+    let to = Place::looking(pos, yaw, pitch);
+    if level.entities.player(id).is_some()
+        && let Some(hooks) = level.hooks_for(EventKind::PlayerTeleport)
+    {
+        return player::teleport_event(Some(&*hooks), HookWorld::of(level), id, cause, to);
+    }
+    Some(to)
+}
+
+/// A synchronous player move cannot accept a delayed world transfer or an unloaded destination.
+pub fn teleport_local_player(
+    level: &mut Level,
+    id: soulshale_world::entity::EntityId,
+    pos: Vec3,
+    yaw: f32,
+    pitch: f32,
+) -> bool {
+    if level.entities.player(id).is_none() {
+        return false;
+    }
+    let cause = soulshale_abi::events::teleport_cause::PLUGIN;
+    let Some(place) = teleport_destination(level, id, pos, yaw, pitch, cause) else {
+        return false;
+    };
+    let pos = place.vec();
+    place.world.is_none()
+        && in_spawnable_bounds(pos)
+        && level.is_loaded(soulshale_base::BlockPos::containing(pos.x, pos.y, pos.z))
+        && apply_teleport(level, id, pos, 0, place.yaw, place.pitch)
+}
+
+fn apply_teleport(
+    level: &mut Level,
+    id: soulshale_world::entity::EntityId,
+    pos: Vec3,
+    relatives: i32,
+    y_rot: f32,
+    x_rot: f32,
+) -> bool {
+    use soulshale_protocol::packets::play::clientbound::relative;
     // `ServerPlayer.teleportTo`: a sleeper leaves its bed first.
-    soulshale_game::survival::sleep::stop_sleep_in_bed(
+    soulshale_game::survival::stop_sleep_in_bed(
         level,
         id,
         true,
@@ -313,7 +342,7 @@ pub fn teleport_local(
     );
     let entities = &mut level.entities;
     let Some(entity) = entities.store.get(id) else {
-        return Ok(());
+        return false;
     };
     let current = entity.pos();
     let rot = entity.rot();
@@ -384,7 +413,7 @@ pub fn teleport_local(
             current,
             flags.contains(EntityFlags::ON_GROUND),
         );
-        return Ok(());
+        return true;
     };
     let sink = std::sync::Arc::clone(&player.connection.sink);
     player
@@ -410,7 +439,7 @@ pub fn teleport_local(
             entity.set_flags(EntityFlags::ON_GROUND, true);
         }
     }
-    Ok(())
+    true
 }
 
 /// `%f` of `String.format(Locale.ROOT, ...)`.
@@ -728,10 +757,13 @@ pub fn move_to_world(
     rotation: Option<(f32, f32)>,
     cause: Option<u32>,
 ) {
-    let _ = global;
+    let dims = global.world.dimensions.clone();
+    let generation = dims.generation(world);
     let uuid = target.uuid;
     frame.run_in_world(target.world, move |w| {
-        w.teleport_to_world(uuid, world, pos, rotation, cause);
+        if dims.is_loaded(world) && dims.generation(world) == generation {
+            w.teleport_to_world(uuid, world, pos, rotation, cause);
+        }
     });
 }
 
@@ -1114,9 +1146,8 @@ pub fn whitelist_reload(source: &CommandSource, global: &Parts<'_>) -> i32 {
     1
 }
 
-/// `StopCommand`.
-/// `SaveAllCommand`: saves everything, chunks also after `/save-off`; with `flush` the
-/// success message comes once everything is on disk.
+/// `SaveAllCommand`: saves everything, chunks also after `/save-off`. The return value
+/// reports acceptance; the source gets the result after the writes finish.
 pub fn save_all(
     source: &CommandSource,
     global: &Parts<'_>,
@@ -1128,18 +1159,30 @@ pub fn save_all(
         Component::translatable("commands.save.saving", vec![]),
         false,
     );
-    let source = source.clone();
-    let then = move || {
-        source.send_success(
-            &source.global(),
-            Component::translatable("commands.save.success", vec![]),
-            true,
-        );
+    let reply = source.clone();
+    let then = move |saved| {
+        if saved {
+            reply.send_success(
+                &reply.global(),
+                Component::translatable("commands.save.success", vec![]),
+                true,
+            );
+        } else {
+            reply.send_failure(
+                &reply.global(),
+                Component::translatable("commands.save.failed", vec![]),
+            );
+        }
     };
-    if !frame.save_all(flush, Box::new(then)) {
-        return 0;
+    if frame.save_all(flush, Box::new(then)) {
+        1
+    } else {
+        source.send_failure(
+            global,
+            Component::translatable("commands.save.failed", vec![]),
+        );
+        0
     }
-    1
 }
 
 /// `SaveOnCommand` and `SaveOffCommand`.

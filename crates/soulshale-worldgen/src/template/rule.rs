@@ -6,15 +6,16 @@ use soulshale_base::BlockPos;
 use soulshale_base::jcast;
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_datapack::LoadedPacks;
-use soulshale_nbt::{Compound, List, Tag};
+use soulshale_nbt::{Compound, Tag};
 
 use super::qualified_str;
 use super::settings::TemplateRandom;
 use crate::Error;
+use crate::blocks::BlockSet;
 use crate::blocks::parse_block_state;
-use crate::blocks::{BlockSet, qualify};
 use crate::feature::region::WorldGenRegion;
 use crate::feature::{field, float_field, int_or};
+use soulshale_data::registry::qualify;
 
 /// `RuleTest` (registry `rule_test`, dispatched on `predicate_type`).
 #[derive(Clone, Debug)]
@@ -251,7 +252,7 @@ impl BlockEntityModifier {
         Ok(match kind.as_str() {
             "minecraft:clear" => Self::Clear,
             "minecraft:passthrough" => Self::Passthrough,
-            "minecraft:append_static" => match json_to_nbt(field(json, "data")?) {
+            "minecraft:append_static" => match soulshale_nbt::json::convert(field(json, "data")?) {
                 Tag::Compound(tag) => Self::AppendStatic(tag),
                 _ => return Err(Error::new("append_static data is not a compound")),
             },
@@ -297,25 +298,6 @@ pub fn merge(target: &mut Compound, other: &Compound) {
             continue;
         }
         target.insert(name, value.clone());
-    }
-}
-
-/// `JsonOps` → `NbtOps` conversion of `CompoundTag.CODEC`: numbers become doubles, booleans
-/// bytes.
-fn json_to_nbt(json: &Value) -> Tag {
-    match json {
-        Value::Null => Tag::Compound(Compound::new()),
-        Value::Bool(b) => Tag::Byte(i8::from(*b)),
-        Value::Number(n) => Tag::Double(n.as_f64().unwrap_or_default()),
-        Value::String(s) => Tag::String(s.clone()),
-        Value::Array(items) => Tag::List(List(items.iter().map(json_to_nbt).collect())),
-        Value::Object(map) => {
-            let mut compound = Compound::with_capacity(map.len());
-            for (key, value) in map {
-                compound.insert(key.as_str(), json_to_nbt(value));
-            }
-            Tag::Compound(compound)
-        }
     }
 }
 

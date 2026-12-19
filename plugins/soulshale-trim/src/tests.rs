@@ -40,6 +40,8 @@ struct World {
     /// `remove` answers `gone` from this call on.
     gone_from: Option<usize>,
     removes: usize,
+    /// The last `keep_awake`.
+    awake: Option<bool>,
 }
 
 #[derive(Default)]
@@ -229,6 +231,10 @@ impl Store for Fake {
 
     fn busy(&self) -> bool {
         false
+    }
+
+    fn keep_awake(&self, awake: bool) {
+        lock(&self.0).awake = Some(awake);
     }
 }
 
@@ -445,4 +451,40 @@ fn settings_come_from_the_configuration() {
     assert_eq!(shared.settings(Some(3)).max_inhabited_ticks, 60);
     assert!(shared.list().is_empty());
     assert_eq!(shared.cancel(None), 0);
+}
+
+#[test]
+fn running_jobs_hold_the_server_awake() {
+    check_sleep(jobs::Kind::Trim, false);
+    check_sleep(jobs::Kind::Undo, true);
+}
+
+fn check_sleep(kind: jobs::Kind, awake_when_paused: bool) {
+    let store = Arc::new(two_regions());
+    let shared = Arc::new(jobs::Shared::new(
+        Arc::clone(&store) as Arc<dyn Store>,
+        crate::settings::TrimConfig::default(),
+    ));
+    let awake = || lock(&store.0).awake;
+    let job = jobs::new_job(
+        &shared,
+        (WORLD, "minecraft:overworld"),
+        kind,
+        0,
+        jobs::Source::Log,
+    )
+    .expect("a new job");
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    assert!(jobs::spawn(&shared, &job, move |_, _| {
+        let _ = wait.recv();
+    }));
+    assert_eq!(awake(), Some(true), "a running job holds the server awake");
+    shared.set_paused(None, true);
+    assert_eq!(awake(), Some(awake_when_paused), "paused {kind:?}");
+    shared.set_paused(None, false);
+    assert_eq!(awake(), Some(true));
+    done.send(()).unwrap();
+    jobs::stop(&shared);
+    assert!(shared.list().is_empty());
+    assert_eq!(awake(), Some(false), "an ended job lets it sleep");
 }

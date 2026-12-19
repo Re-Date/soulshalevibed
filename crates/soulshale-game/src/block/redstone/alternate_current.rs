@@ -25,13 +25,15 @@ use std::cell::Cell;
 
 use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{HORIZONTAL, PosExt, StateExt, clockwise, counter_clockwise};
 use soulshale_data::block::{BlockId, BlockState, ids};
-use soulshale_worldgen::behaviour::{HORIZONTAL, PosExt, StateExt, clockwise, counter_clockwise};
 
 use super::wire;
 use crate::block::{Behaviours, drops};
-use crate::level::signal::{wire_power, with_power};
-use crate::level::{Level, update};
+use crate::signal::wire_power;
+use crate::signal::with_power;
+use crate::state::level::Level;
+use crate::update;
 
 /// Replaces the placement, removal and neighbour behaviour of redstone wire with this one.
 pub fn install(behaviours: &mut Behaviours) {

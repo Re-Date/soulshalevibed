@@ -1,5 +1,7 @@
 //! The natural spawn round: chunk selection, mob picking and placement per category.
 
+use crate::actions::{Game, LightningActions};
+
 use super::super::MobData;
 use super::super::fam::{ExtraMob, GroupData, Relation, SpawnReason};
 use super::super::kinds::Kind;
@@ -10,8 +12,8 @@ use super::{
     add_mob_looking, counts_for_caps, distance, finalize_in_group, natural_look, pick, spawn_cost,
     surface_y_of, valid_position_for_mob, valid_position_for_type,
 };
-use crate::level::Level;
 use crate::level::tiles::{PHASE_PART, Phase, Phases, TilePos, TileRun, sort_chunks, tile_seed};
+use crate::state::Level;
 use distance::right_distance;
 use soulshale_base::hash::FxHashMap;
 use soulshale_base::random::{LegacyRandom, RandomSource};
@@ -210,7 +212,7 @@ impl CategoryTimes {
 fn tick_spawning_chunk(level: &mut Level, chunk: ChunkPos, input: &SpawnInput<'_>) {
     level.chunks.increment_inhabited_time(chunk);
     if level.is_thundering() && level.is_raining() && level.chunks.in_entity_ticking_range(chunk) {
-        crate::lightning::tick_thunder(level, chunk, input.thunder);
+        Game::tick_thunder(level, chunk, input.thunder);
     }
 }
 
@@ -438,7 +440,7 @@ pub fn tick_tiled(
             // `tickSpawningChunk`.
             level.chunks.increment_inhabited_time(chunk);
             if level.chunks.in_entity_ticking_range(chunk) {
-                crate::lightning::tick_thunder(level, chunk, input.thunder);
+                Game::tick_thunder(level, chunk, input.thunder);
             }
         }
         let mut added = Vec::with_capacity(mobs.len());

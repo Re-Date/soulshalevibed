@@ -8,6 +8,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ArmorStand, Game, LocationEffects, RidingActions};
+
 use crate::hook_events::Combuster;
 use soulshale_base::math::floor;
 use soulshale_base::random::RandomSource;
@@ -19,10 +21,10 @@ use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::physics::{self, Blocks};
 use super::{Tick, combat, goals, kinds, nav};
-use crate::survival::Effect;
+use crate::output::Effect;
+use crate::rules::Rule;
+use crate::state::damage::DamageSource;
 use crate::survival::blocks::{Landing, is_in_wall};
-use crate::survival::damage::DamageSource;
-use crate::survival::rules::Rule;
 mod wear;
 pub use wear::hurt_equipment;
 mod air;
@@ -49,7 +51,7 @@ pub mod event {
     pub const EAT_GRASS: i8 = 10;
     pub const POOF: i8 = 60;
     pub const DROWN: i8 = 67;
-    pub const SPAWN_POOF: i8 = 20;
+    pub use crate::output::SPAWN_POOF;
 }
 
 /// Broadcasts an entity event of the ticking mob to the players tracking it.
@@ -145,7 +147,7 @@ fn mob_tick(t: &mut Tick<'_, '_>) {
     if t.mob_ref().kind == super::Kind::ArmorStand {
         // `ArmorStand.tickHeadTurn`: the body follows the yaw.
         let y = t.core().rot().y_rot;
-        crate::decoration::stand::tick_head_turn(t.mob(), y);
+        Game::tick_head_turn(t.mob(), y);
     } else if turns_body {
         nav::tick_body_rotation(t);
     }
@@ -167,12 +169,13 @@ fn mob_tick(t: &mut Tick<'_, '_>) {
 /// a mob in a boat does not jump.
 fn update_control_flags(t: &mut Tick<'_, '_>) {
     use super::goals::flag;
-    let no_controller = super::controlling_mob_passenger(t.ents, t.id).is_none();
+    let no_controller =
+        super::controlling_mob_passenger(t.level.game_data(), t.ents, t.id).is_none();
     let not_in_boat = t.ents.vehicle_of(t.id).is_none_or(|v| {
         t.ents
             .store
             .get(v)
-            .is_none_or(|e| crate::vehicle::BoatKind::of(e.kind()).is_none())
+            .is_none_or(|e| crate::state::vehicle::BoatKind::of(e.kind()).is_none())
     });
     let goals = &mut t.mob().goals;
     goals.set_control_flags(flag::MOVE | flag::LOOK, no_controller);
@@ -182,12 +185,13 @@ fn update_control_flags(t: &mut Tick<'_, '_>) {
 /// `Entity.baseTick` + `LivingEntity.baseTick` + `Mob.baseTick`.
 fn base_tick(t: &mut Tick<'_, '_>) {
     // `LivingEntity.baseTick` starts with `EnchantmentHelper.tickEffects`.
-    crate::enchant::location::mob_tick_effects(t);
+    Game::mob_tick_effects(t);
     if !t.exists() {
         return;
     }
     {
         let m = t.mob();
+        m.extinguish_sound_cooldown = m.extinguish_sound_cooldown.saturating_sub(1);
         m.was_in_powder_snow = m.in_powder_snow;
         m.in_powder_snow = false;
         // `Entity.baseTick`: `boardingCooldown--`.
@@ -250,7 +254,7 @@ fn base_tick(t: &mut Tick<'_, '_>) {
         let p = t.block_pos();
         if std::mem::replace(&mut t.mob().last_pos, p) != p {
             // `onChangedBlock`.
-            crate::enchant::location::mob_changed_block(t);
+            Game::mob_changed_block(t);
             if !t.exists() {
                 return;
             }
@@ -318,6 +322,7 @@ fn base_tick(t: &mut Tick<'_, '_>) {
 /// out of it (`increaseAirSupply`).
 #[inline]
 fn tick_air(t: &mut Tick<'_, '_>) {
+    let level_data = t.level.game_data();
     let (eye_in_water, max_air) = (t.mob_ref().fluids.eye_in_water, t.ents.max_air(t.id, 300));
     let bubble = {
         let p = t.pos();
@@ -328,15 +333,21 @@ fn tick_air(t: &mut Tick<'_, '_>) {
     if eye_in_water && !bubble {
         // `SulfurCube.canBreatheUnderwater`: also while holding a block;
         // `HappyGhast.canBreatheUnderwater`: babies always.
-        let breathes = t.mob_ref().kind.breathes_underwater()
+        let breathes = t.mob_ref().kind.breathes_underwater(level_data)
             || (t.mob_ref().kind == super::Kind::SulfurCube
                 && super::fam::undead::cubes::has_body_item(t.mob_ref()))
             || (t.mob_ref().kind == super::Kind::HappyGhast && t.mob_ref().baby);
         if !breathes && !t.mob_ref().effects.has_water_breathing() {
             // `decreaseAirSupply`: Respiration (`OXYGEN_BONUS`) may keep the air.
             let m = t.mob();
-            let bonus =
-                crate::mob::equipment::attribute(m, "minecraft:oxygen_bonus", 0.0, 0.0, 1024.0);
+            let bonus = crate::mob::equipment::attribute(
+                level_data,
+                m,
+                "minecraft:oxygen_bonus",
+                0.0,
+                0.0,
+                1024.0,
+            );
             if !(bonus > 0.0 && m.random.next_double() >= 1.0 / (bonus + 1.0)) {
                 set_air(t, m_air(t) - 1);
             }
@@ -352,7 +363,7 @@ fn tick_air(t: &mut Tick<'_, '_>) {
         }
         if t.exists() {
             let id = t.id;
-            crate::riding::dismount_underwater(t.ents, t.env, id);
+            Game::dismount_underwater(t.ents, t.env, id);
         }
     } else if t.mob_ref().air < max_air {
         set_air(t, (m_air(t) + 4).min(max_air));
@@ -418,7 +429,7 @@ pub fn hurt_self(t: &mut Tick<'_, '_>, source: DamageSource, amount: f32) -> boo
 #[inline]
 fn tick_equipment_compasses(t: &mut Tick<'_, '_>) {
     let (level, dimension) = (t.level, t.env.dimension);
-    let crate::entities::Entities {
+    let crate::state::Entities {
         poi, kinds, store, ..
     } = &mut *t.ents;
     if let Some(m) = store
@@ -553,10 +564,10 @@ fn ai_step(t: &mut Tick<'_, '_>) {
         .passengers_of(t.id)
         .first()
         .copied()
-        .filter(|&p| crate::riding::controls(t.ents, p, t.id));
+        .filter(|&p| Game::riding_controls(t.ents, p, t.id));
     let effective_ai = if decor {
         let no_gravity = t.core().flags().contains(EntityFlags::NO_GRAVITY);
-        crate::decoration::stand::moves(t.mob_ref(), no_gravity)
+        Game::stand_moves(t.mob_ref(), no_gravity)
     } else {
         !t.mob_ref().no_ai && rider.is_none()
     };
@@ -580,8 +591,9 @@ fn ai_step(t: &mut Tick<'_, '_>) {
     {
         // Slow Falling and Levitation reset the fall distance before travelling.
         let m = t.mob();
-        if m.effects.has(crate::effect::MobEffect::SLOW_FALLING)
-            || m.effects.has(crate::effect::MobEffect::LEVITATION)
+        if m.effects
+            .has(soulshale_item::effect::MobEffect::SLOW_FALLING)
+            || m.effects.has(soulshale_item::effect::MobEffect::LEVITATION)
         {
             m.fall_distance = 0.0;
         }
@@ -623,7 +635,7 @@ fn ai_step(t: &mut Tick<'_, '_>) {
     if !t.exists() {
         return;
     }
-    if t.mob_ref().kind.burns_in_daylight()
+    if t.mob_ref().kind.burns_in_daylight(t.level.game_data())
         && t.mob_ref().is_alive()
         && t.ents.paper(t.id).is_none_or(|s| s.burns_in_day)
         && sun_burn::is_sun_burn_tick(t)
@@ -708,17 +720,41 @@ fn jump_from_ground(t: &mut Tick<'_, '_>) {
     };
     let mut power = t.mob_ref().attrs.jump_strength as f32 * multiplier * block_jump_factor(t)
         + t.mob_ref().effects.jump_boost_power();
-    if power <= 1.0e-5 {
+    // `AbstractCubeMob.jumpFromGround` (and `MagmaCube`'s): the jump power replaces the
+    // vertical motion, even a faster upward one (a knock-up just before the jump), and
+    // jumps however weak it is.
+    let cube = matches!(
+        t.mob_ref().kind,
+        super::Kind::Slime | super::Kind::MagmaCube | super::Kind::SulfurCube
+    );
+    if power <= 1.0e-5 && !cube {
         return;
     }
     if t.mob_ref().kind.family() != super::Family::Classic {
         power += super::fam::jump_power_bonus(t.mob_ref());
     }
     let v = t.velocity();
-    t.set_velocity(Vec3::new(v.x, f64::from(power).max(v.y), v.z));
+    let y = if cube {
+        f64::from(power)
+    } else {
+        f64::from(power).max(v.y)
+    };
+    t.set_velocity(Vec3::new(v.x, y, v.z));
     t.core_mut().set_flags(EntityFlags::HAS_IMPULSE, true);
     if rabbit {
         super::fam::companion::rabbit::after_jump(t);
+    } else if t.mob_ref().kind == super::Kind::Sniffer {
+        sniffer_after_jump(t);
+    }
+}
+
+/// `Sniffer.jumpFromGround` after the jump: a push forwards when it jumps from standing.
+fn sniffer_after_jump(t: &mut Tick<'_, '_>) {
+    if t.mob_ref().move_ctl.speed_modifier > 0.0 {
+        let v = t.velocity();
+        if v.x * v.x + v.z * v.z < 0.01 {
+            move_relative(t, 0.1, Vec3::new(0.0, 0.0, 1.0));
+        }
     }
 }
 
@@ -750,6 +786,7 @@ fn block_speed_factor(t: &Tick<'_, '_>) -> f32 {
     // modifiers.
     let m = t.mob_ref();
     let efficiency = super::equipment::attribute(
+        t.level.game_data(),
         m,
         "minecraft:movement_efficiency",
         m.attrs.movement_efficiency,
@@ -823,8 +860,7 @@ fn on_pos(t: &Tick<'_, '_>, offset: f64) -> BlockPos {
     let tags = crate::block::block_tags();
     let keeps = (offset <= 0.5 && tags.fences.contains(state))
         || tags.walls.contains(state)
-        || soulshale_worldgen::behaviour::class_of_block(state.block())
-            == soulshale_worldgen::behaviour::Class::FenceGate;
+        || soulshale_block::class_of_block(state.block()) == soulshale_block::Class::FenceGate;
     if keeps { s } else { BlockPos::new(s.x, y, s.z) }
 }
 
@@ -896,7 +932,7 @@ pub(super) fn check_fall_damage(
         let distance = t.mob_ref().fall_distance;
         if distance > 0.0 {
             // `onChangedBlock` of a landing.
-            crate::enchant::location::mob_changed_block(t);
+            Game::mob_changed_block(t);
             if !t.exists() {
                 return;
             }
@@ -919,7 +955,7 @@ pub(super) fn check_fall_damage(
             let pos = t.pos();
             post_game_event(
                 t,
-                crate::level::game_event::events().hit_ground,
+                crate::game_events::events().hit_ground,
                 pos,
                 Some(on_state),
             );
@@ -1011,7 +1047,7 @@ fn fall_particles(t: &mut Tick<'_, '_>, distance: f64, on_state: BlockState, on_
 
 /// `LivingEntity.causeFallDamage`; returns whether the mob took damage.
 fn cause_fall_damage(t: &mut Tick<'_, '_>, distance: f64, multiplier: f32) -> bool {
-    if t.mob_ref().kind.fall_damage_immune() {
+    if t.mob_ref().kind.fall_damage_immune(t.level.game_data()) {
         return false;
     }
     // `AbstractHorse.causeFallDamage` passes the fall on only after taking damage itself;
@@ -1146,7 +1182,7 @@ fn server_ai_step(t: &mut Tick<'_, '_>) {
 
 /// `Mob.shouldDespawnInPeaceful` with Paper's `despawnInPeacefulOverride`.
 pub fn despawns_in_peaceful(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     id: EntityId,
     kind: super::Kind,
 ) -> bool {
@@ -1166,9 +1202,9 @@ pub fn check_despawn(t: &mut Tick<'_, '_>) {
 /// Without it such mobs never despawn and fill the natural spawn caps. Returns whether the mob
 /// was removed.
 pub fn check_despawn_idle(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     cx: &super::MobContext,
-    difficulty: crate::survival::rules::Difficulty,
+    difficulty: crate::rules::Difficulty,
     id: EntityId,
 ) -> bool {
     despawn(ents, cx, difficulty, id);
@@ -1176,9 +1212,9 @@ pub fn check_despawn_idle(
 }
 
 fn despawn(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     cx: &super::MobContext,
-    difficulty: crate::survival::rules::Difficulty,
+    difficulty: crate::rules::Difficulty,
     id: EntityId,
 ) {
     let (Some(m), Some(e)) = (ents.mob(id), ents.store.get(id)) else {
@@ -1189,9 +1225,7 @@ fn despawn(
         return;
     }
     let (kind, pos) = (e.kind(), e.pos());
-    if difficulty == crate::survival::rules::Difficulty::Peaceful
-        && despawns_in_peaceful(ents, id, m.kind)
-    {
+    if difficulty == crate::rules::Difficulty::Peaceful && despawns_in_peaceful(ents, id, m.kind) {
         remove_despawned(ents, id);
         return;
     }
@@ -1261,7 +1295,7 @@ fn despawn(
     }
 }
 
-fn remove_despawned(ents: &mut crate::entities::Entities, id: EntityId) {
+fn remove_despawned(ents: &mut crate::state::Entities, id: EntityId) {
     if let Some(m) = ents.mob_mut(id) {
         m.removed = true;
         m.despawned = true;
@@ -1293,15 +1327,7 @@ pub fn has_line_of_sight(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
     if t.mob_ref().unseen.contains(&target) {
         return false;
     }
-    let Some(other) = t.other(target) else {
-        return false;
-    };
-    let p = t.pos();
-    let from = Vec3::new(p.x, t.eye_y(), p.z);
-    let to = Vec3::new(other.pos.x, other.eye_y, other.pos.z);
-    let can_see = !super::fam::illager::ravager::sight_blocked(t.mob_ref())
-        && to.distance_to_sqr(from) <= 128.0 * 128.0
-        && physics::clip_as(t.level as &dyn Blocks, from, to, p.y).is_none();
+    let can_see = direct_sight(t, target);
     let m = t.mob();
     if can_see {
         m.seen.push(target);
@@ -1311,10 +1337,23 @@ pub fn has_line_of_sight(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
     can_see
 }
 
+/// LivingEntity.hasLineOfSight, without Sensing's per-tick cache.
+pub(crate) fn direct_sight(t: &Tick<'_, '_>, target: EntityId) -> bool {
+    let Some(other) = t.other(target) else {
+        return false;
+    };
+    let p = t.pos();
+    let from = Vec3::new(p.x, t.eye_y(), p.z);
+    let to = Vec3::new(other.pos.x, other.eye_y, other.pos.z);
+    !super::fam::illager::ravager::sight_blocked(t.mob_ref())
+        && to.distance_to_sqr(from) <= 128.0 * 128.0
+        && physics::clip_as(t.level as &dyn Blocks, from, to, p.y).is_none()
+}
+
 mod hooked;
 mod moving;
 mod pushable;
-pub use hooked::{heal, heal_entity, heal_for, ignite_by, ignite_self, regain};
+pub use hooked::{heal_entity, heal_for, ignite_by, ignite_self, regain};
 pub use moving::{move_by_piston, move_self};
 pub mod sun_burn;
 #[cfg(test)]

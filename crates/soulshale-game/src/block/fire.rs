@@ -1,39 +1,31 @@
 //! Fire (`FireBlock`, `SoulFireBlock`, `BaseFireBlock`): the scheduled fire tick that ages,
 //! burns out and spreads fire, and lava setting its surroundings on fire (`LavaFluid.randomTick`).
 //! Placement, survival and shape updates of fire are shared block behaviour
-//! (`soulshale_worldgen::behaviour`); the portal check of `onPlace` is in [`super::portal`].
+//! (`soulshale_block`); the portal check of `onPlace` is in [`super::portal`].
 
 use soulshale_base::jcast;
+use soulshale_data::block::property::{AGE, WATERLOGGED};
 use std::sync::OnceLock;
 
 use crate::hooks::EventKind;
 use crate::hooks::codes::ignite_cause;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::{PosExt, StateExt, fire_state_with_age, tags};
 use soulshale_config::GameMode;
 use soulshale_data::block::{BLOCK_COUNT, BlockId, BlockState, flags, ids};
 use soulshale_data::fluid::FluidState;
-use soulshale_worldgen::behaviour::{PosExt, StateExt, fire_state_with_age, tags};
 
 use super::hook_events as he;
-use crate::level::{Level, update};
+use crate::state::level::Level;
+use crate::update;
 
-/// The block tag a dimension's `infiniburn` names: blocks fire burns on forever. Vanilla's
-/// three tags read the shared block tags; any other tag is looked up in the data packs' tags.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum Infiniburn {
-    #[default]
-    Overworld,
-    Nether,
-    End,
-    /// Another block tag (with namespace, without `#`).
-    Tag(Box<str>),
-}
+pub use crate::state::block::fire::Infiniburn;
 
 impl Infiniburn {
     /// The dimension type's `infiniburn` tag (`#minecraft:infiniburn_overworld`, ...).
     pub fn from_tag(tag: &str) -> Infiniburn {
-        match tag.trim_start_matches('#') {
+        match soulshale_data::registry::HolderSetRef::parse(tag).name() {
             "minecraft:infiniburn_overworld" => Infiniburn::Overworld,
             "minecraft:infiniburn_nether" => Infiniburn::Nether,
             "minecraft:infiniburn_end" => Infiniburn::End,
@@ -41,15 +33,13 @@ impl Infiniburn {
         }
     }
 
-    fn contains(&self, state: BlockState) -> bool {
+    fn contains(&self, data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
         let blocks = &tags().blocks;
         match self {
             Infiniburn::Overworld => blocks.infiniburn_overworld.contains(state),
             Infiniburn::Nether => blocks.infiniburn_nether.contains(state),
             Infiniburn::End => blocks.infiniburn_end.contains(state),
-            Infiniburn::Tag(tag) => crate::player::play::with_game_data(|d| {
-                d.is_some_and(|d| d.block_in_tag(state.block().0, tag))
-            }),
+            Infiniburn::Tag(tag) => data.is_some_and(|d| d.block_in_tag(state.block().0, tag)),
         }
     }
 }
@@ -274,7 +264,7 @@ fn odds_table() -> &'static [(u8, u8)] {
     TABLE.get_or_init(|| {
         let mut table = vec![(0, 0); BLOCK_COUNT].into_boxed_slice();
         for &(name, ignite, burn) in ODDS {
-            if let Some(block) = BlockId::by_name(&format!("minecraft:{name}")) {
+            if let Some(block) = BlockId::by_name(name) {
                 table[usize::from(block.0)] = (ignite, burn);
             }
         }
@@ -296,7 +286,7 @@ fn odds_table() -> &'static [(u8, u8)] {
 }
 
 fn waterlogged(state: BlockState) -> bool {
-    state.value("waterlogged") == Some("true")
+    state.get(WATERLOGGED) == Some(true)
 }
 
 /// `FireBlock.getBurnOdds(state)`.
@@ -342,14 +332,13 @@ pub fn can_spread_fire_around(level: &Level, pos: BlockPos) -> bool {
     let mut found = false;
     ents.store
         .players_around(Vec3::new(x, y, z), f64::from(radius), |id| {
-            found = ents
-                .player(id)
-                .is_some_and(|player| player.game_mode != GameMode::Spectator)
-                && ents.store.get(id).is_some_and(|e| {
-                    let p = e.pos();
-                    let (dx, dy, dz) = (x - p.x, y - p.y, z - p.z);
-                    (dx * dx + dy * dy + dz * dz).sqrt() < f64::from(radius)
-                });
+            found = ents.player(id).is_some_and(|player| {
+                !player.survival.removed && player.game_mode != GameMode::Spectator
+            }) && ents.store.get(id).is_some_and(|e| {
+                let p = e.pos();
+                let (dx, dy, dz) = (x - p.x, y - p.y, z - p.z);
+                (dx * dx + dy * dy + dz * dz).sqrt() < f64::from(radius)
+            });
             found
         });
     found
@@ -397,8 +386,8 @@ pub(super) fn tick(level: &mut Level, mut state: BlockState, pos: BlockPos) {
         level.remove_block(pos, false);
     }
     let below = level.block(pos.below());
-    let infiniburn = level.settings.infiniburn.contains(below);
-    let age = state.int("age").unwrap_or(0);
+    let infiniburn = level.settings.infiniburn.contains(level.game_data(), below);
+    let age = state.get(AGE).unwrap_or(0);
     if !infiniburn
         && level.is_raining()
         && is_near_rain(level, pos)
@@ -411,7 +400,7 @@ pub(super) fn tick(level: &mut Level, mut state: BlockState, pos: BlockPos) {
     }
     let new_age = (age + level.random().next_int_bounded(3) / 2).min(15);
     if age != new_age {
-        state = state.set_int("age", new_age);
+        state = state.set(AGE, new_age);
         level.set_block(
             pos,
             state,
@@ -439,7 +428,7 @@ pub(super) fn tick(level: &mut Level, mut state: BlockState, pos: BlockPos) {
     }
     // `EnvironmentAttributes.INCREASED_FIRE_BURNOUT` at the fire: the biome's value, else the
     // dimension's.
-    let increased_burnout = crate::mob::spawn::biome_at(level, pos)
+    let increased_burnout = crate::spawn_data::biome_at(level, pos)
         .and_then(|b| b.increased_fire_burnout)
         .unwrap_or(level.settings.increased_fire_burnout);
     let extra = if increased_burnout { -50 } else { 0 };
@@ -595,8 +584,8 @@ mod tests {
 
     use super::can_spread_fire_around;
     use crate::block::spawner_tests::add_player;
-    use crate::level::Level;
     use crate::level::tests::flat_level;
+    use crate::state::Level;
 
     /// The rule as Vanilla words it: any non-spectator player closer than the radius.
     fn every_player(level: &Level, pos: BlockPos) -> bool {

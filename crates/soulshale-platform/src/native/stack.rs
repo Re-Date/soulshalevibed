@@ -1,9 +1,9 @@
 //! Stack sampling: on Linux a real-time signal and the symbol tables of the loaded modules;
 //! elsewhere none.
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod elf;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod linux;
 
 use std::time::Duration;
@@ -11,7 +11,7 @@ use std::time::Duration;
 use super::Native;
 use crate::stack::{StackThread, Stacks};
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 impl Stacks for Native {
     const SAMPLES: bool = true;
 
@@ -32,7 +32,7 @@ impl Stacks for Native {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 impl Stacks for Native {
     const SAMPLES: bool = false;
 

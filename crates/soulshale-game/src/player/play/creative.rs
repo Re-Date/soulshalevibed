@@ -27,6 +27,7 @@ impl Digging {
             let event_slot = if drop { -1 } else { i32::from(slot) };
             match crate::inventory_events::creative_slot(
                 ctx.hooks,
+                ctx.hook_world(),
                 ctx.actor.uuid,
                 event_slot,
                 stack,
@@ -38,7 +39,8 @@ impl Digging {
             stack
         };
         if valid_slot && valid_data {
-            ctx.inventory.set_creative_slot(menu_slot, &stack);
+            ctx.inventory
+                .set_creative_slot(Some(ctx.data), menu_slot, &stack);
             flush_equips(ctx);
         } else if drop && valid_data && !stack.is_empty() {
             // `dropSpamThrottler`: 20 per drop, threshold 1480.

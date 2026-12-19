@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex};
 
 use soulshale_base::Vec3;
 
+use soulshale_protocol::InboundReceiver;
 use soulshale_protocol::packets::common::ChatVisibility;
 use soulshale_protocol::packets::common::{ClientInfo, MainHand as WireMainHand};
 use soulshale_protocol::packets::play::clientbound::debug_subscription;
-use soulshale_protocol::{Inbound, InboundReceiver};
 
 use crate::block::technical;
 
@@ -59,112 +59,9 @@ pub struct PlayerState {
     pub flying: bool,
 }
 
-/// The attacker as its `attack` packet found it. Vanilla handles the attack when it arrives,
-/// before the move and the `STOP_SPRINTING` the client sends after its own attack in the same
-/// client tick; the world resolves attacks after all of the tick's packets, with this state.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AttackPose {
-    pub pos: Vec3,
-    pub y_rot: f32,
-    pub x_rot: f32,
-    pub on_ground: bool,
-    pub sprinting: bool,
-    pub fall_flying: bool,
-    /// The selected hotbar slot.
-    pub selected: usize,
-    pub known_movement: Vec3,
-    /// The moves of the tick handled before the attack (`Movement::moves`).
-    pub moves: usize,
-    /// [`Connection::sprint_changes`] at the attack.
-    pub sprint_changes: u32,
-    /// `fallDistance` after those moves, filled in when the moves are applied; `None`: the
-    /// current one.
-    pub fall_distance: Option<f64>,
-}
-
-/// An attack or interaction of a player with an entity, by network id.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum EntityAction {
-    /// `attack`.
-    Attack { entity: i32, pose: AttackPose },
-    /// `interact`: hand, hit location relative to the entity, sneaking.
-    Interact {
-        entity: i32,
-        hand: Hand,
-        location: Vec3,
-        sneaking: bool,
-    },
-    /// `use_item` (after the block handling): items used on air that need the entities
-    /// (boats, carrot on a stick, shields, eating, throwing), with the player's known movement
-    /// when the packet arrived (later moves of the tick change it).
-    /// `slot` is the hotbar slot selected then: the use acts on that stack.
-    UseItem {
-        hand: Hand,
-        known_movement: Vec3,
-        held: HeldAt,
-        /// The player's position and rotation (yaw, pitch) when the packet arrived: Vanilla
-        /// uses the item right then, before later moves of the tick.
-        pos: Vec3,
-        rot: (f32, f32),
-    },
-    /// `use_item_on` with an item that acts on entities (spawn eggs, leads on fences).
-    UseItemOn {
-        hand: Hand,
-        pos: soulshale_base::BlockPos,
-        face: soulshale_base::Direction,
-        /// The clicked point (`BlockHitResult.getLocation`).
-        location: Vec3,
-        /// The player is an operator (`entity_data` of op-only entity types).
-        op: bool,
-        held: HeldAt,
-    },
-    /// `FenceBlock.useWithoutItem`: the player's leashed mobs get tied to the fence.
-    BindToFence(soulshale_base::BlockPos),
-    /// `BlockItem.useOn` falling back to `Item.use`: the consumable in this hand is used
-    /// (`startUsingItem`), with the hands as they were then.
-    StartUsing(Hand, HeldAt),
-    /// `player_action` `RELEASE_USE_ITEM`: `releaseUsingItem` of the item in use, with the
-    /// hands, the known movement, the position and the rotation (yaw, pitch) of when the
-    /// packet came (a bow shoots from there).
-    ReleaseUseItem {
-        held: HeldAt,
-        known_movement: Vec3,
-        pos: Vec3,
-        rot: (f32, f32),
-    },
-    /// `player_command` `OPEN_INVENTORY` while riding: the vehicle's inventory opens
-    /// (`HasCustomInventoryScreen`: chest boats).
-    OpenVehicleInventory,
-    /// `spectator_action` of a spectator: spectate the entity of this network id.
-    Spectate(i32),
-    /// `pick_item_from_entity`: the entity's pick result goes to the hand.
-    PickItem { entity: i32, include_data: bool },
-    /// `player_action` `STAB`: a jab with the piercing weapon in the main hand.
-    Stab,
-    /// `player_command` `START_FALL_FLYING`.
-    StartFallFlying,
-    /// `player_action` `START_DESTROY_BLOCK` of a survival player: the `hit_block` effects
-    /// of its main hand on the block and the state it hit.
-    HitBlock(soulshale_base::BlockPos, soulshale_data::block::BlockState),
-    /// `punch`: the swing resets the attack strength (`resetAttackStrengthTicker`).
-    Punch,
-    /// `stopUsingItem` (a new hotbar slot while the main hand is in use: `main_hand_only`; a
-    /// hand swap: any hand).
-    StopUsing { main_hand_only: bool },
-}
-
-/// The hands as a queued item use saw them when its packet came: Vanilla handles each
-/// packet in order, while the hotbar slot and a hand swap of a later packet of the tick
-/// change the inventory at once, before the world runs the queued use.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct HeldAt {
-    /// The hotbar slot selected when the packet came.
-    pub slot: usize,
-    /// A later packet of the tick swapped this hotbar slot with the offhand
-    /// (`SWAP_ITEM_WITH_OFFHAND`); a second swap of the same slot undoes it. With swaps of
-    /// two different slots only the last one is undone.
-    pub swapped: Option<usize>,
-}
+pub use crate::state::player::connection::{
+    AttackPose, Connection, EntityAction, HeldAt, RecordedPlay, VehicleInput,
+};
 
 impl HeldAt {
     /// The hands with `slot` selected and nothing swapped since.
@@ -204,19 +101,6 @@ impl EntityAction {
     }
 }
 
-/// What a player sends to steer its vehicle.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VehicleInput {
-    /// The last `player_input`.
-    pub input: soulshale_protocol::packets::play::serverbound::Input,
-    /// `paddle_boat`: left and right paddle.
-    pub paddles: (bool, bool),
-    /// The last `move_vehicle` since the world took it: position, yaw, pitch, on ground.
-    pub moved: Option<(Vec3, f32, f32, bool)>,
-    /// `player_command` `START_RIDING_JUMP` with its strength, taken by the world.
-    pub jump: Option<i32>,
-}
-
 /// How handling a player's packets ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Handled {
@@ -231,60 +115,6 @@ pub enum Handled {
     ///
     /// [`PacketSink::reconfigure_requested`]: super::PacketSink::reconfigure_requested
     Reconfigure,
-}
-
-/// A player's connection: packet queues and per-connection protocol state.
-pub struct Connection {
-    /// Clientbound packets.
-    pub sink: Arc<dyn PacketSink>,
-    inbound: InboundReceiver,
-    /// The packets taken from `inbound` for this tick (kept for its capacity).
-    taken: Vec<Inbound>,
-    /// This tick's packets are in `taken` already ([`Connection::take_ahead`]): whether the
-    /// client was gone then.
-    taken_ahead: Option<bool>,
-    /// A chat packet handled ahead ([`Connection::handle_chat_ahead`]) kicks the player: the
-    /// tick's other packets are not handled.
-    kick_ahead: Option<Kick>,
-    /// `taken` holds packets of this tick that wait for the queued entity actions
-    /// ([`Connection::waits_for_actions`]); [`Connection::resume_packets`] handles them.
-    waiting: bool,
-    /// Movement validation and teleports.
-    pub movement: Movement,
-    /// Chunk view and sending.
-    pub chunks: PlayerChunks,
-    /// Chat and commands.
-    pub chat: PlayerChatState,
-    /// Attacks and interactions with entities since the last tick (`attack`, `interact`), in
-    /// packet order; the world resolves them with the entities.
-    pub entity_actions: Vec<EntityAction>,
-    /// Sprint changes by `player_command` so far (wrapping), to tell whether one came after
-    /// an attack of the tick ([`AttackPose::sprint_changes`]).
-    pub sprint_changes: u32,
-    /// `STOP_SLEEPING` (leave bed) arrived; the world wakes the player after its packets.
-    pub leave_bed: bool,
-    /// `ServerPlayer.camera`: the entity a spectator watches through (`None`: itself).
-    pub camera: Option<soulshale_world::entity::EntityId>,
-    /// Vehicle input: the last `player_input`, `paddle_boat` and `move_vehicle`.
-    pub vehicle: VehicleInput,
-    /// Digging, placing and item handling.
-    pub play: Digging,
-    /// The `anticheat.interaction` checks.
-    pub guard: InteractionGuard,
-    /// A virtual connection (test bot, Bedrock player). These have no chat session, so their
-    /// chat is accepted unsigned even when the server enforces secure chat.
-    pub is_virtual: bool,
-    /// The last action of the player (`lastActionTime`, for `player-idle-timeout`).
-    pub last_action: soulshale_platform::time::Instant,
-    /// The packets handled since the session recording (`debug.session-recording`) last took
-    /// them; `None` while the player is not recorded.
-    pub recorded: Option<Vec<ServerboundPlay>>,
-    /// Where the other worlds see the player (shared through the player list).
-    pub presence: Arc<crate::presence::Presence>,
-    pub paper: crate::paper_extra::PaperPlayer,
-    /// Where the player stood and looked when the packets of this tick dropped stacks: the
-    /// first index into the tick's drops with that pose (Vanilla throws them right away).
-    drop_poses: Vec<(usize, Vec3, f32, f32)>,
 }
 
 impl std::fmt::Debug for Connection {
@@ -320,6 +150,20 @@ impl From<&ClientInfo> for ClientInformation {
             chat_colors: info.chat_colors,
             text_filtering: info.text_filtering,
             particle_status: info.particle_status,
+        }
+    }
+}
+
+impl crate::hooks::LentConnection {
+    /// Current values for a synchronous play callback.
+    pub fn new(connection: &Connection, flying: bool) -> Self {
+        Self {
+            input: connection.vehicle.input,
+            flying,
+            teleport: connection.movement.pending_teleport().map(|(id, _)| id),
+            loaded: connection.movement.has_client_loaded(),
+            view_distance: connection.paper.view_distance,
+            simulation_distance: connection.paper.simulation_distance,
         }
     }
 }
@@ -361,7 +205,7 @@ impl Connection {
             is_virtual,
             recorded: None,
             presence: Arc::default(),
-            paper: crate::paper_extra::PaperPlayer::default(),
+            paper: crate::state::plugin_state::extra::PaperPlayer::default(),
             drop_poses: Vec::new(),
         }
     }
@@ -378,18 +222,21 @@ impl Connection {
         play: &mut PlayContext<'_>,
         budget: usize,
     ) -> Handled {
-        if self.taken_ahead.is_none() {
-            self.put_back_waiting();
-        }
-        let mut taken = std::mem::take(&mut self.taken);
-        let disconnected = if let Some(disconnected) = self.taken_ahead.take() {
-            disconnected
-        } else {
-            taken.clear();
-            self.inbound.take(budget, &mut taken).is_err()
-        };
+        self.take_tick(budget);
+        let taken = std::mem::take(&mut self.taken);
+        let disconnected = self.taken_ahead.take() == Some(true);
         self.guard.tick();
-        self.handle_taken(taken, disconnected, state, ctx, chat, play)
+        let handled = self.handle_taken(taken, disconnected, state, ctx, chat, play);
+        if self.movement.dropped_position_ticks > 0 {
+            let free_flight = matches!(handled, Handled::Ok)
+                && !self.waiting
+                && self.camera.is_none()
+                && !play.actor.dead
+                && play.actor.game_mode == soulshale_config::GameMode::Spectator;
+            self.movement
+                .sync_filtered_flight(free_flight, &mut state.body, self.sink.as_ref());
+        }
+        handled
     }
 
     /// `actor` as it stood and looked when the packet that dropped the stack `index` of this
@@ -494,6 +341,9 @@ impl Connection {
         chat: ChatContext<'_>,
         play: &mut PlayContext<'_>,
     ) -> Result<(), Kick> {
+        if let Some(connection) = &mut play.connection {
+            *connection = crate::hooks::LentConnection::new(self, state.flying);
+        }
         // Bukkit's `PlayerMoveEvent`: where the player was before a movement packet, or before
         // an accepted teleport whose reported rotation turns the player (as on Paper).
         let move_before = matches!(
@@ -546,11 +396,7 @@ impl Connection {
             if let Some(level) = level {
                 sink.send(
                     &soulshale_protocol::packets::play::clientbound::BlockUpdate {
-                        pos: soulshale_protocol::types::BlockPos {
-                            x: pos.x,
-                            y: pos.y,
-                            z: pos.z,
-                        },
+                        pos,
                         state: i32::from(level.block(pos).0),
                     },
                 );
@@ -616,7 +462,7 @@ impl Connection {
                 ClientCommandAction::PerformRespawn => state.respawn = true,
                 // `sendStats`.
                 ClientCommandAction::RequestStats => {
-                    if let Some(stats) = play.stats.as_deref_mut() {
+                    if let Some(stats) = play.stats.as_mut().map(|s| &mut **s.get_mut()) {
                         sink.send(&stats.award_packet());
                     }
                 }
@@ -648,6 +494,7 @@ impl Connection {
                 let target = self.movement.vehicle_target(&p, ctx)?;
                 if self.movement.has_client_loaded() {
                     self.vehicle.moved = Some((target.0, target.1, target.2, p.on_ground));
+                    self.vehicle.too_fast_exempt = ctx.too_fast_exempt;
                 }
             }
             ServerboundPlay::PaddleBoat(p) => self.vehicle.paddles = (p.left, p.right),
@@ -732,19 +579,16 @@ impl Connection {
                     Self::input_event(play, p.0);
                     // Against the last input; a cancelled toggle leaves the shift key as it was.
                     let cancelled = p.0.shift != self.vehicle.input.shift
-                        && super::player_event(
-                            play.hooks,
-                            play.hook_world(),
-                            crate::hooks::EventKind::PlayerToggleSneak,
-                            play.actor.uuid,
-                            |e| e.flags = u32::from(p.0.shift),
-                        )
-                        .is_some_and(|e| e.cancelled);
+                        && play
+                            .player_event(crate::hooks::EventKind::PlayerToggleSneak, |_, e| {
+                                e.flags = u32::from(p.0.shift);
+                            })
+                            .is_some_and(|e| e.cancelled);
                     if !cancelled {
                         state.shift_key_down = p.0.shift;
                     }
                     self.vehicle.input = p.0;
-                    if let Some(lent) = play.attributes.as_mut() {
+                    if let Some(lent) = play.connection.as_mut() {
                         lent.input = p.0;
                     }
                 }
@@ -822,12 +666,9 @@ impl Connection {
                         PlayerAction::StartSprinting | PlayerAction::StopSprinting => {
                             let sprinting = p.action == PlayerAction::StartSprinting;
                             if sprinting != state.sprinting {
-                                super::player_event(
-                                    play.hooks,
-                                    play.hook_world(),
+                                play.player_event(
                                     crate::hooks::EventKind::PlayerToggleSprint,
-                                    play.actor.uuid,
-                                    |e| e.flags = u32::from(sprinting),
+                                    |_, e| e.flags = u32::from(sprinting),
                                 );
                                 self.sprint_changes = self.sprint_changes.wrapping_add(1);
                             }
@@ -858,7 +699,7 @@ impl Connection {
                     self.handle_player_action(&p, play);
                 }
             }
-            ServerboundPlay::UseItemOn(p) => self.use_item_on_packet(&p, play),
+            ServerboundPlay::UseItemOn(p) => self.use_item_on_packet(&p, play, &mut state.body),
             ServerboundPlay::UseItem(p) => {
                 if self.movement.has_client_loaded() {
                     // `handleUseItem`: a held item turns the player to the packet's rotation
@@ -896,6 +737,7 @@ impl Connection {
                             held: HeldAt::new(play.inventory.selected),
                             pos: state.body.pos,
                             rot: (state.body.y_rot, state.body.x_rot),
+                            on_ground: state.body.on_ground,
                         });
                     }
                 }
@@ -932,6 +774,29 @@ impl Connection {
         chat: ChatContext<'_>,
         play: &mut PlayContext<'_>,
     ) -> Result<(), Kick> {
+        if let Some(queue) = play
+            .inventory
+            .container
+            .as_mut()
+            .and_then(|m| m.remote.as_mut())
+            && matches!(
+                packet,
+                ServerboundPlay::ContainerClick(_)
+                    | ServerboundPlay::ContainerClose(_)
+                    | ServerboundPlay::ContainerButtonClick(_)
+                    | ServerboundPlay::SelectTrade(_)
+                    | ServerboundPlay::SetBeacon(_)
+                    | ServerboundPlay::ContainerSlotStateChanged(_)
+                    | ServerboundPlay::PlaceRecipe(_)
+                    | ServerboundPlay::RenameItem(_)
+                    | ServerboundPlay::SelectBundleItem(_)
+            )
+        {
+            if queue.len() < 128 {
+                queue.push(packet);
+            }
+            return Ok(());
+        }
         match packet {
             ServerboundPlay::SetCreativeModeSlot(p) => self.creative_slot(p.slot, p.item, play),
             ServerboundPlay::ContainerClick(p) => self.container_click(&p, play),
@@ -1015,7 +880,7 @@ impl Connection {
         match packet {
             ServerboundPlay::SignUpdate(p) => {
                 // `handleSignUpdate`: the editing player sets one side of a loaded sign.
-                let pos = BlockPos::new(p.pos.x, p.pos.y, p.pos.z);
+                let pos = p.pos;
                 let uuid = play.actor.uuid;
                 if let Some(level) = play.level.level_mut()
                     && level.is_loaded(pos)
@@ -1051,14 +916,11 @@ impl Connection {
                 let flying = p.is_flying() && play.actor.abilities.mayfly;
                 // Bukkit's `PlayerToggleFlightEvent`: cancelled, the client is corrected.
                 let cancelled = flying != state.flying
-                    && super::player_event(
-                        play.hooks,
-                        play.hook_world(),
-                        crate::hooks::EventKind::PlayerToggleFlight,
-                        play.actor.uuid,
-                        |e| e.flags = u32::from(flying),
-                    )
-                    .is_some_and(|e| e.cancelled);
+                    && play
+                        .player_event(crate::hooks::EventKind::PlayerToggleFlight, |_, e| {
+                            e.flags = u32::from(flying);
+                        })
+                        .is_some_and(|e| e.cancelled);
                 if cancelled {
                     sink.send(&super::join::abilities_packet(
                         &play.actor.abilities,
@@ -1086,7 +948,7 @@ impl Connection {
             ServerboundPlay::BlockEntityTagQuery(p) => {
                 self.admin(AdminRequest::BlockEntityTagQuery {
                     transaction_id: p.transaction_id,
-                    pos: BlockPos::new(p.pos.x, p.pos.y, p.pos.z),
+                    pos: p.pos,
                 });
             }
             ServerboundPlay::EntityTagQuery(p) => self.admin(AdminRequest::EntityTagQuery {
@@ -1132,16 +994,10 @@ impl Connection {
             // Payloads of other namespaces may be plugin messages; Vanilla ignores them.
             // Bukkit's `PlayerResourcePackStatusEvent` (the network task answered the status).
             ServerboundPlay::ResourcePack(p) => {
-                super::player_event(
-                    play.hooks,
-                    play.hook_world(),
-                    crate::hooks::EventKind::PlayerResourcePack,
-                    play.actor.uuid,
-                    |e| {
-                        e.key = p.id.to_string();
-                        e.cause = resource_pack_status(p.action);
-                    },
-                );
+                play.player_event(crate::hooks::EventKind::PlayerResourcePack, |_, e| {
+                    e.key = p.id.to_string();
+                    e.cause = resource_pack_status(p.action);
+                });
             }
             ServerboundPlay::CustomPayload(p) if p.channel.is_plugin_channel() => {
                 self.admin(AdminRequest::PluginMessage {
@@ -1209,6 +1065,7 @@ impl Connection {
         &mut self,
         p: &soulshale_protocol::packets::play::serverbound::UseItemOn,
         play: &mut PlayContext<'_>,
+        body: &mut super::Body,
     ) {
         if self.movement.has_client_loaded() {
             let stack = match p.hand {
@@ -1219,7 +1076,7 @@ impl Connection {
             };
             let name = crate::item::item_id(stack).name();
             let entity_item = crate::player::item_use::uses_entities_on_block(stack);
-            let at = BlockPos::new(p.pos.x, p.pos.y, p.pos.z);
+            let at = p.pos;
             let placed = at.relative(crate::player::play::direction_wrapped(p.face));
             // Lecterns that held a book before the use: their book is not one the use
             // put there, so it is not resolved for this player.
@@ -1233,7 +1090,17 @@ impl Connection {
                 "minecraft:written_book" | "minecraft:lectern" => [had_book(at), had_book(placed)],
                 _ => [false; 2],
             };
-            self.play.use_item_on(play, p, self.sink.as_ref());
+            self.play.handle_use_item_on(
+                play,
+                p,
+                self.sink.as_ref(),
+                self.movement.awaiting_teleport(),
+                Some(super::play::PacketMotion {
+                    movement: &mut self.movement,
+                    body,
+                    sink: self.sink.as_ref(),
+                }),
+            );
             // `LecternBlockEntity.setBook` resolves a written book for the player.
             if name == "minecraft:written_book"
                 && !before[0]
@@ -1272,7 +1139,7 @@ impl Connection {
                 ));
             }
             if entity_item && self.play.entity_item_use && self.entity_actions.len() < 16 {
-                let pos = soulshale_base::BlockPos::new(p.pos.x, p.pos.y, p.pos.z);
+                let pos = p.pos;
                 self.entity_actions.push(EntityAction::UseItemOn {
                     hand: p.hand,
                     pos,
@@ -1303,17 +1170,12 @@ impl Connection {
                 // cancelled, the client goes back.
                 let old = play.inventory.selected;
                 let cancelled = slot != old
-                    && super::player_event(
-                        play.hooks,
-                        play.hook_world(),
-                        crate::hooks::EventKind::PlayerItemHeld,
-                        play.actor.uuid,
-                        |e| {
+                    && play
+                        .player_event(crate::hooks::EventKind::PlayerItemHeld, |_, e| {
                             e.value = i64::try_from(slot).unwrap_or(0);
                             e.extra = i64::try_from(old).unwrap_or(0);
-                        },
-                    )
-                    .is_some_and(|e| e.cancelled);
+                        })
+                        .is_some_and(|e| e.cancelled);
                 if cancelled {
                     sink.send(&SetHeldSlot {
                         slot: i32::try_from(old).unwrap_or(0),
@@ -1344,7 +1206,12 @@ impl Connection {
 fn close_container(play: &mut PlayContext<'_>) {
     // `doCloseContainer`: whatever menu is open (Vanilla does not check the id).
     let infinite = play.actor.game_mode == soulshale_config::GameMode::Creative;
-    if play.inventory.container.is_some() {
+    if let Some(menu) = play.inventory.container.as_mut() {
+        if menu.shared.is_some()
+            && crate::menu::shared_click::park_close(menu, play.hooks, play.actor.uuid)
+        {
+            return;
+        }
         let who = crate::menu::container::Opener {
             spectator: play.actor.game_mode == soulshale_config::GameMode::Spectator,
             infinite,
@@ -1403,7 +1270,7 @@ fn chat_validation_failed() -> Kick {
 
 /// The bundle sounds of a click (`Entity.playSound` of the player: everyone around but the
 /// player, who predicted them).
-fn play_bundle_sounds(play: &mut PlayContext<'_>, sounds: Vec<crate::bundle::Sound>) {
+fn play_bundle_sounds(play: &mut PlayContext<'_>, sounds: Vec<soulshale_item::bundle::Sound>) {
     for sound in sounds {
         let (name, volume, random_pitch) = sound.params();
         let pitch = if random_pitch {
@@ -1411,7 +1278,7 @@ fn play_bundle_sounds(play: &mut PlayContext<'_>, sounds: Vec<crate::bundle::Sou
         } else {
             1.0
         };
-        let id = u16::try_from(crate::survival::sound_event(name).0).unwrap_or(0);
+        let id = u16::try_from(crate::output::sound_event(name).0).unwrap_or(0);
         play.level.play_sound(
             Some(play.actor.network_id),
             play.actor.pos,
@@ -1445,7 +1312,7 @@ fn clone_item(block: soulshale_data::block::BlockId) -> u16 {
         "minecraft:potted_flowering_azalea_bush" => "minecraft:flowering_azalea",
         _ => match name.strip_prefix("minecraft:potted_") {
             Some(plant) => {
-                return soulshale_data::block::BlockId::by_name(&format!("minecraft:{plant}"))
+                return soulshale_data::block::BlockId::by_name(plant)
                     .map_or(u16::MAX, |b| b.info().item);
             }
             None => return own,

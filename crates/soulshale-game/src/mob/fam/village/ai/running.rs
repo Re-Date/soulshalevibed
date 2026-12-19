@@ -1,5 +1,7 @@
 //! Start and tick of the villager behaviours: farming, trading, gifts and breeding.
 
+use crate::actions::{FireworkActions, Game};
+
 use super::super::villager::{self as v, profession, vs, vs_mut};
 use super::super::{state, state_mut};
 use super::{
@@ -17,9 +19,9 @@ use crate::poi::{Occupancy, PoiType};
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::LEVEL;
 use soulshale_data::item::ids as items;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 pub fn behavior_start(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) {
     match b {
@@ -221,13 +223,13 @@ fn use_composter(t: &mut Tick<'_, '_>, pos: BlockPos) {
         }
     }
     let original = state;
-    let events = crate::level::game_event::events();
+    let events = crate::game_events::events();
     let center = Vec3::new(
         f64::from(pos.x) + 0.5,
         f64::from(pos.y) + 0.5,
         f64::from(pos.z) + 0.5,
     );
-    if state.int("level").unwrap_or(0) == 8 {
+    if state.get(LEVEL).unwrap_or(0) == 8 {
         // `ComposterBlock.extractProduce(body, ...)`:
         // `atLowerCornerWithOffset(pos, 0.5, 1.01, 0.5).offsetRandomXZ(random, 0.7F)`.
         let r = &mut *t.env.random;
@@ -242,7 +244,7 @@ fn use_composter(t: &mut Tick<'_, '_>, pos: BlockPos) {
         let bone_meal = ItemStack::new(items::BONE_MEAL.0, 1);
         crate::mob::fam::undead::drop_item(t.env, at, bone_meal, dropper);
         // `empty`: `setBlockAndUpdate`, `gameEvent(BLOCK_CHANGE, Context.of(body, state))`.
-        state = state.set_int("level", 0);
+        state = state.set(LEVEL, 0);
         t.cx.actions
             .push(WorldAction::SetBlock(pos, state, crate::level::update::ALL));
         crate::mob::living::post_game_event(t, events.block_change, center, Some(state));
@@ -273,21 +275,29 @@ fn use_composter(t: &mut Tick<'_, '_>, pos: BlockPos) {
         total -= use_items;
         for _ in 0..use_items {
             // `ComposterBlock.insertItem`: the item's `compostable` layers (`addLayer`).
-            let level = temp.int("level").unwrap_or(0);
+            let level = temp.get(LEVEL).unwrap_or(0);
             let held = state_mut(t.mob()).merchant.inventory[i].clone();
             if level < 7
-                && let Some(provider) = crate::block::composter::compostable(&held)
+                && let Some(provider) =
+                    crate::block::composter::compostable(t.level.game_data(), &held)
             {
-                let layers = provider.get_at(t.level, pos, Some(t.id), temp, &mut *t.env.random);
+                let layers = crate::block::composter::provider_at(
+                    &provider,
+                    t.level,
+                    pos,
+                    Some(t.id),
+                    temp,
+                    &mut *t.env.random,
+                );
                 if layers > 0 {
-                    temp = temp.set_int("level", (level + layers).clamp(0, 7));
+                    temp = temp.set(LEVEL, (level + layers).clamp(0, 7));
                     t.cx.actions
                         .push(WorldAction::SetBlock(pos, temp, crate::level::update::ALL));
                     crate::mob::living::post_game_event(t, events.block_change, center, Some(temp));
                 }
                 state_mut(t.mob()).merchant.inventory[i].shrink(1);
             }
-            if temp.int("level").unwrap_or(0) == 7 {
+            if temp.get(LEVEL).unwrap_or(0) == 7 {
                 done = true;
                 break;
             }
@@ -448,7 +458,8 @@ fn celebrate_tick(t: &mut Tick<'_, '_>) {
         let p = t.pos();
         let at = soulshale_base::Vec3::new(p.x, t.eye_y(), p.z);
         let me = t.id;
-        crate::firework::spawn_rocket(
+        Game::spawn_rocket(
+            &t.level.seeds,
             t.ents,
             t.level.network_ids(),
             Some(me),
@@ -481,14 +492,20 @@ fn harvest_tick(
             let me = t.id;
             t.cx.actions.push(WorldAction::DestroyBlockBy(p, true, me));
         }
-        if block.is_air() && is_farmland(below) && v::has_farm_seeds(t.mob_ref()) {
+        if block.is_air()
+            && is_farmland(below)
+            && v::has_farm_seeds(t.level.game_data(), t.mob_ref())
+        {
             for i in 0..8 {
                 let stack = state(t.mob_ref()).merchant.inventory[i].clone();
                 if stack.is_empty() {
                     continue;
                 }
-                let plantable = crate::player::play::game_data().is_some_and(|d| {
-                    d.item_in_tag(stack.item, "minecraft:villager_plantable_seeds")
+                let plantable = t.level.game_data().is_some_and(|d| {
+                    d.tags.item(
+                        stack.item,
+                        soulshale_data::tags::item::VILLAGER_PLANTABLE_SEEDS,
+                    )
                 });
                 let Some(block) = seed_block(stack.item).filter(|_| plantable) else {
                     continue;
@@ -503,7 +520,7 @@ fn harvest_tick(
                     f64::from(p.y) + 0.5,
                     f64::from(p.z) + 0.5,
                 );
-                let event = crate::level::game_event::events().block_place;
+                let event = crate::game_events::events().block_place;
                 crate::mob::living::post_game_event(t, event, center, Some(place));
                 play_block_sound(t, p, "minecraft:item.crop.plant", true);
                 let inv = &mut state_mut(t.mob()).merchant.inventory;

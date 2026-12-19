@@ -7,6 +7,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, ItemEntityActions};
+
 use std::cell::RefCell;
 
 use soulshale_base::math::floor;
@@ -15,11 +17,11 @@ use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity, Rotation};
 
-use crate::enchant::Enchanting;
-use crate::entities::Entities;
 use crate::inventory::PlayerInventory;
 use crate::item::{self, EquipmentSlot, ItemStack};
-use crate::level::Level;
+use crate::state::Entities;
+use crate::state::Level;
+use soulshale_gamedata::enchant::Enchanting;
 
 /// `LIFETIME`: ticks until an orb despawns.
 pub const LIFETIME: i32 = 6000;
@@ -34,38 +36,7 @@ const DEFAULT_HEALTH: i32 = 5;
 /// `takeXpDelay` after a pickup.
 pub const TAKE_XP_DELAY: i32 = 2;
 
-/// The kind data of an experience orb.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ExperienceOrbData {
-    /// `DATA_VALUE`: experience per orb.
-    pub value: i32,
-    /// `count`: orbs merged into this one.
-    pub count: i32,
-    /// `age`.
-    pub age: i32,
-    /// `health`.
-    pub health: i32,
-    /// `followingPlayer`.
-    pub following: Option<EntityId>,
-    /// `tickCount`.
-    pub tick_count: u32,
-    /// `remainingFireTicks`: lava and fire set orbs burning.
-    pub fire_ticks: i32,
-    /// The state of the orb's own random (`Entity.random`).
-    pub random_state: i64,
-    /// `fallDistance`.
-    pub fall_distance: f64,
-    /// The last fluid update kept a fluid tracker (not saved; see `FluidContact::tracked`).
-    pub fluid_tracked: bool,
-    /// Made by `new ExperienceOrb(level, pos, roughly, value)` and not ticked yet: its
-    /// `unstuckIfPossible` is due (see [`unstuck_if_possible`]).
-    pub fresh: bool,
-    /// `stuckSpeedMultiplier`: cobweb or powder snow slow the next move.
-    pub stuck: Vec3,
-    /// `mainSupportingBlockPos` (not saved): friction, speed factor and `stepOn` look at its
-    /// column.
-    pub supporting: crate::mob::supporting::SupportingBlock,
-}
+pub use crate::state::experience_orb::ExperienceOrbData;
 
 impl ExperienceOrbData {
     /// A fresh orb of `value`.
@@ -104,28 +75,13 @@ pub fn icon(value: i32) -> i32 {
         .unwrap_or(0)
 }
 
-thread_local! {
-    /// The orbs' own random (`Entity.random`): the constructor's yaw and motion do not shift
-    /// the level random.
-    static ORB_RANDOM: RefCell<LegacyRandom> = RefCell::new(LegacyRandom::new(seed()));
-}
-
 /// Runs `f` with the random of entities that is not the level random (`Entity.random` of
-/// orbs and players: pickup choice and Mending).
-pub fn with_entity_random<R>(f: impl FnOnce(&mut LegacyRandom) -> R) -> R {
-    ORB_RANDOM.with_borrow_mut(f)
-}
-
-/// Reseeds this thread's [`with_entity_random`] (tick exact comparisons with Vanilla).
-pub fn seed_entity_random(seed: i64) {
-    ORB_RANDOM.with_borrow_mut(|r| *r = LegacyRandom::new(seed));
-}
-
-fn seed() -> i64 {
-    let nanos = soulshale_platform::time::wall()
-        .duration_since(soulshale_platform::time::UNIX_EPOCH)
-        .map_or(0, |d| d.subsec_nanos());
-    i64::from(nanos) ^ 0x2545_F491
+/// orbs and players: pickup choice and Mending, [`crate::seeds::Seeds::with_entity_random`]).
+pub fn with_entity_random<R>(
+    seeds: &crate::seeds::Seeds,
+    f: impl FnOnce(&mut LegacyRandom) -> R,
+) -> R {
+    seeds.with_entity_random(f)
 }
 
 /// `ExperienceOrb.award(level, pos, amount)`.
@@ -137,8 +93,10 @@ pub fn award(level: &mut Level, pos: Vec3, amount: i32) {
 /// orb of the same size nearby or spawned.
 pub fn award_with_direction(level: &mut Level, pos: Vec3, direction: Vec3, amount: i32) {
     let mut random = level.lend_random();
+    let seeds = level.seeds.clone();
     level.with_spawn_world(|entities, level, network_ids| {
         award_in(
+            &seeds,
             entities,
             level,
             network_ids,
@@ -152,9 +110,11 @@ pub fn award_with_direction(level: &mut Level, pos: Vec3, direction: Vec3, amoun
 }
 
 /// [`award_with_direction`] on the parts of a level: its entities, network ids and random.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn award_in<R: RandomSource>(
+    seeds: &crate::seeds::Seeds,
     entities: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     random: &mut R,
     pos: Vec3,
@@ -165,7 +125,7 @@ pub fn award_in<R: RandomSource>(
         let value = experience_value(amount);
         amount -= value;
         if !try_merge_to_existing(entities, random, pos, value) {
-            spawn(entities, level, network_ids, pos, direction, value);
+            spawn(seeds, entities, level, network_ids, pos, direction, value);
         }
     }
 }
@@ -215,8 +175,9 @@ fn can_merge(entities: &Entities, orb: EntityId, group: i32, value: i32) -> bool
 
 /// `new ExperienceOrb(level, pos, roughly, value)` and `addFreshEntity`.
 pub(crate) fn spawn(
+    seeds: &crate::seeds::Seeds,
     entities: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     network_ids: &NetworkIds,
     pos: Vec3,
     direction: Vec3,
@@ -224,7 +185,7 @@ pub(crate) fn spawn(
 ) -> EntityId {
     // The orb's own random (seeded from the entity seed stream): the yaw, then the motion.
     let (y_rot, mut motion, random_state) = {
-        let mut r = LegacyRandom::new(crate::mob::new_entity_seed());
+        let mut r = LegacyRandom::new(crate::seeds::new_entity_seed(seeds));
         let y_rot = r.next_float() * 360.0;
         let x = (r.next_double() * 0.2 - 0.1) * 2.0;
         let y = r.next_double() * 0.2 * 2.0;
@@ -249,7 +210,7 @@ pub(crate) fn spawn(
     let mut new = NewEntity::new(
         entity_ids::EXPERIENCE_ORB,
         network_ids.next(),
-        crate::block::tnt::insecure_uuid(),
+        crate::block::tnt::insecure_uuid(seeds),
         at,
     );
     new.velocity = motion;
@@ -274,8 +235,7 @@ thread_local! {
 /// Whether the box collides with a block (`!noCollision(box)`, in the empty collision
 /// context: scaffolding holds it like an entity above).
 fn collides(level: &Level, b: &Aabb) -> bool {
-    SCRATCH
-        .with_borrow_mut(|scratch| crate::item_entity::collides_in_context(b, None, level, scratch))
+    SCRATCH.with_borrow_mut(|scratch| Game::collides_in_context(b, None, level, scratch))
 }
 
 /// `!level.noCollision(box)`: a block or an entity that can be collided with
@@ -331,7 +291,7 @@ pub fn find_free_position(
 ) -> Option<Vec3> {
     let search = allowed.inflate(size[0], size[1], size[2]);
     let blocked: Vec<Aabb> = SCRATCH.with_borrow_mut(|scratch| {
-        crate::item_entity::collides(&search, level, scratch);
+        Game::collides(&search, level, scratch);
         scratch
             .iter()
             .map(|b| b.inflate(size[0] / 2.0, size[1] / 2.0, size[2] / 2.0))
@@ -472,7 +432,11 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
         bubbles,
         stuck,
         water_visited,
+        snowflakes,
     } = walk_inside(level, id, pos, new_pos);
+    if v.x != 0.0 || v.z != 0.0 {
+        Game::snow_particles(level, new_pos, &snowflakes);
+    }
     if stuck.is_some() {
         fall_distance = 0.0;
     }
@@ -538,7 +502,13 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
     }
     // The landing after the blocks acted (26.4).
     if landed && level.entities.store.contains(id) {
-        crate::block::contact::non_living_land(level, id, new_pos, on, crate::level::SOUND_AMBIENT);
+        crate::block::contact::non_living_land(
+            level,
+            id,
+            new_pos,
+            on,
+            crate::output::SOUND_AMBIENT,
+        );
     }
     if expired {
         level.entities.despawn(id);
@@ -647,7 +617,7 @@ fn move_out_of_blocks(
         return false;
     }
     let mut r = LegacyRandom::from_state(random_state);
-    *v = crate::item_entity::move_towards_closest_space(
+    *v = Game::move_towards_closest_space(
         pos,
         (aabb.min_y + aabb.max_y) / 2.0,
         *v,
@@ -703,7 +673,7 @@ fn move_and_collide(
     }
     // `Entity.move`: the block speed factor (soul sand, honey) at the new position; orbs look
     // `0.999999F` below (`getBlockPosBelowThatAffectsMyMovement`).
-    let factor = f64::from(crate::item_entity::block_speed_factor(
+    let factor = f64::from(Game::block_speed_factor(
         &level.view(),
         new_pos,
         support.pos,
@@ -728,6 +698,7 @@ struct InsideWalk {
     stuck: Option<Vec3>,
     /// `visitedFluidDuringMovement` of water.
     water_visited: bool,
+    snowflakes: Vec<i32>,
 }
 
 /// `applyEffectsFromBlocks`: the blocks on the way (one walk; bubble columns act at once,
@@ -735,6 +706,7 @@ struct InsideWalk {
 #[inline]
 fn walk_inside(level: &Level, id: EntityId, pos: Vec3, new_pos: Vec3) -> InsideWalk {
     let dims = level.entities.store.get(id).map(|e| e.dims());
+    let mut snowflakes = Vec::new();
     let mut cacti = 0;
     // The `InsideBlockEffectType`s of the walk: fire damage, lava, extinguishing.
     let mut fire: Option<(f32, u8)> = None;
@@ -768,6 +740,9 @@ fn walk_inside(level: &Level, id: EntityId, pos: Vec3, new_pos: Vec3) -> InsideW
             }
             if cell.in_block {
                 use soulshale_data::block::ids;
+                if block == ids::POWDER_SNOW {
+                    snowflakes.push(cell.pos.y);
+                }
                 if block == ids::LAVA_CAULDRON {
                     lava = lava.saturating_add(1);
                 } else if block == ids::WATER_CAULDRON
@@ -811,6 +786,7 @@ fn walk_inside(level: &Level, id: EntityId, pos: Vec3, new_pos: Vec3) -> InsideW
         bubbles,
         stuck,
         water_visited,
+        snowflakes,
     }
 }
 
@@ -1084,7 +1060,7 @@ fn follow_nearby_player(
     let player = following.filter(|_| !cancelled)?;
     let entity = level.entities.store.get(player)?;
     let at = entity.pos();
-    let eye = crate::player::player_eye_height(&level.entities, player);
+    let eye = crate::player_size::player_eye_height(&level.entities, player);
     let delta = Vec3::new(at.x - pos.x, at.y + eye / 2.0 - pos.y, at.z - pos.z);
     let length_sqr = delta.length_sqr();
     let power = 1.0 - length_sqr.sqrt() / 8.0;
@@ -1144,18 +1120,6 @@ fn inventory_index(inv: &PlayerInventory, slot: EquipmentSlot) -> Option<usize> 
     }
 }
 
-/// `EquipmentSlot.VALUES`.
-const SLOTS: [EquipmentSlot; 8] = [
-    EquipmentSlot::MainHand,
-    EquipmentSlot::OffHand,
-    EquipmentSlot::Feet,
-    EquipmentSlot::Legs,
-    EquipmentSlot::Chest,
-    EquipmentSlot::Head,
-    EquipmentSlot::Body,
-    EquipmentSlot::Saddle,
-];
-
 /// `isDamaged`.
 fn is_damaged(stack: &ItemStack) -> bool {
     item::is_damageable(stack) && item::damage(stack) > 0
@@ -1192,7 +1156,7 @@ pub fn repair_player_items_with(
     loop {
         // `EnchantmentHelper.getRandomItemWith(REPAIR_WITH_XP, player, ItemStack::isDamaged)`.
         let mut candidates: Vec<(usize, EquipmentSlot)> = Vec::new();
-        for slot in SLOTS {
+        for slot in EquipmentSlot::ALL {
             let Some(index) = inventory_index(inv, slot) else {
                 continue;
             };
@@ -1311,16 +1275,18 @@ mod tests {
 
     #[test]
     fn awards_merge_into_orbs_of_the_same_group() {
+        let seeds = &crate::seeds::Seeds::default();
         let ids = NetworkIds::new();
         let mut entities = Entities::new();
         let mut random = LegacyRandom::new(1);
         let pos = Vec3::new(0.5, 64.0, 0.5);
         // Spawn 40 orbs of value 1: one per merge group (network ids are consecutive).
         for _ in 0..40 {
-            spawn(&mut entities, None, &ids, pos, Vec3::default(), 1);
+            spawn(seeds, &mut entities, None, &ids, pos, Vec3::default(), 1);
         }
         let before = entities.all_orbs().count();
         award_in(
+            seeds,
             &mut entities,
             None,
             &ids,
@@ -1334,6 +1300,7 @@ mod tests {
         assert_eq!(total, 41);
         // Another value never merges.
         award_in(
+            seeds,
             &mut entities,
             None,
             &ids,
@@ -1362,7 +1329,7 @@ mod tests {
         let mut pick = ItemStack::new(items::DIAMOND_PICKAXE.0, 1);
         pick.set_component(
             soulshale_protocol::components::ids::ENCHANTMENTS,
-            crate::enchant::write(&[(0, 1)]),
+            soulshale_gamedata::enchant::write(&[(0, 1)]),
         );
         item::set_damage(&mut pick, 10);
         let mut inv = PlayerInventory::default();

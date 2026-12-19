@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MinecartActions, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Vec3, math::floor};
 use soulshale_nbt::{Compound, List, Tag};
@@ -17,15 +19,16 @@ use soulshale_protocol::packets::play::clientbound::{EntityEvent, SetEquipment, 
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{Dimensions, EntityFlags, EntityId, Pose};
 
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
+use crate::entity_data::serializer;
 use crate::item::{EquipmentSlot, ItemStack};
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::{Kind, MobContext, MobData};
-use crate::player::encode::{DataWriter, serializer};
-use crate::survival::Effect;
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
+use crate::output::Effect;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
 /// `CLIENT_FLAG_SMALL`.
 pub const SMALL: u8 = 1;
@@ -58,39 +61,7 @@ const LAYER_NAMES: [&str; 7] = [
     "hat",
 ];
 
-/// The kind state of an armor stand or mannequin (in [`crate::mob::fam::Ext::Decor`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct State {
-    /// `DATA_CLIENT_FLAGS`.
-    pub flags: u8,
-    /// `DATA_*_POSE`.
-    pub pose: [[f32; 3]; 6],
-    /// `disabledSlots`.
-    pub disabled_slots: i32,
-    /// `lastHit` (game time).
-    pub last_hit: i64,
-    /// `isCustomNameVisible`.
-    pub name_visible: bool,
-    /// `Invisible` as read (`ArmorStand.invisible`).
-    pub invisible: bool,
-    /// `Glowing` and `NoGravity` as read, for the entity's flags once it is spawned.
-    pub glowing: bool,
-    pub no_gravity: bool,
-    /// Mannequin: `DATA_PROFILE` as NBT (`ResolvableProfile.CODEC`).
-    pub profile: Tag,
-    /// Mannequin: `DATA_PLAYER_MODE_CUSTOMISATION`.
-    pub layers: u8,
-    /// Mannequin: the main arm is the right one.
-    pub right_handed: bool,
-    /// Mannequin: `DATA_IMMOVABLE`.
-    pub immovable: bool,
-    /// Mannequin: `description` (`None`: the default label).
-    pub description: Option<Tag>,
-    /// Mannequin: `hide_description`.
-    pub hide_description: bool,
-    /// Mannequin: the stored pose.
-    pub mannequin_pose: Pose,
-}
+pub use crate::state::decoration::stand::State;
 
 impl Default for State {
     fn default() -> State {
@@ -162,11 +133,6 @@ pub fn moves(m: &MobData, no_gravity: bool) -> bool {
 
 /// `isAttackable` for targeting (`attackable()`): armor stands are no targets.
 pub fn attackable(m: &MobData) -> bool {
-    m.kind != Kind::ArmorStand
-}
-
-/// `isPushable`: armor stands are not pushed.
-pub fn pushable(m: &MobData) -> bool {
     m.kind != Kind::ArmorStand
 }
 
@@ -289,11 +255,11 @@ pub fn use_on(
             at.y,
             at.z,
             super::hanging::sound_id("minecraft:entity.armor_stand.place"),
-            crate::level::SOUND_BLOCKS,
+            crate::output::SOUND_BLOCKS,
             0.75,
             0.8,
         );
-        let event = crate::level::game_event::events().entity_place;
+        let event = crate::game_events::events().entity_place;
         level.game_event(
             event,
             at,
@@ -323,7 +289,8 @@ pub fn spawn_stand(
 
 /// An armor stand made from `stack` in the level's entities, before its spawn event.
 fn create_stand(level: &mut Level, pos: Vec3, yaw: f32, stack: &ItemStack) -> EntityId {
-    let seed = crate::mob::new_entity_seed();
+    let level_data = level.game_data_arc().cloned();
+    let seed = crate::seeds::new_entity_seed(&level.seeds);
     let mut m = MobData::new(Kind::ArmorStand, seed);
     state_mut(&mut m);
     m.y_body_rot = yaw;
@@ -331,7 +298,7 @@ fn create_stand(level: &mut Level, pos: Vec3, yaw: f32, stack: &ItemStack) -> En
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Box::from);
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let rot = soulshale_world::entity::Rotation {
         y_rot: yaw,
         x_rot: 0.0,
@@ -339,13 +306,18 @@ fn create_stand(level: &mut Level, pos: Vec3, yaw: f32, stack: &ItemStack) -> En
         y_head_rot: crate::mob::constructor_y_rot(seed),
     };
     let id = crate::mob::spawn(&mut level.entities, &network_ids, uuid, pos, rot, m);
-    apply_entity_data_component(&mut level.entities, id, stack);
+    apply_entity_data_component(level_data.as_deref(), &mut level.entities, id, stack);
     id
 }
 
 /// `EntityType.updateCustomEntityTag`: the `entity_data` component of the item merged into the
 /// new entity's data.
-pub fn apply_entity_data_component(ents: &mut Entities, id: EntityId, stack: &ItemStack) {
+pub fn apply_entity_data_component(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    id: EntityId,
+    stack: &ItemStack,
+) {
     use soulshale_protocol::components::ids;
     let mut data = match stack.component(ids::ENTITY_DATA) {
         Some(wire) => match soulshale_protocol::components_nbt::to_nbt(
@@ -373,16 +345,16 @@ pub fn apply_entity_data_component(ents: &mut Entities, id: EntityId, stack: &It
     if data.is_empty() && ents.mob(id).is_none() {
         return;
     }
-    let Some(mut tag) = save_any(ents, id) else {
+    let Some(mut tag) = save_any(game_data, ents, id) else {
         return;
     };
     let uuid = tag.get("UUID").cloned();
-    merge(&mut tag, &data);
+    tag.merge(&data);
     if let Some(u) = uuid {
         tag.insert("UUID", u);
     }
     let (game_time, day_time) = (ents.game_time, ents.day_time);
-    if !super::apply_nbt(ents, id, &tag)
+    if !super::apply_nbt(game_data, ents, id, &tag)
         && let Some(m) = ents.mob_mut(id)
     {
         crate::mob::nbt::apply_mob(m, &tag, game_time, day_time);
@@ -392,29 +364,23 @@ pub fn apply_entity_data_component(ents: &mut Entities, id: EntityId, stack: &It
     }
 }
 
-/// `CompoundTag.merge`: compounds merge, other values replace.
-pub(crate) fn merge(into: &mut Compound, from: &Compound) {
-    for (k, v) in from.iter() {
-        match (into.get_mut(k), v) {
-            (Some(Tag::Compound(a)), Tag::Compound(b)) => merge(a, b),
-            _ => into.insert(k, v.clone()),
-        }
-    }
-}
-
 /// `PREVENT_EQUIPMENT_DROP` (Curse of Vanishing).
-fn prevents_drop(stack: &ItemStack) -> bool {
-    crate::player::play::game_data().is_some_and(|d| d.prevents_equipment_drop(stack))
+fn prevents_drop(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
+    data.is_some_and(|d| d.prevents_equipment_drop(stack))
 }
 
 /// The stored data of a decoration or decor family mob (for merging).
-fn save_any(ents: &Entities, id: EntityId) -> Option<Compound> {
+fn save_any(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &Entities,
+    id: EntityId,
+) -> Option<Compound> {
     if let Some(c) = super::save(ents, id) {
         return Some(c);
     }
     let e = ents.store.get(id)?;
     let m = ents.mob(id)?;
-    Some(crate::mob::nbt::save_mob(&e, m))
+    Some(crate::mob::nbt::save_mob(data, &e, m))
 }
 
 /// `/data` and `/summon` on a live armor stand or mannequin: its data is read again from the
@@ -438,7 +404,7 @@ pub fn apply_nbt(ents: &mut Entities, id: EntityId, tag: &Compound) -> bool {
             List(vec![Tag::Double(p.x), Tag::Double(p.y), Tag::Double(p.z)]),
         );
     }
-    full.insert("UUID", crate::mob::nbt::uuid_tag(e.uuid()));
+    full.insert("UUID", Tag::uuid(e.uuid()));
     let Some(mut loaded) = crate::mob::nbt::load_mob(&full, 0) else {
         return false;
     };
@@ -714,7 +680,7 @@ pub fn hurt(
     let types = env.types;
     let is = |t: u64| types.is(source.kind, t);
     let mob_cause = source.cause.is_some_and(|c| ents.mob(c).is_some());
-    if mob_cause && !env.rules.bool(crate::survival::rules::Rule::MOB_GRIEFING) {
+    if mob_cause && !env.rules.bool(crate::rules::Rule::MOB_GRIEFING) {
         return false;
     }
     if is(tag::BYPASSES_INVULNERABILITY) {
@@ -738,6 +704,9 @@ pub fn hurt(
         kill(ents, env, cx, id, source);
         return false;
     }
+    let Some(m) = ents.mob(id) else {
+        return false;
+    };
     if is(tag::IGNITES_ARMOR_STANDS) {
         if m.fire_ticks > 0 {
             cause_damage(ents, env, cx, id, source, 0.15);
@@ -786,7 +755,7 @@ pub fn hurt(
             ents,
             cx,
             id,
-            crate::level::game_event::events().entity_damage,
+            crate::game_events::events().entity_damage,
             source.cause,
         );
         if let Some(m) = ents.mob_mut(id) {
@@ -802,7 +771,7 @@ pub fn hurt(
 
 /// Paper's `EntityDeathEvent` of an armor stand's kill (`ENTITY_DROPS`): its drops are
 /// already in the world, so it reports none and what a plugin changes is not used.
-fn death_event(ents: &Entities, env: &Env<'_>, id: EntityId, source: &DamageSource) {
+fn death_event(ents: &mut Entities, env: &Env<'_>, id: EntityId, source: &DamageSource) {
     let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::EntityDrops) else {
         return;
     };
@@ -821,13 +790,7 @@ fn death_event(ents: &Entities, env: &Env<'_>, id: EntityId, source: &DamageSour
         to: crate::hooks::Place::at(e.pos()),
         ..crate::hooks::Event::new(crate::hooks::EventKind::EntityDrops)
     };
-    let world = crate::hooks::HookWorld {
-        level: env.hook_world.level,
-        entities: Some(ents),
-        player: None,
-        attributes: None,
-    };
-    hooks.event(world, &mut ev);
+    hooks.event_entities(env.hook_world.level, ents, &mut ev);
 }
 
 fn game_event(
@@ -866,18 +829,15 @@ fn kill(
         m.killed = true;
     }
     death_event(ents, env, id, source);
-    crate::riding::eject_passengers_of_removed(ents, env, id);
+    if !ents.store.contains(id) || ents.store.detached(id) {
+        return;
+    }
+    Game::eject_passengers_of_removed(ents, env, id);
     cx.discard_causes
         .insert(id, crate::gameplay_actions::remove_cause::DEATH);
     // `kill(level, source)` keeps the source as the last damage source and posts `ENTITY_DIE`
     // with the stand itself as the source entity.
-    game_event(
-        ents,
-        cx,
-        id,
-        crate::level::game_event::events().entity_die,
-        None,
-    );
+    game_event(ents, cx, id, crate::game_events::events().entity_die, None);
     // `CatalystListener` takes the stand as the dying mob: its experience reward is 0, so the
     // nearest catalyst only blooms.
     if let Some(pos) = ents.store.get(id).map(|e| e.pos()) {
@@ -913,7 +873,7 @@ fn cause_damage(
             ents,
             cx,
             id,
-            crate::level::game_event::events().entity_damage,
+            crate::game_events::events().entity_damage,
             source.cause,
         );
     }
@@ -921,7 +881,7 @@ fn cause_damage(
 
 fn play_broken_sound(ents: &Entities, env: &mut Env<'_>, id: EntityId) {
     if let Some(pos) = ents.store.get(id).map(|e| e.pos()) {
-        crate::survival::play_sound(
+        crate::output::play_sound(
             env.out,
             None,
             pos,
@@ -929,7 +889,7 @@ fn play_broken_sound(ents: &Entities, env: &mut Env<'_>, id: EntityId) {
             SoundSource::Neutral,
             1.0,
             1.0,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
     }
 }
@@ -1017,7 +977,7 @@ fn broken_by_anything(ents: &mut Entities, env: &mut Env<'_>, id: EntityId) {
         .map(|&s| std::mem::take(&mut m.equipment.items[usize::from(s.ordinal())]))
         .collect();
     for stack in items {
-        if !stack.is_empty() && !prevents_drop(&stack) {
+        if !stack.is_empty() && !prevents_drop(env.data, &stack) {
             pop_resource(env, above, stack);
         }
     }
@@ -1164,13 +1124,12 @@ fn pose_name(p: Pose) -> &'static str {
 
 /// `readAdditionalSaveData` of an armor stand or mannequin.
 pub fn load(m: &mut MobData, tag: &Compound) {
-    let flag = |k: &str| super::flag(tag, k);
     let kind = m.kind;
     let s = state_mut(m);
-    s.name_visible = flag("CustomNameVisible");
-    s.glowing = flag("Glowing");
-    s.no_gravity = flag("NoGravity");
-    s.invisible = flag("Invisible");
+    s.name_visible = tag.get_bool_or("CustomNameVisible", false);
+    s.glowing = tag.get_bool_or("Glowing", false);
+    s.no_gravity = tag.get_bool_or("NoGravity", false);
+    s.invisible = tag.get_bool_or("Invisible", false);
     if kind == Kind::ArmorStand {
         let mut f = 0;
         for (key, bit) in [
@@ -1179,7 +1138,7 @@ pub fn load(m: &mut MobData, tag: &Compound) {
             ("NoBasePlate", NO_BASEPLATE),
             ("Marker", MARKER),
         ] {
-            if flag(key) {
+            if tag.get_bool_or(key, false) {
                 f |= bit;
             }
         }
@@ -1230,8 +1189,8 @@ pub fn load(m: &mut MobData, tag: &Compound) {
         Some("sleeping") => Pose::Sleeping,
         _ => Pose::Standing,
     };
-    s.immovable = flag("immovable");
-    s.hide_description = flag("hide_description");
+    s.immovable = tag.get_bool_or("immovable", false);
+    s.hide_description = tag.get_bool_or("hide_description", false);
     s.description = tag.get("description").cloned();
 }
 
@@ -1239,11 +1198,6 @@ pub fn load(m: &mut MobData, tag: &Compound) {
 pub fn tick_head_turn(m: &mut MobData, y_rot: f32) -> f32 {
     m.y_body_rot = y_rot;
     y_rot
-}
-
-/// The fall sounds of an armor stand.
-pub fn fall_sound(m: &MobData) -> Option<&'static str> {
-    (m.kind == Kind::ArmorStand).then_some("minecraft:entity.armor_stand.fall")
 }
 
 /// `ArmorStand.pushEntities`: only rideable minecarts close to its centre are pushed.
@@ -1257,7 +1211,7 @@ pub fn push_minecarts(ents: &mut Entities, id: EntityId) {
         if o != id
             && ents
                 .minecart(o)
-                .is_some_and(|m| m.kind == crate::minecart::MinecartKind::Plain)
+                .is_some_and(|m| m.kind == crate::state::minecart::MinecartKind::Plain)
             && ents
                 .store
                 .get(o)
@@ -1267,6 +1221,6 @@ pub fn push_minecarts(ents: &mut Entities, id: EntityId) {
         }
     });
     for c in carts {
-        crate::minecart::push_by(ents, c, id);
+        Game::push_by(ents, c, id);
     }
 }

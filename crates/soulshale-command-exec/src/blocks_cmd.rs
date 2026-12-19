@@ -6,17 +6,17 @@
 
 use std::collections::VecDeque;
 
+use crate::syntax::{CloneFilter, CloneMode, FillMode, SetBlockMode};
 use soulshale_base::{BlockPos, ChunkPos};
+use soulshale_block as shared;
 use soulshale_chunk::PalettedContainer;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Args, BlockPredicateArg, BlockStateArg, GameValue};
 use soulshale_data::block::{BlockState, ids};
-use soulshale_game::commands::{CloneFilter, CloneMode, FillMode, SetBlockMode};
 use soulshale_game::level::{Level, update};
-use soulshale_game::survival::rules::Rule;
+use soulshale_game::survival::Rule;
 use soulshale_protocol::packets::play::clientbound::{ChunkBiomeData, ChunksBiomes};
 use soulshale_protocol::text::{Arg, Component};
-use soulshale_worldgen::behaviour as shared;
 
 use super::execute::{block_matches, dimension, loaded_block_pos};
 use super::source::CommandSource;
@@ -95,8 +95,8 @@ pub fn place(level: &mut Level, pos: BlockPos, input: &BlockStateArg, flags: u32
     // `overwriteWithDefinedProperties`.
     if placed != state {
         for (property, _) in &input.properties {
-            if let Some(value) = state.value(property) {
-                placed = placed.with(property, value).unwrap_or(placed);
+            if let Some(value) = state.value_by_name(property) {
+                placed = placed.with_by_name(property, value).unwrap_or(placed);
             }
         }
     }

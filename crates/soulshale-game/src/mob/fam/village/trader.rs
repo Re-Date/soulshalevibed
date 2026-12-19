@@ -10,6 +10,7 @@ use soulshale_world::entity::EntityId;
 
 use super::super::{FamilyHooks, Interact, SpawnContext};
 use super::{merchant, state, state_mut};
+use crate::entity_data::DataWriter;
 use crate::item::{EquipmentSlot, ItemStack};
 use crate::mob::animal::Interaction;
 use crate::mob::common::{self, CommonGoal};
@@ -17,7 +18,6 @@ use crate::mob::goals::{self, Goal as MobGoal, flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::path::{MalusTable, PathType};
 use crate::mob::{MobData, Tick, nav};
-use crate::player::encode::DataWriter;
 
 pub mod spawner;
 
@@ -25,50 +25,7 @@ pub mod spawner;
 #[derive(Debug)]
 pub struct Hooks;
 
-/// The wandering trader state.
-#[derive(Clone, Debug, Default)]
-pub struct Trader {
-    /// `despawnDelay`.
-    pub despawn_delay: i32,
-    /// `wanderTarget`.
-    pub wander_target: Option<BlockPos>,
-    /// `useItemRemaining` of the drink in hand (0: not drinking).
-    pub use_remaining: i32,
-}
-
-/// What a `UseItemGoal` of the trader drinks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Drink {
-    /// A potion of invisibility when it gets dark.
-    Invisibility,
-    /// Milk when it gets bright.
-    Milk,
-}
-
-/// The wandering trader goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `UseItemGoal(mob, item, finishSound, predicate)`.
-    UseItem(Drink),
-    /// `TradeWithPlayerGoal`.
-    TradeWithPlayer,
-    /// `LookAtTradingPlayerGoal`.
-    LookAtTradingPlayer {
-        look_at: Option<EntityId>,
-        time: i32,
-    },
-    /// `WanderToPositionGoal(trader, 2.0, 0.35)`.
-    WanderToPosition,
-    /// `InteractGoal(mob, Player.class, 3, 1)` and `LookAtPlayerGoal(mob, Mob.class, 8)`.
-    LookAt {
-        players: bool,
-        distance: f32,
-        probability: f32,
-        move_flag: bool,
-        look_at: Option<EntityId>,
-        time: i32,
-    },
-}
+pub use crate::state::mob::fam::village::trader::{Drink, Goal};
 
 /// `AbstractVillager`'s path malus: fire next to the path costs, fire is off limits.
 const MALUS: &MalusTable = &[(PathType::FireInNeighbor, 16.0), (PathType::Fire, -1.0)];
@@ -281,13 +238,18 @@ fn update_drinking(t: &mut Tick<'_, '_>) {
             t.mob().effects.clear();
         } else {
             crate::effect::living::add_to_mob(
+                t.level.game_data(),
                 t.mob(),
-                crate::effect::EffectInstance::new(crate::effect::MobEffect::INVISIBILITY, 3600, 0),
+                soulshale_item::effect::EffectInstance::new(
+                    soulshale_item::effect::MobEffect::INVISIBILITY,
+                    3600,
+                    0,
+                ),
             );
         }
         // `Consumable.onConsume`: `gameEvent(DRINK)`.
         let at = t.pos();
-        let drink = crate::level::game_event::events().drink;
+        let drink = crate::game_events::events().drink;
         crate::mob::living::post_game_event(t, drink, at, None);
         let rest = if milk {
             ItemStack::new(soulshale_data::item::ids::BUCKET.0, 1)
@@ -341,13 +303,16 @@ impl FamilyHooks for Hooks {
         // `Mob`'s: an `AgeableMob`, no `Animal`.
         80
     }
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
+    fn ambient_sound(
+        _data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
         Some(merchant::ambient_sound(m))
     }
-    fn hurt_sound(_m: &MobData) -> &'static str {
+    fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, _m: &MobData) -> &'static str {
         "minecraft:entity.wandering_trader.hurt"
     }
-    fn death_sound(_m: &MobData) -> &'static str {
+    fn death_sound(_data: Option<&soulshale_gamedata::GameData>, _m: &MobData) -> &'static str {
         "minecraft:entity.wandering_trader.death"
     }
     fn experience_reward(_m: &mut MobData) -> i32 {
@@ -357,7 +322,12 @@ impl FamilyHooks for Hooks {
         register_goals(m);
     }
     /// `AbstractVillager.finalizeSpawn`: no babies (`AgeableMobGroupData(false)`).
-    fn finalize_spawn(_m: &mut MobData, _ctx: &mut SpawnContext<'_>) {}
+    fn finalize_spawn(
+        _data: Option<&soulshale_gamedata::GameData>,
+        _m: &mut MobData,
+        _ctx: &mut SpawnContext<'_>,
+    ) {
+    }
     fn after_base_tick(t: &mut Tick<'_, '_>) {
         update_drinking(t);
     }
@@ -384,7 +354,7 @@ impl FamilyHooks for Hooks {
         w.boolean(17, m.age_locked, false);
         w.int(18, state(m).merchant.unhappy_counter, 0);
     }
-    fn save(m: &MobData, out: &mut Compound) {
+    fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
         out.insert("Age", m.age);
         out.insert("ForcedAge", m.forced_age);
         out.insert("AgeLocked", m.age_locked);
@@ -405,7 +375,7 @@ impl FamilyHooks for Hooks {
         // `setAge(max(0, age))`.
         m.age = int("Age").max(0);
         m.forced_age = int("ForcedAge");
-        m.age_locked = crate::mob::entity_nbt::get_bool(tag, "AgeLocked").unwrap_or(false);
+        m.age_locked = tag.get_bool_or("AgeLocked", false);
         m.baby = false;
         let s = state_mut(m);
         merchant::load(&mut s.merchant, tag);

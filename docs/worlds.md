@@ -51,6 +51,19 @@ back and compared record by record before the switch. Then the originals are mov
 `world-format-backup/<time>/` (`storage.keep-converted-files`, on by default) or deleted. If the
 check fails, the world stays as it was and the server starts with it.
 
+Converting an Anvil world to the own format pays off: in a measurement on a Paper world of
+66,000 chunks, reading a chunk took 0.22 instead of 0.38 ms and saving it 0.08 instead of
+0.51 ms, 12–31 % less CPU per loaded chunk. A server that starts on an Anvil world while
+`storage.world-format = "soulshale"` says so in one log line with the command; it never converts
+on its own.
+
+Paper does not mark the light it stores as complete (`isLightOn = 0`), so every chunk of a Paper
+world is lit again and saved again when it first loads (about 0.8 ms per chunk). The conversion
+to the own format does this once: each such chunk whose eight neighbours are stored full chunks
+gets the light the server would compute for it when it loads, cell by cell the same, and is
+stored as lit. Chunks at the edge of the generated area and chunks Vanilla stored as lit are
+converted as they are. The log line of the conversion counts the chunks it lit.
+
 A conversion that stopped (killed, disk full, an unreadable chunk) is resumed by running it
 again: files that were already verified and whose original did not change since are kept. One
 that stopped after every file was verified is finished at the next start. Dimensions of the
@@ -307,7 +320,10 @@ covers and how much disk space they take (see [Commands](commands.md)):
 ```
 
 - The chunks are generated exactly as when players walk there (the same generator, structures,
-  light), saved and unloaded again, so memory use stays flat however large the area is.
+  light), saved and unloaded again, so memory use stays flat however large the area is. It
+  goes in a spiral from the center and, once a ring of the spiral takes longer than chunks stay
+  loaded, region by region (32 × 32 chunks) around it, so the neighbours a chunk needs are
+  still in memory.
 - Chunks that exist are skipped from the region index without loading them; a stopped
   pregeneration (`pause`, `cancel`, a restart) costs nothing to start again. In Anvil worlds
   every stored chunk counts as generated, since their index keeps no generation status.

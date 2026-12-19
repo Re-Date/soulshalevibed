@@ -15,13 +15,10 @@ use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockW
 
 use serde_json::Value;
 use soulshale_datapack::LoadedPacks;
-use soulshale_game::survival::blocks::BlockFacts;
-use soulshale_game::survival::clock::{Clock, Clocks, TimeMarker, TimelineInfo};
-use soulshale_game::survival::damage::{
-    DamageType, DamageTypes, DeathMessageType, Effects, Scaling, tag,
+use soulshale_game::survival::{
+    BlockFacts, Clock, Clocks, DamageType, DamageTypes, DeathMessageType, Difficulty, Effects,
+    GameRules, Scaling, TimeMarker, TimelineInfo, WeatherData, tag,
 };
-use soulshale_game::survival::rules::{Difficulty, GameRules};
-use soulshale_game::survival::weather::WeatherData;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_storage::level_dat::{GeneratorRecord, LevelData, Spawn};
 use soulshale_storage::saved_data::SavedDataStore;
@@ -91,6 +88,27 @@ pub struct DimensionTimelines {
     pub early_game: bool,
 }
 
+/// Read access to the current server spawn for a world's hooks.
+#[derive(Clone, Debug)]
+pub struct SpawnReader(std::sync::Arc<Mutex<LevelData>>);
+
+impl SpawnReader {
+    /// The spawn block and rotation, without retaining the level data lock.
+    pub fn read(&self) -> Option<soulshale_game::hooks::Place> {
+        lock(&self.0).spawn.as_ref().map(spawn_place)
+    }
+}
+
+/// A saved spawn in its own world.
+pub fn spawn_place(spawn: &Spawn) -> soulshale_game::hooks::Place {
+    soulshale_game::hooks::Place {
+        world: None,
+        pos: spawn.pos.map(f64::from),
+        yaw: spawn.yaw,
+        pitch: spawn.pitch,
+    }
+}
+
 /// Shared level data. Each lock is held only for short reads or a command's change.
 #[derive(Debug)]
 pub struct LevelState {
@@ -105,7 +123,8 @@ pub struct LevelState {
     pub damage_types: DamageTypes,
     pub block_facts: BlockFacts,
     /// `level.dat`.
-    level_data: Mutex<LevelData>,
+    level_data: std::sync::Arc<Mutex<LevelData>>,
+    spawn_reader: SpawnReader,
     /// The world-wide saved data (`<world>/data/`).
     pub data: SavedDataStore,
     /// The maps of all worlds (`data/minecraft/maps/`).
@@ -123,6 +142,8 @@ pub struct LevelState {
     /// packets are handled.
     pub time_sync: AtomicI64,
     writer: FileWriter,
+    /// Writes of the shared level.dat.
+    pub level_writes: soulshale_storage::writer::WriteGroup,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -229,6 +250,7 @@ impl LevelState {
             Some(packs) => (load_damage_types(packs), load_block_facts(packs)),
             None => (DamageTypes::built_in(), BlockFacts::without_tags()),
         };
+        let level_data = std::sync::Arc::new(Mutex::new(level_data));
         LevelState {
             time_sync: AtomicI64::new(i64::MIN),
             game_time: AtomicI64::new(game_time),
@@ -238,7 +260,8 @@ impl LevelState {
             difficulty: std::sync::atomic::AtomicI32::new(difficulty.id()),
             damage_types,
             block_facts,
-            level_data: Mutex::new(level_data),
+            spawn_reader: SpawnReader(std::sync::Arc::clone(&level_data)),
+            level_data,
             maps: {
                 let dir = data.dir().to_owned();
                 std::sync::Arc::new(soulshale_game::map::Maps::new(Box::new(move |id| {
@@ -253,6 +276,7 @@ impl LevelState {
             per_world: per_world.then_some(overworld),
             auto_save: AtomicBool::new(true),
             writer,
+            level_writes: soulshale_storage::writer::WriteGroup::default(),
         }
     }
 
@@ -313,6 +337,11 @@ impl LevelState {
     /// `setDefaultGameType`.
     pub fn set_default_game_type(&self, game_type: i32) {
         lock(&self.level_data).game_type = game_type;
+    }
+
+    /// A shared reader for hooks that do not borrow the server.
+    pub fn spawn_reader(&self) -> &SpawnReader {
+        &self.spawn_reader
     }
 
     /// `level.dat`'s `spawn` (`LevelData.RespawnData`).
@@ -445,14 +474,11 @@ impl LevelState {
             level_data.clone()
         };
         let dir = self.data.dir().to_owned();
-        let writer = self.writer.clone();
-        self.writer.submit(move || {
-            let key = format!("level.dat {}", dir.display());
-            // A failed write is kept and retried by the writer.
-            if let Err(e) = writer.write_or_keep(key, move || level_data.write(&dir)) {
-                log::error!("Cannot save level.dat: {e}");
-            }
-        });
+        self.level_writes.submit(
+            &self.writer,
+            format!("level.dat {}", dir.display()),
+            move || level_data.write(&dir),
+        );
     }
 }
 
@@ -624,7 +650,7 @@ pub fn load_block_facts(packs: &LoadedPacks) -> BlockFacts {
 
 #[cfg(test)]
 mod tests {
-    use soulshale_game::survival::rules::Rule;
+    use soulshale_game::survival::Rule;
 
     use super::*;
 

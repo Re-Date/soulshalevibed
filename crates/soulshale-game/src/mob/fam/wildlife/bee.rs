@@ -6,13 +6,16 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::{AGE, BERRIES};
+
 use soulshale_nbt::Compound;
 
 use super::{Goal, block_tags, st, st_mut};
 use crate::block::beehive::{self, Beehive};
-use crate::effect::MobEffect;
 use crate::mob::animal::{Interaction, animal_interact, use_item};
 use crate::mob::common::{self, CommonGoal};
 use crate::mob::fam::{FamGoal, Interact};
@@ -20,8 +23,9 @@ use crate::mob::goals::{Goal as MobGoal, MeleeKind, TemptItems, reduced};
 use crate::mob::kinds::{self, Kind};
 use crate::mob::{MobData, Tick, WorldAction, combat, living, nav, randompos};
 use crate::poi::{Occupancy, PoiType};
-use crate::survival::damage::DamageSource;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::damage::DamageSource;
+use soulshale_item::effect::MobEffect;
 use soulshale_world::entity::EntityId;
 
 const FLAG_ROLL: u8 = 2;
@@ -213,10 +217,10 @@ fn beehive<'a>(t: &'a Tick<'_, '_>) -> Option<&'a Beehive> {
 pub fn enter_hive(t: &mut Tick<'_, '_>, hive: BlockPos) {
     // `stopRiding`, `ejectPassengers`, `dropLeash`.
     let id = t.id;
-    crate::riding::stop_riding(t.ents, t.env, id);
-    crate::riding::eject_passengers(t.ents, t.env, id);
+    Game::stop_riding(t.ents, t.env, id);
+    Game::eject_passengers(t.ents, t.env, id);
     crate::mob::tame::drop_leash(t.ents, t.env, id, true);
-    let data = crate::mob::nbt::save_mob(&t.core(), t.mob_ref());
+    let data = crate::mob::nbt::save_mob(t.level.game_data(), &t.core(), t.mob_ref());
     let flower = st(t.mob_ref()).flower_pos;
     t.cx.actions.push(WorldAction::EnterHive {
         hive,
@@ -247,7 +251,7 @@ fn wants_to_enter_hive(t: &Tick<'_, '_>) -> bool {
     let wants = s.bee_flags & FLAG_HAS_NECTAR != 0
         || s.ticks_without_nectar > 3600
         || t.level.bool_attribute_at(
-            crate::environment::attr::BEES_STAY_IN_HIVE,
+            soulshale_gamedata::environment::attr::BEES_STAY_IN_HIVE,
             t.pos(),
             t.cx.env.bees_stay_in_hive,
         );
@@ -317,16 +321,7 @@ fn find_nearby_hives_with_space(t: &Tick<'_, '_>) -> Vec<BlockPos> {
     hives
 }
 
-/// `Bee.attractsBees(state)`.
-pub(crate) fn attracts_bees(state: soulshale_data::block::BlockState) -> bool {
-    if !block_tags().bee_attractive.contains(state) {
-        return false;
-    }
-    if state.value("waterlogged") == Some("true") {
-        return false;
-    }
-    state.block() != soulshale_data::block::ids::SUNFLOWER || state.value("half") == Some("upper")
-}
+pub(crate) use crate::block_types::attracts_bees;
 
 /// `Bee.tick` after `super.tick()`: a bee with nectar drips it now and then. The server
 /// shows no particles, but the draws stay: the bee's random, and two draws of the level's
@@ -437,7 +432,15 @@ pub(super) fn sting(t: &mut Tick<'_, '_>, target: EntityId) -> bool {
         };
         if seconds > 0 {
             let me = t.id;
-            super::add_effect(t.ents, target, MobEffect::POISON, seconds * 20, 0, Some(me));
+            super::add_effect(
+                t.level.game_data(),
+                t.ents,
+                target,
+                MobEffect::POISON,
+                seconds * 20,
+                0,
+                Some(me),
+            );
         }
         if !t.exists() {
             return hurt;
@@ -461,10 +464,18 @@ pub(super) fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
         _ => None,
     };
     if let Some((e, duration)) = effect
-        && crate::mob::fam::is_food(Kind::Bee, ix.stack.item)
+        && crate::mob::fam::is_food(ix.level.game_data(), Kind::Bee, ix.stack.item)
     {
         use_item(ix.ents, ix.player, ix.hand);
-        super::add_effect(ix.ents, ix.target, e, duration, 0, None);
+        super::add_effect(
+            ix.level.game_data(),
+            ix.ents,
+            ix.target,
+            e,
+            duration,
+            0,
+            None,
+        );
         return Interaction::Success;
     }
     animal_interact(ix.ents, ix.env, ix.player, ix.target, ix.hand, ix.stack)
@@ -889,7 +900,6 @@ pub(super) fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
 /// (`adjustedTickDelay(30)`: the goal is not ticked every tick).
 fn grow_crop(t: &mut Tick<'_, '_>) {
     use soulshale_data::block::BlockKind as K;
-    use soulshale_worldgen::behaviour::StateExt;
     if t.mob().random.next_int_bounded(reduced(30)) != 0 {
         return;
     }
@@ -900,7 +910,7 @@ fn grow_crop(t: &mut Tick<'_, '_>) {
         if !block_tags().bee_growables.contains(state) {
             continue;
         }
-        let age = || state.int("age").unwrap_or(0);
+        let age = || state.get(AGE).unwrap_or(0);
         let block = state.block();
         // Crops, stems and berry bushes a stage; cave vines get berries
         // (`CaveVines.performBonemeal`, flags 2, before the level event).
@@ -914,10 +924,10 @@ fn grow_crop(t: &mut Tick<'_, '_>) {
                     .then(|| crate::block::growth::crop_state_for_age(block, age() + 1)),
                 3,
             ),
-            K::StemBlock => ((age() < 7).then(|| state.set_int("age", age() + 1)), 3),
-            K::SweetBerryBushBlock => ((age() < 3).then(|| state.set_int("age", age() + 1)), 3),
-            K::CaveVinesBlock | K::CaveVinesPlantBlock => (state.value("berries") == Some("false"))
-                .then(|| state.with("berries", "true"))
+            K::StemBlock => ((age() < 7).then(|| state.set(AGE, age() + 1)), 3),
+            K::SweetBerryBushBlock => ((age() < 3).then(|| state.set(AGE, age() + 1)), 3),
+            K::CaveVinesBlock | K::CaveVinesPlantBlock => (state.get(BERRIES) == Some(false))
+                .then(|| state.with(BERRIES, true))
                 .flatten()
                 .map_or((None, 3), |g| (Some(g), 2)),
             _ => (None, 3),
@@ -959,10 +969,10 @@ pub(super) fn load(m: &mut MobData, tag: &Compound) {
     common::load_anger(m, tag, 0);
     let s = st_mut(m);
     let mut flags = 0;
-    if super::boolean(tag, "HasNectar", false) {
+    if tag.get_bool_or("HasNectar", false) {
         flags |= FLAG_HAS_NECTAR;
     }
-    if super::boolean(tag, "HasStung", false) {
+    if tag.get_bool_or("HasStung", false) {
         flags |= FLAG_HAS_STUNG;
     }
     s.bee_flags = flags;

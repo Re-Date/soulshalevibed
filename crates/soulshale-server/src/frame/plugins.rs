@@ -5,17 +5,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use soulshale_abi::{Status, status};
-use soulshale_base::Vec3;
 use soulshale_game::boss_bar::BossBar;
 use soulshale_game::level::{Level, VoidDamage};
-use soulshale_game::mob::boss::dragon::fight::{DragonFight, PluginAct};
+use soulshale_game::mob::{DragonFight, PluginAct};
 use soulshale_plugin_bridge::{
     GlobalTask, MobPorts, PluginFrame, PluginParts, PluginPorts, PluginTask, PluginTickets,
 };
 use soulshale_plugin_host::api::{Error, Result as ApiResult};
 use soulshale_protocol::packets::play::clientbound::{GameEvent, SetTime};
 use soulshale_protocol::text::Component;
-use soulshale_storage::level_dat::Spawn;
 use soulshale_storage::saved_data::SavedDataStore;
 use soulshale_world::entity::EntityId;
 
@@ -90,7 +88,11 @@ impl PluginFrame for Frame {
     }
 
     fn unload_world(&self, world: WorldId, save: bool) -> bool {
+        let generation = self.global.world.dimensions.generation(world);
         self.on_server(move |server| {
+            if server.global().world.dimensions.generation(world) != generation {
+                return;
+            }
             if let Err(e) = server.unload_world(world, save) {
                 log::warn!("Cannot unload a world: {e}");
             }
@@ -114,9 +116,9 @@ impl PluginFrame for Frame {
             log::warn!("Cannot load the world {}: {e}", spec.name);
             status::INVALID_ARGUMENT
         })?;
-        let folder = crate::worlds::world_folder(dir, level_name, &spec.name, &key);
-        let saved =
-            crate::worlds::saved_world(&folder.path, &key, spec.environment).map_err(|e| {
+        let saved = crate::worlds::world_folder(dir, level_name, &spec.name, &key)
+            .and_then(|folder| crate::worlds::saved_world(&folder.path, &key, spec.environment))
+            .map_err(|e| {
                 log::warn!("Cannot load the world {}: {e}", spec.name);
                 status::INVALID_ARGUMENT
             })?;
@@ -160,23 +162,7 @@ impl PluginFrame for Frame {
     }
 
     fn player_die(&self, level: &mut Level, dimension: &str, id: EntityId) -> bool {
-        let mut events = Vec::new();
-        let mut random = level.lend_random();
-        let died = WorldSurvival::die(
-            &mut level.entities,
-            Some(&level.chunks),
-            &mut random,
-            &self.global,
-            &self.shared(),
-            dimension,
-            id,
-            &mut events,
-        );
-        level.restore_random(random);
-        for (event, pos, context) in events {
-            level.game_event(event, pos, context);
-        }
-        died
+        WorldSurvival::die(level, &self.global, &self.shared(), dimension, id)
     }
 
     fn time_for(&self, uuid: u128, world: WorldId) -> SetTime {
@@ -236,7 +222,11 @@ impl PluginFrame for Frame {
                 shape: pregen::Shape::Square,
             },
         );
+        let generation = self.global.world.dimensions.generation(world);
         if self.on_server(move |server| {
+            if server.global().world.dimensions.generation(world) != generation {
+                return;
+            }
             let _ = pregen::start(server, spec, None);
         }) {
             Ok(())
@@ -258,6 +248,19 @@ impl PluginFrame for Frame {
 }
 
 impl PluginPorts for ServerWorld {
+    fn break_as_player(&mut self, player: u128, pos: soulshale_base::BlockPos) -> bool {
+        let Some(id) = self.level().entities.player_by_uuid(player) else {
+            return false;
+        };
+        if self.level().entities.player(id).is_none() {
+            return false;
+        }
+        let frame = Arc::clone(ServerWorld::frame(self));
+        let dimension = self.dimension().to_owned();
+        let walk = self.players.walk(&frame.global, &dimension, self.level());
+        walk.dig(self.level_mut(), id, Some(pos))
+    }
+
     fn plugin_frame(&self) -> Arc<dyn PluginFrame> {
         Arc::clone(ServerWorld::frame(self)) as Arc<dyn PluginFrame>
     }
@@ -268,18 +271,6 @@ impl PluginPorts for ServerWorld {
 
     fn saved_data(&self) -> &SavedDataStore {
         &self.data
-    }
-
-    fn spawn(&self) -> (Vec3, f32) {
-        self.players.level.spawn
-    }
-
-    fn own_spawn(&self) -> Option<&Spawn> {
-        self.players.own_spawn.as_ref()
-    }
-
-    fn set_own_spawn(&mut self, spawn: Spawn) {
-        self.players.own_spawn = Some(spawn);
     }
 
     fn hardcore(&self) -> bool {
@@ -347,6 +338,20 @@ impl PluginPorts for ServerWorld {
         mobs.after_explosion(level, survival, &frame.global, &frame, &dimension);
     }
 
+    fn request_respawn(&mut self, player: u128) -> bool {
+        let entities = &ServerWorld::level(self).entities;
+        let Some(id) = entities.player_by_uuid(player) else {
+            return false;
+        };
+        let Some(data) = entities.player(id) else {
+            return false;
+        };
+        if data.survival.is_dead_or_dying() {
+            self.players.request_respawn(id);
+        }
+        true
+    }
+
     fn refresh_player(&mut self, player: u128, respawn: bool) -> bool {
         let frame = Arc::clone(ServerWorld::frame(self));
         ServerWorld::refresh_player(self, &frame.global, &frame, player, respawn)
@@ -357,9 +362,19 @@ impl PluginPorts for ServerWorld {
         ServerWorld::reload_player(self, &frame.global, &frame, player)
     }
 
-    fn save_player_data(&mut self, player: u128) -> bool {
+    fn save_player_data(&mut self, player: u128) -> std::io::Result<bool> {
         let frame = Arc::clone(ServerWorld::frame(self));
         ServerWorld::save_player_data(self, &frame.global, player)
+    }
+
+    fn restore_saved(
+        &mut self,
+        player: u128,
+        stack: soulshale_game::item::ItemStack,
+        receipt: u128,
+    ) -> std::io::Result<bool> {
+        let frame = Arc::clone(ServerWorld::frame(self));
+        ServerWorld::restore_saved(self, &frame.global, player, stack, receipt)
     }
 
     fn save_players(&mut self) {

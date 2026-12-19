@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::limits::ProcessStats;
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 /// Resident memory in transparent huge pages in bytes (Linux: `AnonHugePages`); `None` where
 /// the system does not tell. Walks the process's page tables, only on demand.
 pub(super) fn huge_page_memory() -> Option<u64> {

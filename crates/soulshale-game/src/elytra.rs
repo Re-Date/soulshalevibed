@@ -8,18 +8,20 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{FireworkActions, Game};
+
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
 use soulshale_config::GameMode;
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, EntityMut, EntityRef, Pose};
 
-use crate::entities::Entities;
 use crate::item::{self, EquipmentSlot, ItemStack};
-use crate::player::PlayerData;
-use crate::player::item_use::Used;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::state::Entities;
+use crate::state::PlayerData;
+use crate::state::context::Env;
+use crate::state::using::Used;
 
 /// Whether the stack has the `glider` component (elytras).
 pub fn is_glider(stack: &ItemStack) -> bool {
@@ -57,7 +59,7 @@ pub fn can_glide(entity: &EntityRef<'_>, player: &PlayerData) -> bool {
     !player
         .survival
         .effects
-        .has(crate::effect::MobEffect::LEVITATION)
+        .has(soulshale_item::effect::MobEffect::LEVITATION)
         && !glider_slots(player).is_empty()
 }
 
@@ -65,7 +67,7 @@ pub fn can_glide(entity: &EntityRef<'_>, player: &PlayerData) -> bool {
 /// `level`: the level whose blocks plugins read in the event (its entities are `ents`).
 pub fn start_fall_flying(
     ents: &mut Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     player: EntityId,
 ) {
     // Bukkit's `EntityToggleGlideEvent` before the glide starts or a glide stops.
@@ -157,9 +159,9 @@ pub fn update_fall_flying(entity: &mut EntityMut<'_>, player: &mut PlayerData, e
         }
     }
     let e = entity.as_ref();
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().elytra_glide,
+        crate::game_events::events().elytra_glide,
         e.pos(),
         Some(e.id()),
     );
@@ -189,7 +191,7 @@ pub(crate) fn hurt_slot(
     let owner = crate::gameplay_events::wants_item(env.hooks).then(|| {
         crate::gameplay_events::ItemOwner::player(env.hooks, env.hook_world, entity.as_ref().uuid())
     });
-    let change = crate::durability::change_by(&stack, 1, false, env.random, owner);
+    let change = crate::durability::change_by(env.data, &stack, 1, false, env.random, owner);
     if change == 0 {
         return;
     }
@@ -206,7 +208,7 @@ pub(crate) fn hurt_slot(
         )
     }) {
         let e = entity.as_ref();
-        env.out.push(crate::survival::Effect::Tracking {
+        env.out.push(crate::output::Effect::Tracking {
             entity: e.id(),
             with_self: true,
             packet: crate::durability::break_packet(e.network_id().0, slot),
@@ -226,7 +228,7 @@ pub fn count_fall_fly_ticks(entity: &EntityMut<'_>, player: &mut PlayerData) {
 
 /// `updateFallFlyingMovement`: lift, the dive and pull-up conversions and drag.
 pub fn fall_flying_movement(movement: Vec3, x_rot: f32, y_rot: f32, gravity: f64) -> Vec3 {
-    let look = crate::firework::view_vector(x_rot, y_rot);
+    let look = Game::firework_view_vector(x_rot, y_rot);
     let lean = x_rot * crate::mob::DEG_TO_RAD;
     let look_h = (look.x * look.x + look.z * look.z).sqrt();
     let move_h = (movement.x * movement.x + movement.z * movement.z).sqrt();
@@ -287,7 +289,7 @@ pub fn update_player_pose(
         return;
     }
     let pos = entity.as_ref().pos();
-    let mut fits_as = |pose: Pose| fits(pos, crate::player::scaled_dimensions(pose, scale));
+    let mut fits_as = |pose: Pose| fits(pos, crate::player_size::scaled_dimensions(pose, scale));
     let desired = desired_pose(entity.as_ref().flags(), spin_attack, flying);
     // Every pose here is as wide as swimming and reaches at least as high from the feet, so
     // its box holds the swimming box: when it fits, the swimming box fits too.
@@ -304,7 +306,7 @@ pub fn update_player_pose(
     };
     if pose != current {
         entity.set_pose(pose);
-        entity.set_dims(crate::player::scaled_dimensions(pose, scale));
+        entity.set_dims(crate::player_size::scaled_dimensions(pose, scale));
     }
 }
 
@@ -343,7 +345,7 @@ pub fn swap_with_equipment(
     };
     let creative = p.game_mode == GameMode::Creative;
     let worn = p.inventory.equipment(slot).clone();
-    let binding = crate::player::play::game_data().is_some_and(|d| d.prevents_armor_change(&worn));
+    let binding = env.data.is_some_and(|d| d.prevents_armor_change(&worn));
     if (binding && !creative) || worn.same_item_same_components(stack) {
         return Used::Pass;
     }
@@ -395,11 +397,11 @@ pub fn swap_with_equipment(
             env.out,
             None,
             pos,
-            &format!("minecraft:{sound}"),
+            &soulshale_data::registry::qualify(&sound),
             SoundSource::Players,
             1.0,
             1.0,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
     }
     Used::Success

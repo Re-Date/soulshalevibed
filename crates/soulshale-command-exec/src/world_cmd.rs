@@ -9,16 +9,15 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::syntax::{ForceLoadOp, TickOp};
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Args};
 use soulshale_data::block::BlockState;
-use soulshale_game::commands::{ForceLoadOp, TickOp};
 use soulshale_game::level::Level;
-use soulshale_game::player::join::display_name;
-use soulshale_game::survival::player::RespawnConfig;
-use soulshale_game::survival::rules::Difficulty;
+use soulshale_game::player::display_name;
+use soulshale_game::survival::{Difficulty, RespawnConfig};
 use soulshale_protocol::packets::play::clientbound::SetDefaultSpawnPosition;
 use soulshale_protocol::text::{Arg, Component};
 use soulshale_protocol::types::{GlobalPos, Identifier};
@@ -311,14 +310,7 @@ pub fn set_respawn(
         if let Ok(dimension) = Identifier::new(dimension) {
             global.roster.players.broadcast(
                 &SetDefaultSpawnPosition {
-                    pos: GlobalPos {
-                        dimension,
-                        pos: soulshale_protocol::types::BlockPos {
-                            x: pos.x,
-                            y: pos.y,
-                            z: pos.z,
-                        },
-                    },
+                    pos: GlobalPos { dimension, pos },
                     yaw,
                     pitch,
                 },

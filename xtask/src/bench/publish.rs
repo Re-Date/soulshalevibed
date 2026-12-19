@@ -21,7 +21,7 @@ pub(super) fn publish(root: &Path, source: &str) -> Result<()> {
     let run = if local.is_file() {
         crate::read_json(local)?
     } else {
-        let host = loadtest::bench_host();
+        let host = loadtest::bench_host()?;
         let stamp = if source == "latest" {
             let out = loadtest::command_output(
                 Command::new("ssh").args([&host, &format!("ls -1 {REMOTE_RESULTS}")]),
@@ -181,6 +181,36 @@ pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
                 r["peak_rss_mib"].clone()
             }),
         ],
+        "chunks" => vec![
+            m(
+                "pregen_chunks_per_s_1",
+                "chunks generated per second, 1 worker",
+                "chunks/s",
+                Better::Higher,
+                |r| r["pregen_chunks_per_s_1"].clone(),
+            ),
+            m(
+                "flight_load_chunks_per_s",
+                "chunks loaded per second in fast flight",
+                "chunks/s",
+                Better::Higher,
+                |r| r["flight_load_chunks_per_s"].clone(),
+            ),
+            m(
+                "teleport_first_chunk_ms",
+                "first chunk after a teleport",
+                "ms",
+                Better::Lower,
+                |r| r["teleport_first_chunk_ms"].clone(),
+            ),
+            m(
+                "teleport_full_view_ms",
+                "whole view after a teleport",
+                "ms",
+                Better::Lower,
+                |r| r["teleport_full_view_ms"].clone(),
+            ),
+        ],
         "save" => vec![m(
             "flight_mspt_p95",
             "MSPT p95 while flying",
@@ -223,10 +253,13 @@ pub(super) fn metrics_of(name: &str) -> Vec<Metric> {
                 "MSPT p95 at the last step",
                 "ms",
                 Better::Lower,
+                // A last step that measured the load bots ([`loadtest::step_invalid`]) has
+                // no server MSPT to compare.
                 |r| {
                     r["steps"]
                         .as_array()
                         .and_then(|s| s.last())
+                        .filter(|s| loadtest::step_invalid(s, None).is_none())
                         .map_or(Value::Null, |s| s["mspt"]["p95"].clone())
                 },
             ),

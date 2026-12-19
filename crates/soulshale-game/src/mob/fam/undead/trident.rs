@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ExperienceOrbActions, Game};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::BlockState;
@@ -16,23 +18,23 @@ use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{EntityFlags, EntityId, Rotation};
 
+use crate::entity_data::DataWriter;
 use crate::item::ItemStack;
 use crate::mob::missile::{MissileData, MissileKind, MissileTick};
 use crate::mob::physics::{self, Blocks};
 use crate::mob::projectile::{lerp_rotation, segment_box, shoot};
 use crate::mob::{Tick, atan2_deg, combat};
-use crate::player::encode::DataWriter;
-use crate::survival::play_sound;
+use crate::output::play_sound;
 
 const DEALT: i32 = 1;
 pub(crate) const RETURNING: i32 = 2;
 
 /// Throws a trident from `start` along `dir` (`spawnProjectileUsingShoot` with power 1.6).
 pub fn throw(t: &mut Tick<'_, '_>, start: Vec3, dir: Vec3, item: ItemStack, uncertainty: f32) {
-    let mut own = crate::mob::missile::new_projectile_random();
+    let mut own = crate::mob::missile::new_projectile_random(&t.level.seeds);
     let (velocity, rot) = shoot(&mut own, dir, 1.6, uncertainty);
     let mut d = MissileData::new(MissileKind::Trident);
-    d.ints[3] = loyalty(&item);
+    d.ints[3] = loyalty(&t.level.seeds, t.level.game_data(), &item);
     d.foil = has_foil(&item);
     d.item = item;
     d.random_state = own.state();
@@ -42,18 +44,24 @@ pub fn throw(t: &mut Tick<'_, '_>, start: Vec3, dir: Vec3, item: ItemStack, unce
 /// `ItemStack.hasFoil`: the glint override, else whether it is enchanted.
 pub fn has_foil(item: &ItemStack) -> bool {
     use soulshale_protocol::components::ids::ENCHANTMENT_GLINT_OVERRIDE;
-    match crate::item_nbt::effective_component(item, ENCHANTMENT_GLINT_OVERRIDE) {
+    match soulshale_item::item_nbt::effective_component(item, ENCHANTMENT_GLINT_OVERRIDE) {
         Some(v) => v.first().is_some_and(|&b| b != 0),
         None => !crate::item::enchantments(item).is_empty(),
     }
 }
 
 /// The return acceleration of a trident (`getTridentReturnToOwnerAcceleration`: Loyalty).
-pub fn loyalty(item: &ItemStack) -> i32 {
-    let combat = crate::mob::attack::combat_data();
+pub fn loyalty(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    item: &ItemStack,
+) -> i32 {
+    let combat = crate::mob::attack::combat_data(data);
     let enchants = &combat.enchants;
-    crate::experience_orb::with_entity_random(|r| enchants.trident_return_acceleration(item, r))
-        .clamp(0, 127)
+    Game::with_entity_random(seeds, |r| {
+        enchants.trident_return_acceleration(data, item, r)
+    })
+    .clamp(0, 127)
 }
 
 fn in_ground_time(d: &MissileData) -> i32 {
@@ -65,7 +73,7 @@ fn set_in_ground_time(d: &mut MissileData, v: i32) {
 }
 
 fn sound(t: &mut MissileTick<'_, '_>, pos: Vec3, s: &str, volume: f32, pitch: f32) {
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(&t.level.seeds);
     play_sound(
         t.env.out,
         None,
@@ -88,7 +96,7 @@ fn returns_to(
     match owner {
         Some(o) => t.ents.store.get(o).map(|oe| {
             // `isAcceptibleReturnOwner`: alive, and no spectator.
-            let alive = t.ents.mob(o).is_some_and(crate::mob::MobData::is_alive)
+            let alive = t.ents.mob(o).is_some_and(crate::state::MobData::is_alive)
                 || t.ents
                     .player(o)
                     .is_some_and(|p| !p.survival.is_dead_or_dying() && !p.unseen());
@@ -106,8 +114,8 @@ fn returns_to(
 
 /// `spawnAtLocation(getPickupItem(), 0.1)` of a trident whose owner is gone.
 fn drop_pickup_item(t: &mut MissileTick<'_, '_>, d: &MissileData, pos: Vec3) {
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-    t.env.out.push(crate::survival::Effect::DropItem {
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
+    t.env.out.push(crate::output::Effect::DropItem {
         dropper: None,
         random: item_random,
         uuid,
@@ -327,7 +335,12 @@ pub fn tick(t: &mut MissileTick<'_, '_>) {
                 entity_hit.is_some() || hit_event(crate::mob::missile::HitWhat::Block(hit_pos, at))
             });
             let deflector = entity_hit.map(|(target, _)| target).filter(|&target| {
-                crate::mob::missile::deflects(t.ents, target, soulshale_data::entity::ids::TRIDENT)
+                crate::mob::missile::deflects(
+                    t.level.game_data(),
+                    t.ents,
+                    target,
+                    soulshale_data::entity::ids::TRIDENT,
+                )
             });
             if let Some(target) = deflector {
                 // `hitTargetOrDeflectSelf`: a breeze turns the trident back, once in a row.
@@ -472,16 +485,16 @@ fn hit_entity(
     source.position = Some(pos);
     let mut damage = 8.0_f32;
     if !d.item.is_empty() {
-        let combat = crate::mob::attack::combat_data();
+        let combat = crate::mob::attack::combat_data(t.level.game_data());
         let (enchants, tags): (
-            &crate::enchant::Enchantments,
-            &dyn crate::predicate::EntityTags,
-        ) = (&combat.enchants, &*combat);
-        let cx = crate::enchant::EnchantContext {
+            &soulshale_gamedata::enchant::Enchantments,
+            &dyn soulshale_gamedata::predicate::EntityTags,
+        ) = (&combat.enchants, combat);
+        let cx = soulshale_gamedata::enchant::EnchantContext {
             types: t.env.types,
             tags,
-            this: crate::mob::attack::facts(t.ents, target),
-            attacker: crate::mob::attack::facts(t.ents, owner),
+            this: crate::mob::attack::facts(t.level.game_data(), t.ents, target),
+            attacker: crate::mob::attack::facts(t.level.game_data(), t.ents, owner),
             direct_attacker: None,
             attacking_player: None,
             source: None,
@@ -491,7 +504,7 @@ fn hit_entity(
             enchantment_active: None,
             block_state: None,
         };
-        damage = enchants.modify_damage(&d.item, &cx, t.env.random, damage);
+        damage = enchants.modify_damage(t.level.game_data(), &d.item, &cx, t.env.random, damage);
     }
     d.ints[2] |= DEALT;
     let hurt = combat::hurt(t.level, t.ents, t.env, t.cx, target, source, damage);
@@ -569,9 +582,9 @@ fn hit_block_effects(t: &mut MissileTick<'_, '_>, d: &MissileData, block: BlockP
 /// its owner (or anybody, for one without owner) takes it once it is in the ground or
 /// returning. Returns whether it was taken.
 pub fn try_pickup(
-    ents: &mut crate::entities::Entities,
+    ents: &mut crate::state::Entities,
     trident: EntityId,
-    player: &mut crate::player::PlayerData,
+    player: &mut crate::state::PlayerData,
     player_id: EntityId,
 ) -> bool {
     let Some(d) = ents.missile(trident) else {
@@ -642,12 +655,16 @@ pub fn save(d: &MissileData, out: &mut Compound) {
 }
 
 /// Reads `ThrownTrident` NBT.
-pub fn load(d: &mut MissileData, tag: &Compound) {
+pub fn load(
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    d: &mut MissileData,
+    tag: &Compound,
+) {
     if d.kind != MissileKind::Trident {
         return;
     }
-    let boolean = |k: &str| crate::mob::entity_nbt::get_bool(tag, k).unwrap_or(false);
-    d.in_ground = boolean("inGround");
+    d.in_ground = tag.get_bool_or("inGround", false);
     d.ints[0] = crate::mob::entity_nbt::get_int(tag, "life").unwrap_or(0);
     d.shake = crate::mob::entity_nbt::get_int(tag, "shake")
         .map_or(0, |v| u8::try_from(v & 255).unwrap_or(0));
@@ -657,7 +674,12 @@ pub fn load(d: &mut MissileData, tag: &Compound) {
         .get("inBlockState")
         .and_then(crate::level::block_entity::read_state_codec)
         .map_or(0, |state| i32::from(state.0) + 1);
-    d.ints[2] = (d.ints[2] & !DEALT) | if boolean("DealtDamage") { DEALT } else { 0 };
+    d.ints[2] = (d.ints[2] & !DEALT)
+        | if tag.get_bool_or("DealtDamage", false) {
+            DEALT
+        } else {
+            0
+        };
     d.base_damage = crate::mob::entity_nbt::get_double(tag, "damage").unwrap_or(2.0);
     d.pickup = crate::mob::entity_nbt::get_int(tag, "pickup")
         .map_or(0, |v| u8::try_from(v).unwrap_or(0).min(2));
@@ -668,7 +690,7 @@ pub fn load(d: &mut MissileData, tag: &Compound) {
             _ => crate::mob::equipment::stack("minecraft:trident"),
         };
     }
-    d.ints[3] = loyalty(&d.item);
+    d.ints[3] = loyalty(seeds, data, &d.item);
 }
 
 /// `AbstractArrow` (flags, pierce level, in ground) and `ThrownTrident` (loyalty, foil) data.
@@ -743,6 +765,8 @@ mod tests {
     /// (#272, I3-28).
     #[test]
     fn trident_nbt_keeps_arrow_state() {
+        let seeds = &crate::seeds::Seeds::default();
+        let data: Option<&soulshale_gamedata::GameData> = None;
         let mut d = MissileData::new(MissileKind::Trident);
         d.shake = 5;
         d.arrow_hit_sound = true;
@@ -757,7 +781,7 @@ mod tests {
             Some("minecraft:entity.arrow.hit")
         );
         let mut back = MissileData::new(MissileKind::Trident);
-        load(&mut back, &out);
+        load(seeds, data, &mut back, &out);
         assert_eq!(back.shake, 5);
         assert!(back.arrow_hit_sound);
         assert_eq!(back.ints[1], d.ints[1]);

@@ -13,6 +13,8 @@
 
 use soulshale_base::{Aabb, BlockPos, ChunkPos, Direction, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::CHEST_TYPE;
+use soulshale_data::block::values::ChestType;
 
 use super::copper_golem::{GolemState, golem_mut};
 use crate::block::container::{ContainerRef, Kind as ContainerKind, kind_of};
@@ -38,36 +40,7 @@ const SEARCH: (i32, i32) = (32, 8);
 /// `CopperGolemAi.SPEED_MULTIPLIER_WHEN_IDLING`.
 const SPEED: f32 = 1.0;
 
-/// `TransportItemState`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Phase {
-    #[default]
-    Travelling,
-    Queuing,
-    Interacting,
-}
-
-/// `ContainerInteractionState`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reached {
-    PickupItem,
-    PickupNoItem,
-    PlaceItem,
-    PlaceNoItem,
-}
-
-/// The behaviour's own state (it survives stops, like the Java instance).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Transport {
-    /// `target`: the container's position and the state it had when chosen.
-    pub target: Option<(BlockPos, BlockState)>,
-    /// `state`.
-    pub phase: Phase,
-    /// `interactionState`.
-    pub interaction: Option<Reached>,
-    /// `ticksSinceReachingTarget`.
-    pub ticks: i32,
-}
+pub use crate::state::mob::fam::mount::transport::{Phase, Reached, Transport};
 
 /// `checkExtraStartConditions`: not leashed.
 pub fn check(t: &Tick<'_, '_>) -> bool {
@@ -408,10 +381,7 @@ fn picking_up(t: &Tick<'_, '_>) -> bool {
 /// `isWantedBlock`: copper chests to take from, chests and trapped chests to put into.
 fn wanted_block(t: &Tick<'_, '_>, state: BlockState) -> bool {
     if picking_up(t) {
-        soulshale_worldgen::behaviour::tags()
-            .blocks
-            .copper_chests
-            .contains(state)
+        soulshale_block::tags().blocks.copper_chests.contains(state)
     } else {
         state.block() == soulshale_data::block::ids::CHEST
             || state.block() == soulshale_data::block::ids::TRAPPED_CHEST
@@ -444,7 +414,7 @@ fn target_container(t: &Tick<'_, '_>, pos: BlockPos, state: BlockState) -> Optio
     if crate::block::container::chest_blocked_with(level, t.ents, other) {
         return None;
     }
-    Some(if state.value("type") == Some("right") {
+    Some(if state.get(CHEST_TYPE) == Some(ChestType::Right) {
         ContainerRef::Double(pos, other)
     } else {
         ContainerRef::Double(other, pos)

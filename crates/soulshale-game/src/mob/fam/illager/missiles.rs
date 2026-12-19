@@ -11,10 +11,12 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ExperienceOrbActions, Game};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::ids;
-use soulshale_nbt::Compound;
+use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::super::super::missile::{MissileData, MissileKind, MissileTick};
@@ -24,11 +26,11 @@ use super::super::super::{ExplosionRequest, WorldAction, atan2_deg, combat};
 use super::potion::{self, Potion};
 use crate::effect as effects;
 use crate::effect::{EffectInstance, MobEffect};
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::player::encode::DataWriter;
-use crate::survival::damage::{DamageKind, DamageSource};
-use crate::survival::rules::{Difficulty, Rule};
+use crate::entity_data::DataWriter;
+use crate::rules::{Difficulty, Rule};
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::damage::{DamageKind, DamageSource};
 
 /// No move direction.
 const NO_DIR: i32 = 6;
@@ -257,7 +259,7 @@ fn fireball_tick(t: &mut MissileTick<'_, '_>) {
     let (pos, mut v, aabb) = (e.pos(), e.velocity(), e.aabb());
     // `applyInertia`; `isInWater()`: water reaches into the box (where the last tick's
     // `baseTick` saw it).
-    let in_water = crate::experience_orb::touching_water(t.level, &aabb);
+    let in_water = Game::touching_water(t.level, &aabb);
     v = fireball_inertia(v, d.acceleration, in_water);
     // `(owner == null || !owner.isRemoved()) && hasChunkAt`: `getOwner` never returns a
     // removed entity, so only an unloaded chunk discards it.
@@ -291,7 +293,7 @@ fn deflected(t: &mut MissileTick<'_, '_>, hit: Hit, hurting: bool) -> bool {
     let Some(d) = t.ents.missile(t.id) else {
         return false;
     };
-    if !crate::mob::missile::deflects(t.ents, target, d.kind.type_id()) {
+    if !crate::mob::missile::deflects(t.level.game_data(), t.ents, target, d.kind.type_id()) {
         return false;
     }
     let first = d.last_deflected != Some(target);
@@ -315,7 +317,7 @@ fn fireball_hit(t: &mut MissileTick<'_, '_>, d: &MissileData, hit: Hit, at: Vec3
             let src = source(t.ents, fireball, me, d);
             if d.kind == MissileKind::SmallFireball {
                 let before = fire_ticks(t.ents, target);
-                crate::mob::living::ignite_by(t.ents, target, 100, Some(me));
+                crate::mob::living::ignite_by(t.level.game_data(), t.ents, target, 100, Some(me));
                 if combat::hurt(t.level, t.ents, t.env, t.cx, target, src, 5.0) {
                     crate::mob::attack::post_attack_effects(
                         t.level, t.ents, t.env, t.cx, target, &src,
@@ -341,7 +343,8 @@ fn fireball_hit(t: &mut MissileTick<'_, '_>, d: &MissileData, hit: Hit, at: Vec3
                             t.level
                                 .block(BlockPos::new(fire_pos.x, fire_pos.y - 1, fire_pos.z));
                         // `BaseFireBlock.getState`: `SoulFireBlock.canSurviveOnBlock`.
-                        let soul = crate::block::place::tags::SOUL_FIRE_BASE_BLOCKS.has(below);
+                        let soul = crate::block::place::tags::SOUL_FIRE_BASE_BLOCKS
+                            .has(t.level.game_data(), below);
                         let fire = if soul { ids::SOUL_FIRE } else { ids::FIRE };
                         t.cx.actions
                             .push(WorldAction::SetBlock(fire_pos, fire.default_state(), 3));
@@ -623,8 +626,8 @@ fn bullet_hit(t: &mut MissileTick<'_, '_>, d: &MissileData, hit: Hit) {
             let pos = t.ents.store.get(me).map_or(Vec3::ZERO, |e| e.pos());
             let explosion = crate::level::particles::simple("minecraft:explosion");
             t.cx.send_particles(explosion, pos, 2, Vec3::new(0.2, 0.2, 0.2), 0.0);
-            let seed = crate::survival::sound_seed();
-            crate::survival::play_sound(
+            let seed = crate::output::sound_seed(&t.level.seeds);
+            crate::output::play_sound(
                 t.env.out,
                 None,
                 pos,
@@ -645,14 +648,14 @@ fn bullet_hit(t: &mut MissileTick<'_, '_>, d: &MissileData, hit: Hit) {
 /// (`destroy`: gone, with the `ENTITY_DAMAGE` game event).
 pub fn hurt_bullet(
     ents: &mut Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut super::super::super::MobContext,
     id: EntityId,
 ) -> bool {
     let Some(pos) = ents.store.get(id).map(|e| e.pos()) else {
         return false;
     };
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         None,
         pos,
@@ -660,7 +663,7 @@ pub fn hurt_bullet(
         soulshale_protocol::packets::play::clientbound::SoundSource::Hostile,
         1.0,
         1.0,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
     let crit = crate::level::particles::simple("minecraft:crit");
     cx.send_particles(crit, pos, 15, Vec3::new(0.2, 0.2, 0.2), 0.0);
@@ -668,9 +671,9 @@ pub fn hurt_bullet(
         d.removed = true;
     }
     cx.discarded.push(id);
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().entity_damage,
+        crate::game_events::events().entity_damage,
         pos,
         Some(id),
     );
@@ -725,7 +728,7 @@ fn fangs_tick(t: &mut MissileTick<'_, '_>) {
         if d.ints[2] == 0 {
             if let Some(e) = t.ents.store.get(me) {
                 let net = e.network_id().0;
-                t.env.out.push(crate::survival::Effect::Tracking {
+                t.env.out.push(crate::output::Effect::Tracking {
                     entity: me,
                     with_self: false,
                     packet: soulshale_protocol::SharedPacket::of(
@@ -810,7 +813,7 @@ fn potion_tick(t: &mut MissileTick<'_, '_>) {
     let mut v = e.velocity();
     v = v + Vec3::new(0.0, -0.05, 0.0);
     // `isInWater()`: water reaches into the box (where the last tick's `baseTick` saw it).
-    let in_water = crate::experience_orb::touching_water(t.level, &aabb);
+    let in_water = Game::touching_water(t.level, &aabb);
     v = v * f64::from(if in_water { 0.8_f32 } else { 0.99_f32 });
     let hit = hit_on_move(t.level, t.ents, me, &d, pos, v);
     let new_pos = hit.location().unwrap_or(pos + v);
@@ -933,7 +936,7 @@ fn instant(
     let undead = t
         .ents
         .mob(target)
-        .is_some_and(|m| effects::inverted_heal_and_harm(m.kind.type_id()));
+        .is_some_and(|m| effects::inverted_heal_and_harm(t.level.game_data(), m.kind.type_id()));
     let amp = u32::from(effect.amplifier.min(20));
     if harm == undead {
         let amount = (scale * f64::from(4u32 << amp) + 0.5) as i32 as f32;
@@ -983,13 +986,7 @@ pub fn save(d: &MissileData, out: &mut Compound) {
         }
         MissileKind::ShulkerBullet => {
             if let Some(u) = d.target_uuid {
-                let ints = vec![
-                    (u >> 96) as i32,
-                    (u >> 64) as i32,
-                    (u >> 32) as i32,
-                    u as i32,
-                ];
-                out.insert("Target", ints);
+                out.insert("Target", Tag::uuid(u));
             }
             if d.ints[0] != NO_DIR {
                 out.insert("Dir", d.ints[0]);
@@ -1017,7 +1014,7 @@ pub fn load(d: &mut MissileData, tag: &Compound) {
             }
         }
         MissileKind::ShulkerBullet => {
-            d.target_uuid = super::super::super::nbt::uuid_key_of(tag, "Target");
+            d.target_uuid = tag.get_uuid("Target");
             d.ints[0] = int("Dir").filter(|v| (0..6).contains(v)).unwrap_or(NO_DIR);
             d.ints[1] = int("Steps").unwrap_or(0);
             d.vec = Vec3::new(
@@ -1078,8 +1075,8 @@ pub fn attacked_by_player(t: &mut MissileTick<'_, '_>, player: EntityId) {
         return;
     };
     let nodamage = |t: &mut MissileTick<'_, '_>| {
-        let seed = crate::survival::sound_seed();
-        crate::survival::play_sound(
+        let seed = crate::output::sound_seed(&t.level.seeds);
+        crate::output::play_sound(
             t.env.out,
             None,
             ppos,
@@ -1113,8 +1110,8 @@ pub fn attacked_by_player(t: &mut MissileTick<'_, '_>, player: EntityId) {
         return;
     }
     let pos = t.ents.store.get(t.id).map_or(Vec3::ZERO, |e| e.pos());
-    let seed = crate::survival::sound_seed();
-    crate::survival::play_sound(
+    let seed = crate::output::sound_seed(&t.level.seeds);
+    crate::output::play_sound(
         t.env.out,
         None,
         pos,
@@ -1127,8 +1124,8 @@ pub fn attacked_by_player(t: &mut MissileTick<'_, '_>, player: EntityId) {
     let crit = crate::level::particles::simple("minecraft:crit");
     t.cx.send_particles(crit, pos, 15, Vec3::new(0.2, 0.2, 0.2), 0.0);
     // `destroy`: discarded with an `ENTITY_DAMAGE` game event.
-    let event = crate::level::game_event::events().entity_damage;
-    crate::survival::game_event(t.env.out, event, pos, Some(t.id));
+    let event = crate::game_events::events().entity_damage;
+    crate::output::game_event(t.env.out, event, pos, Some(t.id));
     discard(t);
     t.cx.discarded.push(t.id);
     // The hit counts (`causeFoodExhaustion(0.1F)`).

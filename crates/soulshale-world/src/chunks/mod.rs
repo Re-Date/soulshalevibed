@@ -90,12 +90,13 @@ use holders::Holders;
 pub use light_change::LightChange;
 use order::{NOT_URGENT, job_priority};
 pub use ready::ReadyChanges;
-pub use settings::{ChunkSettings, PlayerArea, SaveSettings};
+pub use settings::{ChunkSettings, PREGEN_GROUP_SIDE, PlayerArea, SaveSettings};
 use soulshale_platform::time::Duration;
 use std::fmt;
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+pub use system::GroupStats;
 
 use soulshale_platform::thread::mailbox;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -152,6 +153,13 @@ pub trait Executor: Send + Sync {
     /// priority getting a core. `false` when there is none.
     fn help(&self) -> bool {
         false
+    }
+
+    /// How many jobs run at once (the workers): the chunk system bundles the generation steps
+    /// of an area into one job only while at least this many are queued or running, so no
+    /// worker waits for a bundle another one works through.
+    fn parallelism(&self) -> usize {
+        1
     }
 }
 
@@ -226,8 +234,8 @@ impl fmt::Debug for ChunkSlots {
     }
 }
 
-/// Runs once a save round is committed.
-pub type SavedCallback = Box<dyn FnOnce() + Send + Sync>;
+/// Receives the save round's result once its commit finishes.
+pub type SavedCallback = Box<dyn FnOnce(bool) + Send + Sync>;
 
 /// A ticket keeping chunks loaded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -272,6 +280,9 @@ struct Holder {
     warm_since: u64,
     /// A job packs the chunk.
     packing: bool,
+    /// How many of the eight chunks around it have a holder; kept by [`Holders::insert`] and
+    /// [`Holders::remove`], so [`neighbours_full`] needs no neighbour lookups.
+    neighbours: u8,
     /// The last purge a tracked read of the chunk ran in ([`Holders::stamp`], #432).
     read: holders::ReadStamp,
     /// A stored full chunk loaded while its level asks for less: Vanilla keeps it a proto chunk
@@ -442,7 +453,11 @@ pub struct Chunks {
     holders: Holders,
     /// Levels of the tickets, up to [`MAX_TICKET_LEVEL`].
     levels: TicketLevels,
-    tickets: FxHashMap<TicketId, (ChunkPos, u8, TicketShape)>,
+    tickets: FxHashMap<TicketId, (ChunkPos, u8, TicketShape, tickets::Source)>,
+    /// Only the pregeneration tickets, including the steps their full chunks depend on.
+    /// This index never changes a chunk's level or keeps one loaded.
+    pregen: TicketLevels,
+    player_tickets: usize,
     /// The shape of the players' load tickets ([`ChunkSettings::player_area`] at the view
     /// distance).
     player_shape: TicketShape,
@@ -671,6 +686,8 @@ impl Chunks {
             holders: Holders::new(),
             levels: TicketLevels::with_max(MAX_TICKET_LEVEL),
             tickets: FxHashMap::default(),
+            pregen: TicketLevels::default(),
+            player_tickets: 0,
             player_shape: player_shape(&settings),
             generation: TicketLevels::default(),
             generation_tickets: FxHashMap::default(),
@@ -867,6 +884,13 @@ impl Chunks {
         self.slots.generator.jobs_in_flight()
     }
 
+    /// The generation steps that ran grouped so far (#1348, benchmarks).
+    pub fn group_stats(&self) -> GroupStats {
+        self.system
+            .as_ref()
+            .map_or_else(GroupStats::default, |s| s.groups.stats())
+    }
+
     /// Heap bytes of the loaded chunks' block, light and heightmap data (`/soulshale
     /// memory`); walks every chunk, only on demand.
     pub fn memory_bytes(&self) -> usize {
@@ -1027,8 +1051,11 @@ impl Chunks {
 
     /// The chunks whose ticket level asks for a full chunk that is not full yet
     /// (`ChunkLoadCounter.pendingChunks`); ticket changes count from the next [`Chunks::tick`].
+    /// Chunks stalled on refused records stop counting once no further progress is possible.
     pub fn pending_full(&self) -> usize {
-        self.system.as_ref().map_or(0, |s| s.pending_full())
+        self.system
+            .as_ref()
+            .map_or(0, |s| s.pending_full(!self.level_changes.is_empty()))
     }
 
     /// Whether a chunk is accessible as a full chunk (`hasChunk`: level up to full).
@@ -1071,16 +1098,41 @@ fn tick_check(
     pos: ChunkPos,
 ) -> bool {
     simulation.level(pos) <= BLOCK_TICKING_LEVEL
-        && holders
-            .get(&pos)
-            .is_some_and(|h| h.entities_loaded && h.level <= BLOCK_TICKING_LEVEL)
-        && neighbours_full(holders, pos)
+        && holders.get(&pos).is_some_and(|h| {
+            h.entities_loaded
+                && h.level <= BLOCK_TICKING_LEVEL
+                && holder_neighbours_full(holders, h, pos)
+        })
 }
 
 /// Whether the eight chunks around `pos` are full (`ChunkMap.prepareTickingChunk` waits for
 /// the 3 × 3 area at `FULL` before a chunk ticks). A ticking chunk's neighbours are within the
 /// accessible level, so a block change next to it never has to load a chunk synchronously.
 fn neighbours_full(holders: &FxHashMap<ChunkPos, Holder>, pos: ChunkPos) -> bool {
+    match holders.get(&pos) {
+        Some(holder) => holder_neighbours_full(holders, holder, pos),
+        None => look_up_neighbours(holders, pos),
+    }
+}
+
+/// [`neighbours_full`] of the chunk of `holder` at `pos`, from its neighbour count.
+#[inline]
+fn holder_neighbours_full(
+    holders: &FxHashMap<ChunkPos, Holder>,
+    holder: &Holder,
+    pos: ChunkPos,
+) -> bool {
+    let full = holder.neighbours == 8;
+    debug_assert_eq!(
+        full,
+        look_up_neighbours(holders, pos),
+        "{pos:?}: the neighbour count is off"
+    );
+    full
+}
+
+/// [`neighbours_full`] by looking every neighbour up.
+fn look_up_neighbours(holders: &FxHashMap<ChunkPos, Holder>, pos: ChunkPos) -> bool {
     (-1..=1).all(|dz| {
         (-1..=1).all(|dx| {
             (dx == 0 && dz == 0)

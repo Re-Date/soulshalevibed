@@ -65,6 +65,16 @@ decl! {
             /// Since 1.7. Whether an ender chest cannot be opened (`EnderChestBlock`: a block
             /// that conducts redstone above it), read only.
             ENDER_CHEST_BLOCKED = 10,
+            /// Since 1.11. Write true to remove the custom name of a block entity.
+            CLEAR_CUSTOM_NAME = 11,
+            /// Since 1.11. Write true to clear a skull's profile.
+            CLEAR_PROFILE = 12,
+            /// Since 1.11. Write true to clear a skull's note block sound.
+            CLEAR_NOTE_BLOCK_SOUND = 13,
+            /// Since 1.11. Write true to clear an end gateway's exit position.
+            CLEAR_EXIT_PORTAL = 14,
+            /// Since 1.11. Write true to clear a beehive's flower position.
+            CLEAR_FLOWER = 15,
         }
         /// Since 1.7. Actions of [`Blocks::act`] on the block at a position. Each says what it
         /// takes from [`BlockActionSpec`] and what it writes; [`status::INVALID_ARGUMENT`] for
@@ -94,6 +104,9 @@ decl! {
             /// Writes where the resin went as a [`value_tag::VEC3`] block position, none when
             /// nowhere.
             CREAKING_HEART_SPREAD = 7,
+            /// Since 1.12. Break as player `target` now. Writes whether removal succeeded.
+            /// Requires exclusive access to both the player and the loaded block.
+            BREAK_AS_PLAYER = 8,
         }
         /// What `destroy` does besides removing the block. Since 1.1.
         pub mod destroy_flag: u32 {
@@ -172,6 +185,23 @@ decl! {
             /// Text the action takes, empty otherwise.
             pub data: Str,
         }
+        /// Since 1.12. A single block and optional block entity change.
+        pub struct BlockUpdate {
+            /// Record size in bytes.
+            pub size: u32,
+            /// Target state.
+            pub state: BlockState,
+            /// One of [`set_mode`]. Replacement always suppresses container drops.
+            pub mode: u32,
+            /// Allow changing the block type.
+            pub force: Bool,
+            /// Required live block entity identity, or zero for an unbound snapshot.
+            pub identity: u32,
+            /// Top-level replacements as a binary named compound, or empty.
+            pub nbt: Bytes,
+            /// Top-level fields to remove.
+            pub remove: Items<Str>,
+        }
         /// Since 1.9. A world's read key ([`Blocks::read_key`]): opaque, compared only for
         /// equality of both fields.
         pub struct ReadKey {
@@ -202,7 +232,7 @@ interface! {
     /// Blocks on their owner. States are numeric ([`BlockState`]); `parse_state` and
     /// `state_text` convert them from and to text. Block arrays over a [`BlockBox`] are indexed
     /// `((y - min.y) * size_z + (z - min.z)) * size_x + (x - min.x)`.
-    pub interface Blocks = "soulshale.blocks" (1, 10), export soulshale_blocks {
+    pub interface Blocks = "soulshale.blocks" (1, 12), export soulshale_blocks {
         /// The state of a text (`minecraft:stone`, `minecraft:oak_log[axis=x]`).
         fn parse_state(plugin: PluginId, text: Str) -> BlockState [global];
         /// The text of a state, e.g. `minecraft:oak_log[axis=y]`.
@@ -331,6 +361,9 @@ interface! {
         /// Since 1.10. `merge_entity_nbt` from binary NBT (an uncompressed compound with an
         /// empty name).
         fn merge_entity_nbt_bytes(ctx: Ctx, world: WorldHandle, pos: BlockPos, nbt: Bytes) [write(world, pos)];
+        /// Since 1.12. Commit state and block entity together before physics. False for
+        /// a type or identity mismatch. A later physics change does not undo success.
+        fn update_state(ctx: Ctx, world: WorldHandle, pos: BlockPos, spec: In<BlockUpdate>) -> Bool [write(world, pos)];
     }
 }
 

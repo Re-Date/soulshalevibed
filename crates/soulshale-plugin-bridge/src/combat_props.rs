@@ -8,8 +8,9 @@ use soulshale_abi::status;
 use soulshale_abi::{Str, Value};
 use soulshale_base::Vec3 as GameVec3;
 use soulshale_game::entities::Entities;
-use soulshale_game::survival::combat::{CombatEntry, CombatTracker, FallLocation};
-use soulshale_game::survival::damage::{DamageSource, DamageTypes};
+use soulshale_game::survival::{
+    CombatEntry, CombatTracker, DamageSource, DamageTypes, FallLocation,
+};
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::EntityId;
 
@@ -63,7 +64,7 @@ fn tracker(ents: &Entities, id: EntityId) -> Result<(CombatTracker, i32)> {
         return Ok((t, s.tick_count));
     }
     let m = ents.mob(id).ok_or(status::INVALID_ARGUMENT)?;
-    let t = soulshale_game::mob::combat::combat_tracker(ents, id).unwrap_or_default();
+    let t = soulshale_game::mob::combat_tracker(ents, id).unwrap_or_default();
     Ok((t, m.tick_count))
 }
 
@@ -129,7 +130,7 @@ pub(super) fn act(
                 if ents.player(id).is_none() {
                     return false;
                 }
-                soulshale_game::mob::attack::player_attack(level, ents, env, cx, id, to);
+                soulshale_game::mob::player_attack(level, ents, env, cx, id, to);
                 true
             })
         }
@@ -141,15 +142,11 @@ pub(super) fn act(
             let ents = w.0.entities_mut();
             any_entity(ents, entity).and_then(|id| {
                 let m = ents.mob_mut(id).ok_or(status::INVALID_ARGUMENT)?;
-                Ok(int(i64::from(
-                    soulshale_game::mob::kinds::experience_reward(m),
-                )))
+                Ok(int(i64::from(soulshale_game::mob::experience_reward(m))))
             })
         }
         action::IN_DAYLIGHT => super::goals::with_mob(w, entity, |t| {
-            Ok(flag(
-                soulshale_game::mob::living::sun_burn::is_sun_burn_tick(t),
-            ))
+            Ok(flag(soulshale_game::mob::is_sun_burn_tick(t)))
         }),
         action::COMBAT_RESET => combat_reset(w.0.entities_mut(), entity),
         action::COMBAT_SET_ENTRIES => set_entries(w, entity, spec),
@@ -197,7 +194,7 @@ fn riptide(w: &mut PluginWorld<'_>, entity: u128, spec: &ActionSpec) -> Result<V
     let item = c
         .get("item")
         .and_then(Tag::as_compound)
-        .map(soulshale_game::item_nbt::stack_from_nbt)
+        .map(soulshale_item::item_nbt::stack_from_nbt)
         .unwrap_or_default();
     let ticks = i32::try_from(spec.arg).map_err(|_| status::INVALID_ARGUMENT)?;
     super::entity_gap_acts::in_world(w, entity, |_, ents, env, _, id| {
@@ -261,10 +258,7 @@ fn entry_tag(ents: &Entities, types: &DamageTypes, e: &CombatEntry) -> Tag {
     let uuid = |id: Option<EntityId>| id.and_then(|i| ents.store.get(i)).map(|e| e.uuid());
     for (name, id) in [("causing", e.source.cause), ("direct", e.source.direct)] {
         if let Some(u) = uuid(id) {
-            c.insert(
-                name,
-                Tag::IntArray(soulshale_nbt::snbt::uuid_to_ints(u).to_vec()),
-            );
+            c.insert(name, Tag::uuid(u));
         }
     }
     if let Some(p) = e.source.position {
@@ -293,14 +287,9 @@ fn entry_of(ents: &Entities, types: &DamageTypes, entry: &Compound) -> Result<Da
         .and_then(|t| types.kind(t))
         .ok_or(status::INVALID_ARGUMENT)?;
     let entity = |name: &str| -> Result<Option<EntityId>> {
-        match entry.get(name) {
-            Some(Tag::IntArray(ints)) if ints.len() == 4 => {
-                let uuid = ints.iter().fold(0u128, |acc, word| {
-                    (acc << 32) | u128::from(word.cast_unsigned())
-                });
-                ents.store.by_uuid(uuid).map(Some).ok_or(status::NOT_FOUND)
-            }
-            _ => Ok(None),
+        match entry.get_uuid(name) {
+            Some(uuid) => ents.store.by_uuid(uuid).map(Some).ok_or(status::NOT_FOUND),
+            None => Ok(None),
         }
     };
     let (cause, direct) = (entity("causing")?, entity("direct")?);
@@ -359,7 +348,7 @@ fn set_entries(w: &mut PluginWorld<'_>, entity: u128, spec: &ActionSpec) -> Resu
                     .and_then(Tag::as_str)
                     .and_then(fall_of),
                 fall_distance: number(c, "fall_distance"),
-                names: soulshale_game::mob::combat::source_names(ents, env, &source),
+                names: soulshale_game::mob::source_names(ents, env, &source),
             });
         }
         true
@@ -387,7 +376,7 @@ fn set_post_effects(ents: &mut Entities, entity: u128, spec: &ActionSpec) -> Res
     let keys: Vec<String> = data(spec)?
         .split(',')
         .filter(|k| !k.is_empty())
-        .map(|k| super::player_props::qualified(k).into_owned())
+        .map(|k| soulshale_data::registry::qualify(k).into_owned())
         .collect();
     let id = any_entity(ents, entity)?;
     let p = ents.player_mut(id).ok_or(status::INVALID_ARGUMENT)?;
@@ -425,7 +414,7 @@ pub(super) fn act_text(
             let ents = w.0.entities();
             any_entity(ents, entity).and_then(|id| {
                 let fall = if let Some(p) = ents.player(id) {
-                    soulshale_game::survival::combat::fall_location(&p.survival)
+                    soulshale_game::survival::fall_location(&p.survival)
                 } else {
                     let m = ents.mob(id).ok_or(status::INVALID_ARGUMENT)?;
                     m.fluids.in_water().then_some(FallLocation::Water)
@@ -449,9 +438,9 @@ fn death_message(w: &mut PluginWorld<'_>, entity: u128) -> Result<String> {
     let (t, _) = any_entity(w.0.entities(), entity).and_then(|id| tracker(w.0.entities(), id))?;
     let mut out = None;
     super::entity_gap_acts::in_world(w, entity, |_, ents, env, _, id| {
-        use soulshale_game::mob::combat::attacker_name;
+        use soulshale_game::mob::attacker_name;
         let credit = if let Some(p) = ents.player(id) {
-            soulshale_game::survival::player::kill_credit(&p.survival)
+            soulshale_game::survival::kill_credit(&p.survival)
         } else {
             ents.mob(id)
                 .and_then(|m| m.last_hurt_by_player.or(m.last_hurt_by_mob))

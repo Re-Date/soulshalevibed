@@ -90,18 +90,30 @@ fn chunks_older_than_1_20_are_never_generated_or_saved() {
     let mut chunks = Chunks::new(info, ChunkSettings::default(), slots);
     let ticket = chunks.add_ticket(pos, FULL_LEVEL);
     let deadline = Instant::now() + Duration::from_secs(20);
-    let refused = |chunks: &Chunks| {
-        chunks
-            .system
-            .as_ref()
-            .and_then(|s| s.protos.get(&pos))
-            .is_some_and(|h| h.refused)
-    };
-    while !refused(&chunks) {
+    while !chunks.blocked_by_refusal(pos) {
         assert!(Instant::now() < deadline, "the old chunk was not refused");
         chunks.tick();
         std::thread::sleep(Duration::from_millis(1));
     }
+    // A neighbouring ticket needs the refused chunk. An independent one must still finish.
+    let neighbour = ChunkPos::new(1, 0);
+    let far = ChunkPos::new(40, 0);
+    let nearby_ticket = chunks.add_ticket(neighbour, FULL_LEVEL);
+    let far_ticket = chunks.add_ticket(far, FULL_LEVEL);
+    loop {
+        chunks.prepare_tick();
+        if chunks.pending_full() == 0 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "saved tickets stalled");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(chunks.blocked_by_refusal(neighbour));
+    assert!(!chunks.blocked_by_refusal(far));
+    assert!(chunks.is_loaded_full(far));
+    assert!(!chunks.is_loaded_full(neighbour));
+    chunks.remove_ticket(nearby_ticket);
+    chunks.remove_ticket(far_ticket);
     for _ in 0..50 {
         chunks.tick();
     }
@@ -135,6 +147,7 @@ fn chunks_older_than_1_20_are_never_generated_or_saved() {
         chunks.tick();
         std::thread::sleep(Duration::from_millis(1));
     }
+    assert!(!chunks.blocked_by_refusal(pos));
     chunks.save_all(true);
     drop(chunks);
     io.shutdown();

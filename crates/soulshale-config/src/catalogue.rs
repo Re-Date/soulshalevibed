@@ -138,7 +138,10 @@ rules! {
             /// time is lost: a paused server runs no ticks either. It stays awake while RCON,
             /// Query or the Bedrock frontend are on, and while plugins are loaded unless
             /// `with-plugins` is set (plugins whose `plugin.toml` says `sleep-safe = true`, such
-            /// as the voice chat, do not count). The startup log says whether and when it sleeps.
+            /// as the bundled trim, voice chat, tab-list and distant-terrain plugins, do not
+            /// count; Paper/Spigot plugins always do). A running backup, pregeneration or a
+            /// plugin's running job (a trim) holds the sleep back until it ended. The startup
+            /// log says whether and when it sleeps.
             after: DisabledOr<u32> = "after", Setting, range = [1, 86_400], restart = true,
                 vanilla = DisabledOr::Value(1800);
             /// Sleeps with plugins loaded too: for them a sleep is a stop and the wake a
@@ -367,9 +370,11 @@ rules! {
             /// them slower), so thousands of commands in a burst all run, in order.
             max_inbound_packets: u32 = "max-inbound-packets", Security,
                 range = [256, 1_000_000], restart = true, vanilla = 4096;
-            /// Connections that have not finished logging in, in total (Vanilla: no limit).
-            /// More are closed at once, so connections that never finish their login cannot
-            /// take the room of players. At most 8 of them per IP address (IPv6: per /64).
+            /// Connections that have not finished logging in, in total (Vanilla: no limit), so
+            /// connections that never finish their login cannot take the room of players. At
+            /// most 8 of them per IP address (IPv6: per /64). More wait unread for room (as
+            /// many as this limit, 8 per IP address) for up to 10 seconds; the rest are closed
+            /// at once.
             max_pending_connections: u32 = "max-pending-connections", Security,
                 range = [16, 100_000], restart = true, vanilla = 256;
             /// New connections per IP address (IPv6: per /64) within 10 seconds, server list

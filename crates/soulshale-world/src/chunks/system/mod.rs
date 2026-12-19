@@ -13,6 +13,7 @@
 //! it passes is the world itself, so the order of every effect is the one of a single owner.
 mod check;
 mod completion;
+mod group;
 mod light;
 mod order;
 mod step;
@@ -25,7 +26,7 @@ use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::light::ChunkLight;
 use soulshale_chunk::slots::{CompletionTarget, Token, WorldInfo};
-use soulshale_chunk::{ChunkStatus, ProtoChunk};
+use soulshale_chunk::{BlockStateId, ChunkStatus, ProtoChunk};
 
 use super::levels::required_status;
 use super::order::urgency;
@@ -36,11 +37,14 @@ use super::{
 };
 
 pub(super) use completion::{PendingLoad, SystemDone};
+pub use group::GroupStats;
 
 /// What the chunk system reads from and hands to the world that owns the full chunks.
 ///
 /// Implemented by [`super::Chunks`]. A method never calls back into the system.
 pub(super) trait LivePort {
+    /// The active pregeneration area, absent during live play.
+    fn pregen(&self) -> Option<&super::TicketLevels>;
     /// The world's tick.
     fn tick(&self) -> u64;
     /// The level of a chunk: the lower of its ticket and generation level.
@@ -84,6 +88,9 @@ pub(super) trait LivePort {
     fn relight_queue(&mut self) -> &mut FxHashMap<ChunkPos, Vec<BlockPos>>;
     /// Drops the noise biomes a full chunk kept for its neighbours' retrogen.
     fn drop_retrogen_noise(&mut self, pos: ChunkPos);
+    /// Gives back the sky light sources a full chunk keeps for the light steps around it
+    /// ([`soulshale_chunk::Chunk::sky_sources`]) if nothing else holds the chunk.
+    fn forget_sky_sources(&mut self, pos: ChunkPos);
 }
 
 /// A chunk that became full and goes to the world ([`LivePort::adopt`]).
@@ -142,8 +149,15 @@ pub(super) struct ProtoHolder {
     /// 26.4, `MoveNoiseBiomesFix`): Vanilla loads it as a proto chunk, so the features of its
     /// neighbours write into it until it is full again, unlike a full chunk only lit again.
     pub(super) retrogen: bool,
-    /// The stored chunk is too old to upgrade
-    /// ([`TooOldRecord`](soulshale_chunk::slots::TooOldRecord)): the holder keeps an empty
+    /// Light was computed from the chunk's blocks: a light step or a light update read them
+    /// (also one still running), or the chunk was loaded lit. Until then, a change of its blocks
+    /// needs no light update: light from a chunk's blocks reaches no further than the chunks next
+    /// to it, and the light steps to come there read the blocks as they are then.
+    pub(super) light_read: bool,
+    /// The forming group that reserved this chunk (busy) as a member or as a chunk its
+    /// features write ([`group`]).
+    pub(super) group: Option<u32>,
+    /// A stored stream could not be loaded: the holder keeps an empty
     /// placeholder that takes no step and is never saved, so the record stays as it is.
     pub(super) refused: bool,
 }
@@ -258,7 +272,13 @@ pub(super) struct ChunkSystem {
     urgent: Vec<(ChunkPos, u8)>,
     /// Chunks parked on a neighbour.
     waiters: FxHashMap<ChunkPos, Vec<ChunkPos>>,
+    /// The job budget in use ([`ChunkSettings::max_jobs`]): one per job, a group of steps
+    /// by the chunks it takes ([`group`]).
     pub(super) in_flight: usize,
+    /// Generation and light step jobs queued or running.
+    step_jobs: usize,
+    /// The groups of generation steps being formed ([`group`]).
+    pub(super) groups: group::Groups,
     done_tx: DoneSender,
     inbox_tx: CompletionTarget,
     tokens: Arc<AtomicU64>,
@@ -282,13 +302,16 @@ pub(super) struct ChunkSystem {
     /// before left. Light updates do not count against the job budget of loading and
     /// generation.
     pub(super) relighting: FxHashSet<ChunkPos>,
+    /// Blocks a features job wrote into finished chunks below full that another job held
+    /// when it ended: they go in when that job is done ([`Self::patch_finished`]).
+    deferred_patches: FxHashMap<ChunkPos, Vec<(BlockPos, BlockStateId, BlockStateId)>>,
     /// Light updates after block changes.
     pub(super) relights: Relights,
     /// Chunk work for nothing in the system ([`super::Chunks::waste`]).
     pub(super) waste: ChunkWaste,
     /// Chunks unloaded lately, to count those loaded again soon ([`ChunkWaste::reloaded`]).
     recent_unloads: RecentUnloads,
-    /// The chunks refused as too old to upgrade that were reported (once each).
+    /// The chunks refused on load that were reported (once each).
     refused: FxHashSet<ChunkPos>,
     /// Chunk versions the system let go, freed by a job ([`ChunkSystem::free_dead`]).
     dead: Dead,
@@ -314,6 +337,8 @@ impl ChunkSystem {
             urgent: Vec::new(),
             waiters: FxHashMap::default(),
             in_flight: 0,
+            step_jobs: 0,
+            groups: group::Groups::default(),
             done_tx,
             inbox_tx,
             tokens,
@@ -325,6 +350,7 @@ impl ChunkSystem {
             promote_now: FxHashSet::default(),
             unload_candidates: FxHashSet::default(),
             relighting: FxHashSet::default(),
+            deferred_patches: FxHashMap::default(),
             relights: Relights::default(),
             waste: ChunkWaste::default(),
             recent_unloads: RecentUnloads::default(),
@@ -340,12 +366,18 @@ impl ChunkSystem {
 
     /// Whether nothing is queued, in flight or waiting to unload.
     pub(super) fn is_idle(&self) -> bool {
-        self.in_flight == 0 && self.check.is_empty() && self.unload_candidates.is_empty()
+        self.in_flight == 0
+            && self.check.is_empty()
+            && self.unload_candidates.is_empty()
+            && self.groups.is_empty()
     }
 
     /// Whether a check or job may still make progress ([`super::Chunks::run_blocking`]).
     pub(super) fn may_progress(&self) -> bool {
-        self.in_flight > 0 || !self.check.is_empty() || !self.relighting.is_empty()
+        self.in_flight > 0
+            || !self.check.is_empty()
+            || !self.relighting.is_empty()
+            || !self.groups.is_empty()
     }
 
     /// Hands a chunk that became full to the world; `false` if there is none.
@@ -612,6 +644,7 @@ impl ChunkSystem {
         port: &mut impl LivePort,
     ) -> usize {
         let now = port.tick();
+        let queue = port.relight_queue();
         let ready: Vec<ChunkPos> = self
             .unload_candidates
             .iter()
@@ -624,6 +657,7 @@ impl ChunkSystem {
                         && (save_allowed || !holder.unsaved())
                 })
             })
+            .filter(|&pos| !self.relight_reaches(pos, queue))
             .collect();
         let mut unloaded = 0;
         for pos in ready {
@@ -660,6 +694,25 @@ impl ChunkSystem {
         }
         self.recent_unloads.expire(now);
         unloaded
+    }
+
+    /// Whether a light update that is queued (`queue`) or running can write the light of the
+    /// chunk at `pos`: it stays loaded until the update is applied, so the light it stores is
+    /// the light of its blocks.
+    pub(super) fn relight_reaches(
+        &self,
+        pos: ChunkPos,
+        queue: &FxHashMap<ChunkPos, Vec<BlockPos>>,
+    ) -> bool {
+        if queue.is_empty() && self.relighting.is_empty() {
+            return false;
+        }
+        (-1..=1).any(|dz| {
+            (-1..=1).any(|dx| {
+                let center = ChunkPos::new(pos.x + dx, pos.z + dz);
+                queue.contains_key(&center) || self.relighting.contains(&center)
+            })
+        })
     }
 
     /// Unloads a chunk early on a plugin's request ([`super::Chunks::request_unload`]):
@@ -755,8 +808,18 @@ impl ChunkSystem {
             .filter(|c| c.status >= ChunkStatus::StructureStarts)
     }
 
-    /// Chunks whose level asks for a full chunk that is not full yet.
-    pub(super) fn pending_full(&self) -> usize {
+    /// Full chunks still pending during level preparation.
+    pub(super) fn pending_full(&self, level_changes_pending: bool) -> usize {
+        // A refused chunk also blocks neighbours that need it for generation. Once all
+        // runnable work has drained, neither can advance by running more preparation ticks.
+        if !self.refused.is_empty()
+            && !level_changes_pending
+            && !self.may_progress()
+            && self.due_next_tick.is_empty()
+            && self.loaded_between_ticks.is_empty()
+        {
+            return 0;
+        }
         self.protos
             .values()
             .filter(|h| h.level <= super::FULL_LEVEL)

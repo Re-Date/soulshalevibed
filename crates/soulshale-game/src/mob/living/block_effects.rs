@@ -3,12 +3,14 @@
 use super::super::{Tick, kinds};
 use super::{check_fall_damage, entity_event, hurt_self, ignite_self, on_pos, trample_turtle_egg};
 use crate::hook_events::Combuster;
+use crate::rules::Rule;
+use crate::state::damage::DamageSource;
 use crate::survival::blocks::inside_walk;
-use crate::survival::damage::DamageSource;
-use crate::survival::rules::Rule;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::DRAG;
+use soulshale_item::effect::{EffectInstance, MobEffect};
 
 /// `applyEffectsFromBlocks` / `checkInsideBlocks`: `stepOn` of the block below, the contact
 /// blocks (cactus, berry bushes, campfires, wither roses, powder snow, honey, crops under
@@ -51,7 +53,7 @@ pub(super) fn apply_effects_from_blocks(t: &mut Tick<'_, '_>) {
     let dims = t.core().dims();
     let fast_fall = t.mob_ref().fall_distance > 2.5;
     // `WebBlock.entityInside`: Weaving halves the slowdown.
-    let web = if t.mob_ref().effects.has(crate::effect::MobEffect::WEAVING) {
+    let web = if t.mob_ref().effects.has(MobEffect::WEAVING) {
         Vec3::new(0.5, 0.25, 0.5)
     } else {
         Vec3::new(0.25, f64::from(0.05_f32), 0.25)
@@ -104,14 +106,13 @@ pub(super) fn apply_effects_from_blocks(t: &mut Tick<'_, '_>) {
             if cell.precise
                 && let Some(slot) = bubbles.get_mut(bubble_count)
             {
-                *slot = (pos, cell.state.value("drag") == Some("true"));
+                *slot = (pos, cell.state.get(DRAG) == Some(true));
                 bubble_count += 1;
             }
         } else if ravager_griefs
             && matches!(
-                soulshale_worldgen::behaviour::class_of_block(block),
-                soulshale_worldgen::behaviour::Class::Crop
-                    | soulshale_worldgen::behaviour::Class::PitcherCrop
+                soulshale_block::class_of_block(block),
+                soulshale_block::Class::Crop | soulshale_block::Class::PitcherCrop
             )
         {
             // `CropBlock.entityInside` / `PitcherCropBlock.entityInside`.
@@ -139,7 +140,11 @@ pub(super) fn apply_effects_from_blocks(t: &mut Tick<'_, '_>) {
     // snow, once per powder snow block touched.
     if feet_in_snow {
         for y in snow_ys {
-            snowflakes(t, y);
+            let v = t.velocity();
+            if v.x != 0.0 || v.z != 0.0 {
+                let p = t.pos();
+                crate::block::contact::snowflakes(t.env.random, &mut t.cx.actions, p, y);
+            }
         }
     }
     let fire_immune = t.core().kind().info().fire_immune;
@@ -176,11 +181,8 @@ pub(super) fn apply_effects_from_blocks(t: &mut Tick<'_, '_>) {
     if !(m.fire_ticks > 0 && !fire_immune) && m.fire_ticks <= previous_fire {
         m.fire_ticks = 0;
     }
-    // `playEntityOnFireExtinguishedSound`: the fire went out or the freezing ended.
     if (was_on_fire && m.fire_ticks <= 0) || (was_freezing && m.ticks_frozen <= 0) {
-        let r = &mut m.random;
-        let pitch = 1.6 + (r.next_float() - r.next_float()) * 0.4;
-        kinds::play_sound(t, "minecraft:entity.generic.extinguish_fire", 0.7, pitch);
+        extinguish_sound(t);
     }
     // Cobwebs, sweet berry bushes and powder snow slow the next move (`makeStuckInBlock`);
     // `WitherBoss.makeStuckInBlock` does nothing.
@@ -198,20 +200,16 @@ pub(super) fn apply_effects_from_blocks(t: &mut Tick<'_, '_>) {
     }
 }
 
-/// `PowderSnowBlock.entityInside`: the snowflakes of a moving entity in the powder snow block
-/// at the height `snow_y`.
-#[inline]
-fn snowflakes(t: &mut Tick<'_, '_>, snow_y: i32) {
-    let v = t.velocity();
-    if (v.x != 0.0 || v.z != 0.0) && t.env.random.next_boolean() {
-        let r = &mut *t.env.random;
-        let vx = (r.next_float() * 2.0 - 1.0) * 0.083_333_336;
-        let vz = (r.next_float() * 2.0 - 1.0) * 0.083_333_336;
-        let p = t.pos();
-        let packet =
-            crate::level::particles::snowflake(Vec3::new(p.x, f64::from(snow_y + 1), p.z), vx, vz);
-        t.cx.actions
-            .push(crate::mob::WorldAction::Particles(Box::new(packet)));
+fn extinguish_sound(t: &mut Tick<'_, '_>) {
+    let m = t.mob();
+    if m.extinguish_sound_cooldown != 0 {
+        return;
+    }
+    m.extinguish_sound_cooldown = 20;
+    if !m.silent {
+        let r = &mut m.random;
+        let pitch = 1.6 + (r.next_float() - r.next_float()) * 0.4;
+        kinds::play_sound(t, "minecraft:entity.generic.extinguish_fire", 0.7, pitch);
     }
 }
 
@@ -304,14 +302,12 @@ fn immediate_effects(
         let source = DamageSource::of(t.env.types.campfire);
         hurt_self(t, source, damage);
     }
-    if inside.wither_rose
-        && t.exists()
-        && t.env.difficulty != crate::survival::rules::Difficulty::Peaceful
-    {
+    if inside.wither_rose && t.exists() && t.env.difficulty != crate::rules::Difficulty::Peaceful {
         // `WitherRoseBlock.entityInside`.
-        let effect = crate::effect::EffectInstance::new(crate::effect::MobEffect::WITHER, 40, 0);
+        let effect = EffectInstance::new(MobEffect::WITHER, 40, 0);
         let type_id = kind.type_id();
         crate::effect::consume::add_effect(
+            t.level.game_data(),
             type_id,
             effect,
             &mut crate::effect::living::MobHost { t },
@@ -319,13 +315,14 @@ fn immediate_effects(
     }
     if eyeblossom
         && t.exists()
-        && t.env.difficulty != crate::survival::rules::Difficulty::Peaceful
-        && !t.mob_ref().effects.has(crate::effect::MobEffect::POISON)
+        && t.env.difficulty != crate::rules::Difficulty::Peaceful
+        && !t.mob_ref().effects.has(MobEffect::POISON)
     {
         // `EyeblossomBlock.entityInside`: a bee in an open eyeblossom is poisoned.
-        let effect = crate::effect::EffectInstance::new(crate::effect::MobEffect::POISON, 25, 0);
+        let effect = EffectInstance::new(MobEffect::POISON, 25, 0);
         let type_id = kind.type_id();
         crate::effect::consume::add_effect(
+            t.level.game_data(),
             type_id,
             effect,
             &mut crate::effect::living::MobHost { t },
@@ -344,7 +341,7 @@ fn apply_step(
     if step.freeze {
         // `InsideBlockEffectType.FREEZE`.
         t.mob().in_powder_snow = true;
-        if can_freeze(t.mob_ref()) && !freeze_locked(t) {
+        if can_freeze(t.level.game_data(), t.mob_ref()) && !freeze_locked(t) {
             let m = t.mob();
             m.ticks_frozen = (m.ticks_frozen + 1).min(TICKS_TO_FREEZE);
             t.core_mut().mark_data_dirty();
@@ -411,15 +408,15 @@ fn apply_step(
     true
 }
 
-/// `Entity.getTicksRequiredToFreeze`.
-pub const TICKS_TO_FREEZE: i32 = 140;
+pub use crate::contact_blocks::TICKS_TO_FREEZE;
 
 /// `LivingEntity.canFreeze`: not an `#immune_to_freezing` kind, not on fire and no
 /// `#freeze_immune_wearables` (leather) armor.
-fn can_freeze(m: &super::super::MobData) -> bool {
+fn can_freeze(data: Option<&soulshale_gamedata::GameData>, m: &super::super::MobData) -> bool {
     use super::super::Kind;
-    use crate::entity_tags::{bit, has};
-    let immune = has(m.kind.type_id(), bit::IMMUNE_TO_FREEZING).unwrap_or(
+    use crate::tags::entity_known as has;
+    use soulshale_data::tags::entity_type as bit;
+    let immune = has(data, m.kind.type_id(), bit::IMMUNE_TO_FREEZING).unwrap_or(
         matches!(m.kind, Kind::PolarBear | Kind::SnowGolem | Kind::Wither)
             || super::super::fam::undead::is_undead(m.kind),
     );
@@ -431,14 +428,17 @@ fn can_freeze(m: &super::super::MobData) -> bool {
     {
         return false;
     }
-    !wears_freeze_immune(m)
+    !wears_freeze_immune(data, m)
 }
 
 /// `LivingEntity.isWearingFreezeImmuneWearables`: `#freeze_immune_wearables` (leather) in an
 /// armor slot.
-pub fn wears_freeze_immune(m: &super::super::MobData) -> bool {
-    use crate::entity_tags::item_in_tag;
+pub fn wears_freeze_immune(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &super::super::MobData,
+) -> bool {
     use crate::item::EquipmentSlot;
+    use crate::tags::item_known;
     use soulshale_data::item::ids;
     let leather = [
         ids::LEATHER_BOOTS,
@@ -457,8 +457,12 @@ pub fn wears_freeze_immune(m: &super::super::MobData) -> bool {
     .into_iter()
     .any(|slot| {
         let id = crate::item::item_id(m.equipment.get(slot));
-        item_in_tag(id.0, "minecraft:freeze_immune_wearables")
-            .unwrap_or_else(|| leather.contains(&id))
+        item_known(
+            data,
+            id.0,
+            soulshale_data::tags::item::FREEZE_IMMUNE_WEARABLES,
+        )
+        .unwrap_or_else(|| leather.contains(&id))
     })
 }
 
@@ -468,8 +472,10 @@ pub fn wears_freeze_immune(m: &super::super::MobData) -> bool {
 pub(super) fn tick_freezing(t: &mut Tick<'_, '_>) {
     use crate::effect::Operation;
     use crate::effect::attribute::Attribute;
-    let effect = t.mob_ref().effects.has(crate::effect::MobEffect::FREEZING);
-    if (!can_freeze(t.mob_ref()) || !t.mob_ref().in_powder_snow && !effect) && !freeze_locked(t) {
+    let effect = t.mob_ref().effects.has(MobEffect::FREEZING);
+    if (!can_freeze(t.level.game_data(), t.mob_ref()) || !t.mob_ref().in_powder_snow && !effect)
+        && !freeze_locked(t)
+    {
         let m = t.mob();
         let before = m.ticks_frozen;
         m.ticks_frozen = (m.ticks_frozen - 2).max(0);
@@ -496,14 +502,18 @@ pub(super) fn tick_freezing(t: &mut Tick<'_, '_>) {
     }
     if changed {
         let id = t.id;
-        crate::effect::living::sync_mob(t.ents, t.env.out, id);
+        crate::effect::living::sync_mob(&t.level.seeds, t.ents, t.env.out, id);
     }
-    if t.mob_ref().tick_count % 40 == 0 && frozen >= TICKS_TO_FREEZE && can_freeze(t.mob_ref()) {
+    if t.mob_ref().tick_count % 40 == 0
+        && frozen >= TICKS_TO_FREEZE
+        && can_freeze(t.level.game_data(), t.mob_ref())
+    {
         // `freeze` damage, five times for `#freeze_hurts_extra_types`.
         let kind = t.mob_ref().kind;
-        let extra = crate::entity_tags::has(
+        let extra = crate::tags::entity_known(
+            t.level.game_data(),
             kind.type_id(),
-            crate::entity_tags::bit::FREEZE_HURTS_EXTRA_TYPES,
+            soulshale_data::tags::entity_type::FREEZE_HURTS_EXTRA_TYPES,
         )
         .unwrap_or(matches!(
             kind,
@@ -518,7 +528,7 @@ pub(super) fn tick_freezing(t: &mut Tick<'_, '_>) {
 
 /// `Entity.freezeForTicks` of a mob (`FreezingMobEffect`).
 pub fn freeze_for_ticks(t: &mut Tick<'_, '_>, ticks: i32) {
-    if can_freeze(t.mob_ref()) && !freeze_locked(t) {
+    if can_freeze(t.level.game_data(), t.mob_ref()) && !freeze_locked(t) {
         let m = t.mob();
         m.ticks_frozen = m.ticks_frozen.saturating_add(ticks).min(TICKS_TO_FREEZE);
         t.core_mut().mark_data_dirty();

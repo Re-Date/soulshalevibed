@@ -31,7 +31,7 @@ pub struct Event {
     epoch: AtomicU32,
     /// Registered listeners: a notification without any makes no system call.
     listeners: AtomicU32,
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     fallback: Fallback,
 }
 
@@ -74,22 +74,22 @@ impl Event {
         }
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn wake(&self, all: bool) {
         crate::native::thread::futex_wake(&self.epoch, all);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn sleep(&self, epoch: u32, timeout: Option<Duration>) {
         crate::native::thread::futex_wait(&self.epoch, epoch, timeout);
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     fn wake(&self, all: bool) {
         self.fallback.wake(all);
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     fn sleep(&self, epoch: u32, timeout: Option<Duration>) {
         self.fallback.sleep(&self.epoch, epoch, timeout);
     }
@@ -115,14 +115,14 @@ impl Drop for Listener<'_> {
 
 /// Where the system has no futex: a mutex and a condition variable. Those systems have no
 /// scheduling classes ([`super::CLASSES`]), so the lock costs no priority inversion there.
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 #[derive(Debug, Default)]
 struct Fallback {
     lock: std::sync::Mutex<()>,
     woken: std::sync::Condvar,
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "android")))]
+#[cfg(not(target_os = "linux"))]
 impl Fallback {
     fn wake(&self, all: bool) {
         // Taken once after the epoch moved: a waiter that read the old epoch under the lock

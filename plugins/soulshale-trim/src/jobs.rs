@@ -127,11 +127,25 @@ impl Shared {
 
     /// Pauses or continues the jobs of `dimension` (all: `None`); how many changed.
     pub(crate) fn set_paused(&self, dimension: Option<&str>, paused: bool) -> usize {
-        self.list()
+        let changed = self
+            .list()
             .iter()
             .filter(|j| dimension.is_none_or(|d| d == j.dimension) && j.kind != Kind::Scan)
             .filter(|j| j.control.paused.swap(paused, Ordering::Relaxed) != paused)
-            .count()
+            .count();
+        self.update_awake();
+        changed
+    }
+
+    /// Only a paused trim can sleep. Its pause is saved in run.json and restored on wake.
+    /// A paused undo has no saved job and would lose its place and its resume button.
+    fn update_awake(&self) {
+        let jobs = lock(&self.jobs);
+        let running = jobs
+            .iter()
+            .any(|j| j.kind != Kind::Trim || !j.control.paused.load(Ordering::Relaxed));
+        // Under the lock: the last of two threads that change the jobs decides.
+        self.store.keep_awake(running);
     }
 
     /// Cancels the jobs of `dimension` (all: `None`) after their region, and forgets its
@@ -154,6 +168,7 @@ impl Shared {
 
     fn remove(&self, job: &Arc<Job>) {
         lock(&self.jobs).retain(|j| !Arc::ptr_eq(j, job));
+        self.update_awake();
     }
 
     pub(crate) fn stopping(&self) -> bool {
@@ -251,7 +266,7 @@ fn refuse(shared: &Shared, world: WorldHandle, dimension: &str) -> Option<Line> 
 }
 
 /// A new job, on the list unless the world runs one already.
-fn new_job(
+pub(crate) fn new_job(
     shared: &Shared,
     (world, dimension): (WorldHandle, &str),
     kind: Kind,
@@ -278,7 +293,7 @@ fn new_job(
 }
 
 /// Starts a job's thread; `false` if it could not start.
-fn spawn(
+pub(crate) fn spawn(
     shared: &Arc<Shared>,
     job: &Arc<Job>,
     work: impl FnOnce(&Arc<Shared>, &Arc<Job>) + Send + 'static,
@@ -291,6 +306,7 @@ fn spawn(
     match spawned {
         Ok(handle) => {
             *lock(&job.thread) = Some(handle);
+            shared.update_awake();
             true
         }
         Err(e) => {

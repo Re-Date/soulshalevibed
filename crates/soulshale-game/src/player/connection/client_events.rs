@@ -26,7 +26,7 @@ impl Connection {
         moves: usize,
         floating: super::super::floating::Floating,
         body: &mut super::super::movement::Body,
-        play: &PlayContext<'_>,
+        play: &mut PlayContext<'_>,
     ) {
         use crate::hooks::codes::move_flag as event_move;
         if !play.hooks.wants(EventKind::PlayerMove)
@@ -38,24 +38,34 @@ impl Connection {
         }
         let from = crate::hooks::Place::looking(before.pos, before.y_rot, before.x_rot);
         let to = crate::hooks::Place::looking(body.pos, body.y_rot, body.x_rot);
-        let Some(ev) = super::super::player_event(
-            play.hooks,
-            play.hook_world(),
-            EventKind::PlayerMove,
-            play.actor.uuid,
-            |e| {
-                e.from = from;
-                e.to = to;
-                if body.on_ground {
-                    e.flags |= event_move::ON_GROUND;
-                }
-                if body.horizontal_collision {
-                    e.flags |= event_move::HORIZONTAL_COLLISION;
-                }
-            },
-        ) else {
-            return;
+        let mut ev = crate::hooks::Event {
+            entity: play.actor.uuid,
+            entity_type: "minecraft:player".to_owned(),
+            from,
+            to,
+            ..crate::hooks::Event::new(EventKind::PlayerMove)
         };
+        if body.on_ground {
+            ev.flags |= event_move::ON_GROUND;
+        }
+        if body.horizontal_collision {
+            ev.flags |= event_move::HORIZONTAL_COLLISION;
+        }
+        if let Some(connection) = &mut play.connection {
+            connection.teleport = self.movement.pending_teleport().map(|(id, _)| id);
+        }
+        play.event_play(
+            &mut ev,
+            crate::player::play::PacketMotion {
+                movement: &mut self.movement,
+                body,
+                sink: self.sink.as_ref(),
+            },
+        );
+        if self.movement.awaiting_teleport() {
+            self.movement.moves.truncate(moves);
+            return;
+        }
         let sink = self.sink.as_ref();
         if ev.cancelled {
             self.movement.moves.truncate(moves);
@@ -75,21 +85,20 @@ impl Connection {
 
     /// Paper's `PlayerClientLoadedWorldEvent`: once per `player_loaded` (or the end of the
     /// wait for it) after joining or respawning (`PLAYER_CLIENT_LOADED`).
-    pub(super) fn client_loaded_event(&mut self, play: &PlayContext<'_>) {
+    pub(super) fn client_loaded_event(&mut self, play: &mut PlayContext<'_>) {
         let Some(timed_out) = self.movement.take_loaded_event() else {
             return;
         };
         if play.hooks.wants(EventKind::PlayerClientLoaded) {
-            let world = play.hook_world();
             let kind = EventKind::PlayerClientLoaded;
-            super::super::player_event(play.hooks, world, kind, play.actor.uuid, |e| {
+            play.player_event(kind, |_, e| {
                 e.flags = u32::from(timed_out);
             });
         }
     }
 
     /// Bukkit's `PlayerInputEvent` for a `player_input` of a loaded client (`PLAYER_INPUT`).
-    pub(super) fn input_event(play: &PlayContext<'_>, input: Input) {
+    pub(super) fn input_event(play: &mut PlayContext<'_>, input: Input) {
         use crate::hooks::codes::input_key as key;
         if !play.hooks.wants(EventKind::PlayerInput) {
             return;
@@ -106,38 +115,26 @@ impl Connection {
         .into_iter()
         .filter(|&(held, _)| held)
         .fold(0, |keys, (_, bit)| keys | bit);
-        let world = play.hook_world();
-        super::super::player_event(
-            play.hooks,
-            world,
-            EventKind::PlayerInput,
-            play.actor.uuid,
-            |e| {
-                e.flags = keys;
-            },
-        );
+        play.player_event(EventKind::PlayerInput, |_, e| {
+            e.flags = keys;
+        });
     }
 
     /// Paper's `PlayerArmSwingEvent` for the main hand's swing of a `swing` packet
     /// (`PLAYER_ARM_SWING`): whether the swing is shown (not cancelled).
-    pub(super) fn arm_swing_event(play: &PlayContext<'_>) -> bool {
+    pub(super) fn arm_swing_event(play: &mut PlayContext<'_>) -> bool {
         let kind = EventKind::PlayerArmSwing;
         !play.hooks.wants(kind)
-            || super::super::player_event(
-                play.hooks,
-                play.hook_world(),
-                kind,
-                play.actor.uuid,
-                |e| {
+            || play
+                .player_event(kind, |_, e| {
                     e.cause = crate::hooks::codes::hand::MAIN;
-                },
-            )
-            .is_none_or(|e| !e.cancelled)
+                })
+                .is_none_or(|e| !e.cancelled)
     }
 
     /// Bukkit's `PlayerRecipeBookSettingsChangeEvent` (`PLAYER_RECIPE_BOOK_SETTINGS`).
     pub(super) fn recipe_book_settings_event(
-        play: &PlayContext<'_>,
+        play: &mut PlayContext<'_>,
         book: i32,
         open: bool,
         filtering: bool,
@@ -146,8 +143,7 @@ impl Connection {
         if !play.hooks.wants(kind) {
             return;
         }
-        let world = play.hook_world();
-        super::super::player_event(play.hooks, world, kind, play.actor.uuid, |e| {
+        play.player_event(kind, |_, e| {
             e.cause = u32::try_from(book).unwrap_or(0);
             e.flags = u32::from(open) | u32::from(filtering) << 1;
         });
@@ -158,7 +154,7 @@ impl Connection {
 /// (`ServerPlayer.updateOptions`) for the `client_information` a player sent this tick
 /// (`PLAYER_CLIENT_OPTIONS`, `PLAYER_LOCALE_CHANGE`).
 pub fn client_options(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     player: u128,
     before: &ClientInformation,
     state: &PlayerState,

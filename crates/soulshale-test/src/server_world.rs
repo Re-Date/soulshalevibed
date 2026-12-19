@@ -24,13 +24,13 @@ use soulshale_data::block::{BlockId, BlockState};
 use soulshale_data::entity::ids;
 use soulshale_game::level::{Level, update};
 use soulshale_game::mob::Environment;
-use soulshale_game::survival::rules::Difficulty;
+use soulshale_game::survival::Difficulty;
 use soulshale_server::{Server, ServerBuilder, WorldId};
 use soulshale_world::chunks::Visibility;
 use soulshale_world::entity::EntityId;
 
 use crate::game_world::{
-    FLAT_SEA_LEVEL, PARITY_SHUFFLE_SEED, entity_detail, inside, install, observe_ticks, spawn_mob,
+    FLAT_SEA_LEVEL, entity_detail, inside, install, observe_ticks, parity_seeds, spawn_mob,
 };
 use crate::scenario::{EntitySpec, OVERWORLD, WorldSpec};
 use crate::trace::{EntityObs, TickObs};
@@ -77,7 +77,7 @@ impl Capture {
     }
 }
 
-impl soulshale_game::player::sink::PacketSink for Capture {
+impl soulshale_game::player::PacketSink for Capture {
     fn send_body(&self, body: Vec<u8>) -> bool {
         self.push(body)
     }
@@ -134,7 +134,7 @@ pub struct ServerWorld {
 /// A sink for packets nobody reads.
 struct Discard;
 
-impl soulshale_game::player::sink::PacketSink for Discard {
+impl soulshale_game::player::PacketSink for Discard {
     fn send_body(&self, _: Vec<u8>) -> bool {
         true
     }
@@ -194,7 +194,6 @@ impl ServerWorld {
     ) -> Result<Self, String> {
         crate::assert_vanilla_environment();
         install();
-        soulshale_game::mob::set_parity_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
         if spec.observe_light {
             return Err("scenarios across dimensions observe no light".to_owned());
         }
@@ -212,7 +211,8 @@ impl ServerWorld {
         builder
             .vanilla_pack(soulshale_server::VanillaPack::Download)
             .network(false)
-            .harness();
+            .harness()
+            .parity_seeds(parity_seeds());
         builder
             .scheduler(scheduler)
             .and_then(|b| b.chunk_storage(Box::new(MemoryStores::of(spec))))
@@ -281,6 +281,7 @@ impl ServerWorld {
             client_players: Vec::new(),
             queued: false,
         };
+        world.server.set_game_time(spec.game_time);
         world.apply_rules(spec);
         // The recorder's difficulty (`ScenarioRecorder.timeAndDifficulty`); the time of day
         // is set after the warm-up, whose ticks would advance the clock.
@@ -328,8 +329,8 @@ impl ServerWorld {
                 world.server.world(id).fresh_dragon_fight();
             }
         }
-        // The scenario starts at game time 0 like the recorder's.
-        world.server.set_game_time(0);
+        // Discard warm-up time, preserving the recorded origin of AI cooldowns.
+        world.server.set_game_time(spec.game_time);
         // The recorder's weather (`ScenarioRecorder.timeAndDifficulty`), after the warm-up.
         world.server.set_weather(rain, thunder);
         world.seed_levels(false);
@@ -342,6 +343,7 @@ impl ServerWorld {
                 world.server.world(id).level_mut().entities.day_time = time.rem_euclid(24_000);
             }
         }
+        world.level_mut().set_entity_seed(!spec.seed);
         Ok(world)
     }
 
@@ -544,7 +546,7 @@ impl ServerWorld {
 
     fn add_player(&mut self, spec: &EntitySpec, index: usize) -> Result<(), String> {
         let uuid = spec.uuid(index);
-        let sink: Option<Arc<dyn soulshale_game::player::sink::PacketSink>> =
+        let sink: Option<Arc<dyn soulshale_game::player::PacketSink>> =
             if self.spec.client_view || !self.spec.client_classes.is_empty() {
                 let capture = Arc::new(Capture::default());
                 self.captures
@@ -615,7 +617,7 @@ impl ServerWorld {
                 .entities
                 .store
                 .get(id)
-                .map(|e| soulshale_game::player::movement::Body {
+                .map(|e| soulshale_game::player::Body {
                     pos: e.pos(),
                     velocity: e.velocity(),
                     y_rot: e.rot().y_rot,
@@ -632,7 +634,7 @@ impl ServerWorld {
             // to the scenario's (`setGameMode`, `previousPlayerGameType`): a creative one
             // keeps no previous mode.
             let mode = spec.game_mode()?;
-            soulshale_game::player::join::set_game_mode(p, mode, false, || {});
+            soulshale_game::player::set_game_mode(p, mode, false, || {});
             p.previous_game_mode = (mode != soulshale_config::GameMode::Creative)
                 .then_some(soulshale_config::GameMode::Creative);
             for (slot, item, count) in &spec.inventory {
@@ -656,6 +658,9 @@ impl ServerWorld {
             // `Entity` constructor; the `LivingEntity` constructor then draws the yaw.
             p.survival.random = soulshale_base::random::LegacyRandom::new(spec.seed);
             soulshale_base::random::RandomSource::next_float(&mut p.survival.random);
+            if let Some(state) = spec.random_state {
+                p.survival.random = LegacyRandom::from_state(state);
+            }
         }
         // `getChunkSource().move(player)` after the recorder's `snapTo`: the view and the
         // tickets follow the player before the settle of the first tick.
@@ -730,21 +735,29 @@ impl ServerWorld {
         name: &str,
         packet: soulshale_protocol::sets::ServerboundPlay,
     ) -> Result<(), String> {
+        use soulshale_protocol::{Inbound, Offer};
         let tx = self
             .players
             .iter()
             .find(|(n, _)| n == name)
             .map(|(_, tx)| tx)
             .ok_or("no packet queue")?;
-        if tx.try_send(soulshale_protocol::Inbound { seq: 0, packet }) {
-            self.queued = true;
-            Ok(())
-        } else {
-            Err(format!(
-                "the packet of `{name}` was dropped: more packets in one tick than the server \
-                 handles per tick"
-            ))
+        match tx.offer(Inbound { seq: 0, packet }) {
+            Offer::Queued => {}
+            Offer::Closed => return Err(format!("packet queue of `{name}` closed")),
+            Offer::Full(inbound) => {
+                // A recording can fill a whole batch in addition to the harness's automatic
+                // teleport and chunk acknowledgements. Drain in order without ticking the world.
+                self.server.handle_packets_now();
+                if !tx.try_send(inbound) {
+                    return Err(format!(
+                        "packet queue of `{name}` still unavailable after draining"
+                    ));
+                }
+            }
         }
+        self.queued = true;
+        Ok(())
     }
 
     /// Queues a packet of the scenario player `name`; the server handles it in its next tick.
@@ -801,8 +814,6 @@ impl ServerWorld {
 
 impl Drop for ServerWorld {
     fn drop(&mut self) {
-        // The next scenario on this thread reads its own game data again.
-        soulshale_game::player::play::unbind_game_data(self.server.global().world.game_cell());
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -933,6 +944,7 @@ impl ScenarioWorld for ServerWorld {
                     && name_of(id).is_some_and(|n| self.client_players.iter().any(|(c, _)| *c == n))
             };
             let mut detail = entity_detail(
+                Some(&*self.server.global().world.game()),
                 ents,
                 core.id[row],
                 &name_of,
@@ -964,13 +976,18 @@ impl ScenarioWorld for ServerWorld {
     /// Players (through the join), every level random reseeded with the world seed, then the
     /// other entities in the overworld.
     fn add_entities(&mut self, entities: &[EntitySpec], entity_seed: i64) -> Result<(), String> {
+        self.level_mut().seeds.parity_mut().set_entity_stream(None);
         for (i, spec) in entities.iter().enumerate() {
             if spec.is_player() && spec.join.is_none() {
                 self.add_player(spec, i)?;
             }
         }
         self.seed_levels(true);
-        let inputs = soulshale_game::level::attributes::LevelEnvironment {
+        if let Some(state) = self.spec.overworld_random_state {
+            let id = world_id(&self.server, OVERWORLD)?;
+            *self.server.world(id).level_mut().random() = LegacyRandom::from_state(state);
+        }
+        let inputs = soulshale_game::level::LevelEnvironment {
             dimension_type: "minecraft:overworld".to_owned(),
             clock_ticks: vec![self.spec.time.unwrap_or(0); 8],
             weather: Some((0.0, 0.0)),
@@ -979,7 +996,7 @@ impl ScenarioWorld for ServerWorld {
             sea_level: FLAT_SEA_LEVEL,
             ..Environment::default()
         };
-        env.set_attributes(&inputs);
+        env.set_attributes(Some(&*self.server.global().world.game()), &inputs);
         let difficulty = match self.spec.difficulty.as_str() {
             "peaceful" => Difficulty::Peaceful,
             "easy" => Difficulty::Easy,
@@ -1285,15 +1302,14 @@ impl ScenarioWorld for ServerWorld {
         let packet = if click.attack {
             ServerboundPlay::PlayerAction(PlayerActionPacket {
                 action: DigAction::StartDestroyBlock,
-                pos: soulshale_protocol::types::BlockPos {
-                    x: click.pos.x,
-                    y: click.pos.y,
-                    z: click.pos.z,
-                },
+                pos: click.pos,
                 direction: face,
                 sequence: 0,
             })
         } else {
+            // The recorder calls ServerPlayerGameMode.useItemOn directly, even
+            // while a teleport is pending. Keep the movement state untouched.
+            p.connection.play.direct_block_use = true;
             // The face's centre unless `hit` says otherwise.
             let [x, y, z] = click.hit.unwrap_or(match face {
                 0 => [0.5, 0.0, 0.5],
@@ -1309,11 +1325,7 @@ impl ScenarioWorld for ServerWorld {
                 } else {
                     Hand::MainHand
                 },
-                pos: soulshale_protocol::types::BlockPos {
-                    x: click.pos.x,
-                    y: click.pos.y,
-                    z: click.pos.z,
-                },
+                pos: click.pos,
                 face: i32::from(face),
                 cursor_x: x as f32,
                 cursor_y: y as f32,
@@ -1417,7 +1429,7 @@ fn scenario_stack(
         let components = soulshale_nbt::snbt::parse_compound(snbt).map_err(|e| e.to_string())?;
         c.insert("components", soulshale_nbt::Tag::Compound(components));
     }
-    Ok(soulshale_game::item_nbt::stack_from_nbt(&c))
+    Ok(soulshale_item::item_nbt::stack_from_nbt(&c))
 }
 
 /// Rain and thunder of the scenario's `weather`.

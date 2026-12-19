@@ -5,23 +5,8 @@ use std::time::Duration;
 use super::Native;
 use crate::thread::{STACK, ThreadClass, Threads};
 
-/// The calling thread's `errno` (bionic names it differently from glibc/musl).
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn errno_location() -> *mut libc::c_int {
-    #[cfg(target_os = "android")]
-    {
-        // SAFETY: bionic's `errno` accessor.
-        unsafe { libc::__errno() }
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // SAFETY: glibc/musl's `errno` accessor.
-        unsafe { libc::__errno_location() }
-    }
-}
-
 impl Threads for Native {
-    const CLASSES: bool = cfg!(any(target_os = "linux", target_os = "android"));
+    const CLASSES: bool = cfg!(target_os = "linux");
 
     #[expect(
         clippy::disallowed_methods,
@@ -42,7 +27,7 @@ impl Threads for Native {
 
     #[inline]
     fn nice() -> i32 {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         {
             // SAFETY: plain syscalls on the calling thread; `errno` is cleared first because -1
             // is also a valid result.
@@ -51,9 +36,9 @@ impl Threads for Native {
                 let Ok(tid) = libc::id_t::try_from(tid) else {
                     return 0;
                 };
-                *errno_location() = 0;
+                *libc::__errno_location() = 0;
                 let nice = libc::getpriority(libc::PRIO_PROCESS, tid);
-                if *errno_location() == 0 {
+                if *libc::__errno_location() == 0 {
                     return nice;
                 }
             }
@@ -72,14 +57,14 @@ impl Threads for Native {
     }
 
     fn os_name() -> Option<String> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         {
             nix::sys::prctl::get_name()
                 .ok()
                 .map(|name| name.to_string_lossy().into_owned())
                 .filter(|name| !name.is_empty())
         }
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         {
             None
         }
@@ -88,7 +73,7 @@ impl Threads for Native {
 
 /// Sets the calling thread's nice value (Linux; elsewhere nothing happens).
 fn set_nice(nice: i32) -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         // SAFETY: plain syscalls on the calling thread.
         unsafe {
@@ -99,7 +84,7 @@ fn set_nice(nice: i32) -> io::Result<()> {
             }
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     let _ = nice;
     Ok(())
 }
@@ -107,7 +92,7 @@ fn set_nice(nice: i32) -> io::Result<()> {
 /// Moves the calling thread to the idle scheduling class (Linux `SCHED_IDLE`; elsewhere
 /// nothing happens).
 fn set_idle() -> io::Result<()> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     {
         // Zeroed instead of a struct literal: musl's `sched_param` has more fields than glibc's.
         // SAFETY: `sched_param` is plain integers; all zeroes is a valid value (priority 0). A
@@ -125,7 +110,7 @@ fn set_idle() -> io::Result<()> {
 
 /// Sleeps while `word` holds `expected`, at most `timeout`; may return early (Linux futex,
 /// private to the process). For [`crate::thread::Event`].
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn futex_wait(
     word: &std::sync::atomic::AtomicU32,
     expected: u32,
@@ -158,7 +143,7 @@ pub(crate) fn futex_wait(
 }
 
 /// Wakes one or all threads sleeping in [`futex_wait`] on `word`.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn futex_wake(word: &std::sync::atomic::AtomicU32, all: bool) {
     let count: libc::c_int = if all { libc::c_int::MAX } else { 1 };
     // SAFETY: `word` is a live, aligned 32-bit atomic; waking touches no memory.

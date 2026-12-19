@@ -16,15 +16,13 @@ use soulshale_world::entity::EntityId;
 
 use super::Sound;
 use super::particles::LevelParticles;
-use crate::entities::Entities;
-use crate::player::PacketSink;
+use crate::sink::PacketSink;
+use crate::state::Entities;
 
 /// Range of level events and block events in blocks (`PlayerList.broadcast(..., 64.0, ...)`).
 pub const EVENT_RANGE: f64 = 64.0;
 
-/// The players of the world that get events at once, with their sinks.
-#[derive(Default)]
-pub struct LiveReceivers(Vec<(EntityId, Arc<dyn PacketSink>)>);
+pub use crate::state::level::live::LiveReceivers;
 
 impl std::fmt::Debug for LiveReceivers {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -134,15 +132,8 @@ pub fn level_event_packet(event: i32, pos: BlockPos, data: i32, global: bool) ->
     let mut body = Vec::with_capacity(20);
     write_varint(&mut body, ids::LEVEL_EVENT);
     body.extend_from_slice(&event.to_be_bytes());
-    body.extend_from_slice(&block_pos_long(pos).to_be_bytes());
+    body.extend_from_slice(&pos.as_long().to_be_bytes());
     body.extend_from_slice(&data.to_be_bytes());
     body.push(u8::from(global));
     SharedPacket::new(body)
-}
-
-/// `BlockPos.asLong`.
-pub fn block_pos_long(pos: BlockPos) -> i64 {
-    ((i64::from(pos.x) & 0x3FF_FFFF) << 38)
-        | ((i64::from(pos.z) & 0x3FF_FFFF) << 12)
-        | (i64::from(pos.y) & 0xFFF)
 }

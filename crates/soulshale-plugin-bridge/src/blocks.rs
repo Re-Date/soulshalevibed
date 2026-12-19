@@ -49,7 +49,7 @@ fn state(state: BlockState) -> Result<soulshale_data::block::BlockState> {
 
 /// The `setBlock` flags of a plugin's [`set_mode`]: a mode, optionally with
 /// [`set_mode::SKIP_BLOCK_ENTITY_DROPS`]; unknown modes and bits are invalid.
-fn mode_flags(mode: u32) -> Result<u32> {
+pub(super) fn mode_flags(mode: u32) -> Result<u32> {
     let skip = mode & set_mode::SKIP_BLOCK_ENTITY_DROPS != 0;
     let flags = match mode & !set_mode::SKIP_BLOCK_ENTITY_DROPS {
         set_mode::UPDATE => set_flags(SetMode::Update),
@@ -116,7 +116,7 @@ impl BlocksGlobal for Services {
         face: u32,
         support: u32,
     ) -> Result<bool> {
-        use soulshale_worldgen::behaviour::{SupportType, is_face_sturdy};
+        use soulshale_block::{SupportType, is_face_sturdy};
         let support = match support {
             support_type::FULL => SupportType::Full,
             support_type::CENTER => SupportType::Center,
@@ -138,7 +138,7 @@ impl BlocksGlobal for Services {
         out: &mut dyn FnMut(&Aabb),
     ) -> Result<()> {
         let state = self::state(state)?;
-        let (dx, dz) = soulshale_game::mob::physics::collision_offset(state, pos.x, pos.z);
+        let (dx, dz) = soulshale_game::mob::collision_offset(state, pos.x, pos.z);
         for b in state.collision_shape() {
             out(&Aabb {
                 min: Vec3 {
@@ -280,7 +280,7 @@ fn drops(
     let at = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
     let state = level.loaded_block(at).ok_or_else(not_loaded)?;
     let (tool, by) = (stacks.get(tool)?, breaker(w, by)?);
-    let data = soulshale_game::player::play::game_data()
+    let data = crate::game_data_of(w)
         .ok_or_else(|| Error::new(status::WRONG_PHASE, "the game data is not loaded yet"))?;
     // `RandomSource.create()`: a random of its own (a read changes no level random).
     let seed = soulshale_platform::time::wall()
@@ -290,16 +290,7 @@ fn drops(
         });
     let mut random = soulshale_base::random::LegacyRandom::new(seed);
     let mut loot = Vec::new();
-    soulshale_game::block::drops::block_loot(
-        level,
-        at,
-        state,
-        &tool,
-        by,
-        &data,
-        &mut random,
-        &mut loot,
-    );
+    soulshale_game::block::block_loot(level, at, state, &tool, by, &data, &mut random, &mut loot);
     for stack in loot.into_iter().filter(|s| !s.is_empty()) {
         out(&stacks.insert(stack)?);
     }
@@ -353,17 +344,17 @@ fn bell(w: &impl ReadWorld, pos: BlockPos) -> Result<BellState> {
 /// The block facts of the game rules' tags (`#causes_suffocation`): the server's, which a view
 /// while the world ticks does not reach.
 trait Facts {
-    fn facts(&self) -> Result<&soulshale_game::survival::blocks::BlockFacts>;
+    fn facts(&self) -> Result<&soulshale_game::survival::BlockFacts>;
 }
 
 impl Facts for PluginWorld<'_> {
-    fn facts(&self) -> Result<&soulshale_game::survival::blocks::BlockFacts> {
+    fn facts(&self) -> Result<&soulshale_game::survival::BlockFacts> {
         Ok(&self.1.parts().world.level.block_facts)
     }
 }
 
 impl Facts for LevelView<'_> {
-    fn facts(&self) -> Result<&soulshale_game::survival::blocks::BlockFacts> {
+    fn facts(&self) -> Result<&soulshale_game::survival::BlockFacts> {
         Err(Error::wrong_owner())
     }
 }
@@ -387,9 +378,10 @@ fn destroy_progress(w: &impl ReadWorld, pos: BlockPos, player: Uuid) -> Result<f
     let (Some(entity), Some(p)) = (level.entities.store.get(id), level.entities.player(id)) else {
         return Err(Error::not_found("no such player in this world"));
     };
-    let data = soulshale_game::player::play::game_data()
-        .ok_or_else(|| Error::new(status::WRONG_PHASE, "no game data"))?;
-    let actor = soulshale_game::player::actor::player_actor(
+    let data =
+        crate::game_data_of(w).ok_or_else(|| Error::new(status::WRONG_PHASE, "no game data"))?;
+    let actor = soulshale_game::player::player_actor(
+        crate::game_data_of(w).as_deref(),
         &entity,
         p.game_mode,
         &p.survival,
@@ -397,7 +389,7 @@ fn destroy_progress(w: &impl ReadWorld, pos: BlockPos, player: Uuid) -> Result<f
         0,
         &level.chunks,
     );
-    Ok(soulshale_game::player::mining::destroy_progress(
+    Ok(soulshale_game::player::destroy_progress(
         &actor,
         &p.inventory,
         &data,
@@ -534,6 +526,11 @@ blocks_read!(LevelView<'_>);
 macro_rules! blocks_write {
     ($ty:ty { $($own:tt)* }) => {
         impl BlocksWrite for $ty {
+            fn update_state(&mut self, _world: WorldHandle, pos: BlockPos,
+                spec: &soulshale_abi::blocks::BlockUpdate) -> Result<bool> {
+                block_data::update_state(self, pos, spec)
+            }
+
             fn set_prop(
                 &mut self,
                 _world: WorldHandle,
@@ -658,10 +655,11 @@ macro_rules! blocks_write {
                 if flags & destroy_flag::CHECK_TOOL != 0
                     && state.has(soulshale_data::block::flags::REQUIRES_CORRECT_TOOL)
                 {
-                    drop &= soulshale_game::player::play::game_data()
+                    drop &= level
+                        .game_data()
                         .is_some_and(|data| data.tools.is_correct_for_drops(&tool, state));
                 }
-                Ok(soulshale_game::block::drops::break_naturally(
+                Ok(soulshale_game::block::break_naturally(
                     level,
                     at,
                     &tool,
@@ -681,21 +679,21 @@ macro_rules! blocks_write {
                 if !level.is_loaded(at) {
                     return Err(not_loaded());
                 }
-                Ok(soulshale_game::block::bonemeal::apply(level, at, face))
+                Ok(soulshale_game::block::bonemeal_apply(level, at, face))
             }
 
             fn dispense(&mut self, _world: WorldHandle, pos: BlockPos) -> Result<bool> {
                 let at = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
                 let level = self.level_mut()?;
                 level.loaded_block(at).ok_or_else(not_loaded)?;
-                Ok(soulshale_game::block::dispenser::dispense_from(level, at))
+                Ok(soulshale_game::block::dispense_from(level, at))
             }
 
             fn stop_jukebox(&mut self, _world: WorldHandle, pos: BlockPos) -> Result<bool> {
                 let at = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
                 let level = self.level_mut()?;
                 level.loaded_block(at).ok_or_else(not_loaded)?;
-                Ok(soulshale_game::block::jukebox::stop_playing(level, at))
+                Ok(soulshale_game::block::stop_playing(level, at))
             }
 
             fn ring_bell(
@@ -714,7 +712,7 @@ macro_rules! blocks_write {
                 if !level.is_loaded(at) {
                     return Err(not_loaded());
                 }
-                Ok(soulshale_game::block::bell::attempt_to_ring(
+                Ok(soulshale_game::block::attempt_to_ring(
                     level, entity, at, direction,
                 ))
             }
@@ -730,7 +728,7 @@ macro_rules! blocks_write {
                 if !level.is_loaded(at) {
                     return Err(not_loaded());
                 }
-                let bees = soulshale_game::block::beehive::release_bees_forced(level, at)
+                let bees = soulshale_game::block::release_bees_forced(level, at)
                     .ok_or_else(|| Error::not_found("the block is no beehive"))?;
                 for id in bees {
                     if let Some(e) = level.entities.store.get(id) {
@@ -772,7 +770,7 @@ blocks_write!(PluginWorld<'_> {
         if !level.is_loaded(at) {
             return Err(not_loaded());
         }
-        let Some(hive) = soulshale_game::block::beehive::hive(level, at) else {
+        let Some(hive) = soulshale_game::block::hive(level, at) else {
             return Err(Error::not_found("the block is no beehive"));
         };
         if hive.is_full() {
@@ -782,7 +780,7 @@ blocks_write!(PluginWorld<'_> {
             if t.mob_ref().kind != soulshale_game::mob::Kind::Bee {
                 return Err(status::INVALID_ARGUMENT);
             }
-            soulshale_game::mob::fam::wildlife::bee::enter_hive(t, at);
+            soulshale_game::mob::enter_hive(t, at);
             Ok(true)
         })
         .map_err(Error::code)
@@ -796,6 +794,56 @@ blocks_write!(LevelView<'_> {});
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_state_and_inventory_commit_together() {
+        use soulshale_abi::blocks::BlockUpdate;
+        use soulshale_data::block::ids;
+        let mut level = crate::test_level::flat_level();
+        let stacks = super::super::items::Stacks::default();
+        let world = WorldHandle {
+            index: 0,
+            generation: 0,
+        };
+        let pos = BlockPos { x: 2, y: -59, z: 2 };
+        let at = soulshale_base::BlockPos::new(2, -59, 2);
+        let before = level.block(at);
+        let chest = ids::CHEST.default_state();
+        let mut view = LevelView::new(soulshale_game::hooks::HookWorld::NONE, 0, 0, &stacks);
+        view.level_mut = Some(&mut level);
+        let write = |v: &mut LevelView<'_>, slot: i8, force: u32, identity: u32, mode: u32| {
+            let fields = snbt(&format!(r#"{{Items:[{{Slot:{slot}b,id:"minecraft:stone",count:12}}],PublicBukkitValues:{{test:1}}}}"#)).expect("fields");
+            let bytes = super::super::items::named_nbt(&fields).expect("nbt");
+            let spec = BlockUpdate {
+                size: soulshale_abi::size_of::<BlockUpdate>(),
+                state: u32::from(chest.0),
+                mode,
+                force,
+                identity,
+                nbt: soulshale_abi::Bytes::new(&bytes),
+                remove: soulshale_abi::Items::new(&[]),
+            };
+            v.update_state(world, pos, &spec).expect("update")
+        };
+        assert!(!write(&mut view, 0, 0, 0, set_mode::UPDATE));
+        assert!(!write(&mut view, 27, 1, 0, set_mode::UPDATE));
+        assert_eq!(view.level().expect("level").block(at), before);
+        assert!(write(&mut view, 0, 1, 0, set_mode::NO_PHYSICS));
+        let level = view.level().expect("level");
+        let id = level.block_entity_identity(at).expect("identity");
+        let saved = level.block_entity_nbt(at).expect("chest");
+        assert!(saved.get("PublicBukkitValues").is_some());
+        assert!(!write(&mut view, 2, 1, id + 1, set_mode::UPDATE));
+        assert!(!write(&mut view, 30, 1, id, set_mode::UPDATE));
+        assert_eq!(
+            view.level().expect("level").block_entity_nbt(at).as_ref(),
+            Some(&saved)
+        );
+        assert!(write(&mut view, 2, 0, id, set_mode::UPDATE));
+        let level = view.level().expect("level");
+        assert_eq!(level.block_entity_identity(at), Some(id));
+        assert_ne!(level.block_entity_nbt(at).as_ref(), Some(&saved));
+    }
 
     /// Block writes of an event's handlers: `WRONG_OWNER` in a read-only view; applied at once
     /// and counted on the level ([`Level::plugin_writes`]) where the hook site lends its level.
@@ -998,7 +1046,7 @@ mod tests {
                 f64::from(at.y) + 3.0,
                 f64::from(at.z) + 3.0,
             );
-            soulshale_game::block::plate::count_entities(&level, &around, false)
+            soulshale_game::block::count_entities(&level, &around, false)
         };
         let skip = set_mode::UPDATE | set_mode::SKIP_BLOCK_ENTITY_DROPS;
         assert_eq!(dropped(soulshale_base::BlockPos::new(2, -59, 2), skip), 0);

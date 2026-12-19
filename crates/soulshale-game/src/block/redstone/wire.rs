@@ -2,12 +2,16 @@
 
 use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction};
+use soulshale_block::{self as shared, HORIZONTAL, PosExt, StateExt, wire_side_property};
+use soulshale_data::block::values::RedstoneSide;
 use soulshale_data::block::{BlockState, flags, ids};
-use soulshale_worldgen::behaviour::{self as shared, HORIZONTAL, PosExt, StateExt};
 
 use crate::block::{Interaction, UseContext, drops};
-use crate::level::signal::{DIRECTIONS, wire_power, with_power};
-use crate::level::{Level, update};
+use crate::signal::DIRECTIONS;
+use crate::signal::wire_power;
+use crate::signal::with_power;
+use crate::state::level::Level;
+use crate::update;
 
 /// `Direction.Plane.VERTICAL`.
 pub(super) const VERTICAL: [Direction; 2] = [Direction::Up, Direction::Down];
@@ -127,10 +131,14 @@ pub(super) fn use_without_item(
     }
     let cross = is_cross(state);
     if cross || is_dot(state) {
-        let side = if cross { "none" } else { "side" };
+        let side = if cross {
+            RedstoneSide::None
+        } else {
+            RedstoneSide::Side
+        };
         let mut new = ids::REDSTONE_WIRE.default_state();
         for direction in HORIZONTAL {
-            new = new.set(side_name(direction), side);
+            new = new.set(wire_side_property(direction), side);
         }
         new = with_power(new, wire_power(state));
         new = shared::wire_connection_state(level, new, pos);
@@ -455,18 +463,6 @@ fn hash_set_order(positions: [BlockPos; 7]) -> [BlockPos; 7] {
         next[b] += 1;
     }
     order
-}
-
-/// The wire side property of a horizontal direction.
-pub(super) fn side_name(direction: Direction) -> &'static str {
-    match direction {
-        Direction::North => "north",
-        Direction::South => "south",
-        Direction::West => "west",
-        Direction::East => "east",
-        Direction::Up => "up",
-        Direction::Down => "down",
-    }
 }
 
 /// `state.getValue(PROPERTY_BY_DIRECTION.get(direction)).isConnected()`.

@@ -9,6 +9,9 @@
 
 use std::sync::Arc;
 
+use crate::syntax::{
+    CommandId, CompareOp, DataKind, ExecuteCondition, ExecuteOp, NumType, Relation, StoreTarget,
+};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_command::error::CommandError;
 use soulshale_command::nbt_path::NbtPath;
@@ -16,12 +19,11 @@ use soulshale_command::values::Anchor;
 use soulshale_command::{Arg as ErrArg, Args, GameValue, HeightmapKind, ResourceOrTag};
 use soulshale_data::block::BlockState;
 use soulshale_data::entity::{EntityTypeId, ids};
-use soulshale_game::commands::{
-    CommandId, CompareOp, DataKind, ExecuteCondition, ExecuteOp, NumType, Relation, StoreTarget,
-};
+use soulshale_data::registry::qualify;
+use soulshale_game::level::Level;
 use soulshale_nbt::Tag;
 use soulshale_protocol::text::{Arg, Component};
-use soulshale_world::entity::NewEntity;
+use soulshale_world::entity::{EntityId, NewEntity};
 
 use super::Env;
 use super::data::{self, DataTarget};
@@ -251,7 +253,7 @@ pub fn block_matches(
         && pred
             .properties
             .iter()
-            .all(|(k, v)| state.value(k) == Some(v.as_str()))
+            .all(|(k, v)| state.value_by_name(k) == Some(v.as_str()))
         && pred.nbt.as_ref().is_none_or(|nbt| {
             env.level.block_entity_nbt(pos).is_some_and(|actual| {
                 super::nbt_ops::matches(&Tag::Compound(nbt.clone()), &Tag::Compound(actual))
@@ -444,7 +446,7 @@ fn on_relation(relation: Relation, source: &CommandSource, env: &Env<'_>) -> Vec
             .entities
             .mob(own)
             .and_then(|m| m.target)
-            .or_else(|| soulshale_game::decoration::display::target(&level.entities, own))
+            .or_else(|| soulshale_game::decoration::display_target(&level.entities, own))
             .into_iter()
             .collect(),
         // `LivingEntity.getLastAttacker`.
@@ -457,7 +459,7 @@ fn on_relation(relation: Relation, source: &CommandSource, env: &Env<'_>) -> Vec
                         .and_then(|p| p.survival.last_hurt_by_mob)
                         .map(|(id, _)| id)
                 })
-                .or_else(|| soulshale_game::decoration::display::last_attacker(ents, own))
+                .or_else(|| soulshale_game::decoration::last_attacker(ents, own))
                 .into_iter()
                 .collect()
         }
@@ -593,7 +595,7 @@ pub fn summon_for(
     finalize: bool,
     reason: u32,
 ) -> Result<Target, CommandError> {
-    let target = summon_one(env, source, id, pos, nbt, finalize, reason)?;
+    let target = summon_one(env, source, id, pos, nbt, finalize, reason, None)?;
     super::data::join_team(env.global, target.uuid, nbt);
     // `EntityType.loadEntityRecursive`: the `Passengers` (each with its own `Passengers`)
     // are made at the same position and ride the entity (`startRiding(vehicle, true)`); one
@@ -607,11 +609,7 @@ pub fn summon_for(
             let Some(Tag::String(kind)) = tag.get("id") else {
                 continue;
             };
-            let kind = if kind.contains(':') {
-                kind.clone()
-            } else {
-                format!("minecraft:{kind}")
-            };
+            let kind = qualify(kind);
             let Ok(rider) = summon_for(env, source, &kind, pos, tag, false, reason) else {
                 continue;
             };
@@ -628,7 +626,66 @@ pub fn summon_for(
     Ok(target)
 }
 
+/// Spawn a single item or armor stand during a player action. The action lends only
+/// its level, so passengers and scoreboard membership cannot be applied here.
+pub fn summon_in_level(
+    level: &mut Level,
+    kind: EntityTypeId,
+    pos: Vec3,
+    nbt: &soulshale_nbt::Compound,
+) -> Option<u128> {
+    if !super::exec::in_spawnable_bounds(pos)
+        || nbt.get("Passengers").is_some()
+        || nbt.get("Team").is_some()
+    {
+        return None;
+    }
+    let given = nbt.get_uuid("UUID");
+    let id = match kind {
+        ids::ITEM => {
+            let (uuid, seed) = level.new_uuid_and_seed();
+            let uuid = given.unwrap_or(uuid);
+            if select::find_uuid(&level.entities, uuid).is_some() {
+                return None;
+            }
+            load_plain(level, kind, uuid, pos, nbt, Some(seed)).ok()?
+        }
+        ids::ARMOR_STAND => load_decor(level, kind, given, pos, nbt).ok()?,
+        _ => return None,
+    };
+    let reason = soulshale_abi::events::spawn_reason::PLUGIN;
+    plugin_data(&mut level.entities, id, reason, nbt);
+    if !level.spawned(id, reason, 0) {
+        return None;
+    }
+    Some(level.entities.store.get(id)?.uuid())
+}
+
+/// Insert one finalized plugin mob with its additional spawn data.
+pub fn spawn_prepared(
+    env: &mut Env<'_>,
+    source: &CommandSource,
+    mob: soulshale_game::mob::PreparedMob,
+    pos: Vec3,
+    nbt: &soulshale_nbt::Compound,
+) -> Result<Target, CommandError> {
+    let kind = mob.data.kind.type_id().name();
+    let target = summon_one(
+        env,
+        source,
+        kind,
+        pos,
+        nbt,
+        true,
+        soulshale_abi::events::spawn_reason::PLUGIN,
+        Some(mob),
+    )?;
+    super::data::join_team(env.global, target.uuid, nbt);
+    Ok(target)
+}
+
 /// [`summon_for`] of one entity, without its passengers.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 fn summon_one(
     env: &mut Env<'_>,
     source: &CommandSource,
@@ -637,22 +694,19 @@ fn summon_one(
     nbt: &soulshale_nbt::Compound,
     finalize: bool,
     reason: u32,
+    prepared: Option<soulshale_game::mob::PreparedMob>,
 ) -> Result<Target, CommandError> {
     let failed = || CommandError::new("commands.summon.failed", vec![]);
     let duplicate = || CommandError::new("commands.summon.failed.uuid", vec![]);
     let kind = EntityTypeId::by_name(id)
         .filter(|k| k.info().summonable)
         .ok_or_else(|| CommandError::new("entity.not_summonable", vec![ErrArg::from(id)]))?;
-    let block = BlockPos::new(floor(pos.x), floor(pos.y), floor(pos.z));
-    let in_bounds = (-30_000_000..30_000_000).contains(&block.x)
-        && (-30_000_000..30_000_000).contains(&block.z)
-        && (-20_000_000..20_000_000).contains(&block.y);
-    if !in_bounds {
+    if !super::exec::in_spawnable_bounds(pos) {
         return Err(CommandError::new("commands.summon.invalidPosition", vec![]));
     }
     let path = id.strip_prefix("minecraft:").unwrap_or(id);
-    if env.global.world.level.difficulty() == soulshale_game::survival::rules::Difficulty::Peaceful
-        && !soulshale_game::mob::spawn::allowed_in_peaceful(path)
+    if env.global.world.level.difficulty() == soulshale_game::survival::Difficulty::Peaceful
+        && !soulshale_game::mob::allowed_in_peaceful(path)
     {
         return Err(CommandError::new("commands.summon.failed.peaceful", vec![]));
     }
@@ -663,51 +717,50 @@ fn summon_one(
     // Decorations, armor stands, mannequins and mobs take their seed when their data is
     // created.
     let decor = soulshale_game::decoration::is_decor_kind(kind)
-        || soulshale_game::mob::kinds::Kind::by_name(id)
+        || soulshale_game::mob::Kind::by_name(id)
             .is_some_and(|k| k.family() == soulshale_game::mob::Family::Decor);
-    let own_seed = decor || soulshale_game::mob::kinds::Kind::by_name(id).is_some();
+    let own_seed = decor || soulshale_game::mob::Kind::by_name(id).is_some();
     // The seed a fresh UUID's new entity took (its own random).
     let mut fresh_seed = None;
     let mut fresh_uuid = || {
         if own_seed {
-            soulshale_game::mob::new_uuid()
+            soulshale_game::seeds::new_uuid(&env.level.seeds)
         } else {
             let (uuid, seed) = env.level.new_uuid_and_seed();
             fresh_seed = Some(seed);
             uuid
         }
     };
-    let uuid = match nbt.get("UUID") {
-        Some(Tag::IntArray(ints)) => match ints.as_slice() {
-            [a, b, c, d] => {
-                // The entity's constructor still creates its random (and a UUID from it)
-                // before the NBT replaces the UUID.
-                if !own_seed {
-                    let _ = fresh_uuid();
-                }
-                [*a, *b, *c, *d]
-                    .iter()
-                    .fold(0u128, |acc, v| (acc << 32) | u128::from(v.cast_unsigned()))
+    let uuid = match nbt.get_uuid("UUID") {
+        Some(uuid) => {
+            // The entity's constructor still creates its random (and a UUID from it)
+            // before the NBT replaces the UUID.
+            if !own_seed {
+                let _ = fresh_uuid();
             }
-            _ => fresh_uuid(),
-        },
-        _ => fresh_uuid(),
+            uuid
+        }
+        None => fresh_uuid(),
     };
     if select::find_uuid(&env.level.entities, uuid).is_some() {
         return Err(duplicate());
     }
-    if let Some(mob) = soulshale_game::mob::kinds::Kind::by_name(id)
+    if let Some(mob) = soulshale_game::mob::Kind::by_name(id)
         .filter(|k| k.family() != soulshale_game::mob::Family::Decor)
     {
         // Mobs with behaviour: `finalizeSpawn` with the command reason.
         let table = env.global.systems.game.mob_spawns.get().map(Arc::as_ref);
         let difficulty = env.global.world.level.difficulty();
-        let given_uuid = matches!(nbt.get("UUID"), Some(Tag::IntArray(i)) if i.len() == 4);
+        let given_uuid = nbt.get_uuid("UUID").is_some();
         // `EntityType.loadEntityRecursive` before `addFreshEntity`: the spawn event and the
         // pairing see the given data.
         let mut applied = Ok(());
         let load = |level: &mut soulshale_game::level::Level, id| {
+            let data = level.game_data_arc().cloned();
+            plugin_data(&mut level.entities, id, reason, nbt);
             applied = load_summoned(
+                &level.seeds,
+                data.as_deref(),
                 &mut level.entities,
                 id,
                 given_uuid.then_some(uuid),
@@ -716,9 +769,12 @@ fn summon_one(
             );
         };
         // The constructor's seed is the one the fresh UUID's entity took.
-        let id = soulshale_game::mob::spawn::summon_seeded(
-            env.level, table, mob, pos, difficulty, reason, finalize, fresh_seed, load,
-        );
+        let prepared = prepared.unwrap_or_else(|| {
+            soulshale_game::mob::prepare_mob(
+                env.level, table, mob, pos, difficulty, finalize, fresh_seed,
+            )
+        });
+        let id = prepared.spawn(env.level, pos, reason, load);
         if !env.level.entities.store.contains(id) {
             // A plugin cancelled the spawn.
             return cancelled(made(env, kind, uuid), reason);
@@ -726,11 +782,12 @@ fn summon_one(
         applied?;
         return select::local(&env.level.entities, env.world, id).ok_or_else(failed);
     }
-    if soulshale_game::mob::kinds::Kind::by_name(id)
+    if soulshale_game::mob::Kind::by_name(id)
         .is_some_and(|k| k.family() == soulshale_game::mob::Family::Decor)
     {
-        let given_uuid = matches!(nbt.get("UUID"), Some(Tag::IntArray(i)) if i.len() == 4);
-        return summon_decor(env, kind, given_uuid.then_some(uuid), pos, nbt, reason);
+        let given_uuid = nbt.get_uuid("UUID").is_some();
+        let id = load_decor(env.level, kind, given_uuid.then_some(uuid), pos, nbt)?;
+        return spawned(env, id, reason, nbt);
     }
     if kind == ids::LIGHTNING_BOLT {
         if !soulshale_game::lightning::may_strike(
@@ -742,7 +799,7 @@ fn summon_one(
             return cancelled(made(env, kind, uuid), reason);
         }
         let id = soulshale_game::lightning::spawn(env.level, pos, false);
-        return spawned(env, id, reason);
+        return spawned(env, id, reason, nbt);
     }
     if kind == ids::LEASH_KNOT {
         // `snapTo` after the load (`LeashFenceKnotEntity.setPos`): on the block that holds the
@@ -750,8 +807,8 @@ fn summon_one(
         let block = soulshale_base::BlockPos::containing(pos.x, pos.y, pos.z);
         let network_ids = Arc::clone(env.level.network_ids_arc());
         let entities = &mut env.level.entities;
-        let id = soulshale_game::mob::tame::new_knot(entities, &network_ids, block, uuid);
-        return spawned(env, id, reason);
+        let id = soulshale_game::mob::new_knot(entities, &network_ids, block, uuid);
+        return spawned(env, id, reason, nbt);
     }
     if kind != ids::ITEM
         && kind != ids::FALLING_BLOCK
@@ -760,13 +817,16 @@ fn summon_one(
     {
         return summon_with_data(env, kind, uuid, pos, nbt, fresh_seed, reason);
     }
-    summon_plain(env, kind, uuid, pos, nbt, fresh_seed, reason)
+    let id = load_plain(env.level, kind, uuid, pos, nbt, fresh_seed)?;
+    spawned(env, id, reason, nbt)
 }
 
 /// `Entity.load` of the data given to `/summon` on a mob just made (with `finalizeSpawn`
 /// when `finalize`): its `UUID` (`uuid`) replaces the constructor's, the given tags go on top
 /// of what the mob has (like `data merge`).
 fn load_summoned(
+    seeds: &soulshale_game::seeds::Seeds,
+    game_data: Option<&soulshale_gamedata::GameData>,
     entities: &mut soulshale_game::entities::Entities,
     id: soulshale_world::entity::EntityId,
     uuid: Option<u128>,
@@ -776,7 +836,7 @@ fn load_summoned(
     if let Some(uuid) = uuid {
         entities.store.set_uuid(id, uuid);
     }
-    let mut loaded = data::entity_nbt(entities, id).unwrap_or_default();
+    let mut loaded = data::entity_nbt(game_data, entities, id).unwrap_or_default();
     // Without `Health` the mob has its full health.
     if !finalize {
         loaded.remove("Health");
@@ -793,19 +853,18 @@ fn load_summoned(
     loaded.remove("BatFlags");
     super::data_cmd::merge_compound(&mut loaded, nbt);
     loaded.remove("Pos");
-    data::apply_entity_nbt(entities, id, &loaded)
+    data::apply_entity_nbt(seeds, game_data, entities, id, &loaded)
 }
 
 /// [`summon_one`] of an armor stand or mannequin; `uuid` is the given one, else the entity
 /// draws its own.
-fn summon_decor(
-    env: &mut Env<'_>,
+fn load_decor(
+    level: &mut Level,
     kind: EntityTypeId,
     uuid: Option<u128>,
     pos: Vec3,
     nbt: &soulshale_nbt::Compound,
-    reason: u32,
-) -> Result<Target, CommandError> {
+) -> Result<EntityId, CommandError> {
     let failed = || CommandError::new("commands.summon.failed", vec![]);
     // Armor stands and mannequins are no `Mob`: loaded without `finalizeSpawn`.
     let mut full = nbt.clone();
@@ -820,13 +879,16 @@ fn summon_decor(
     );
     // The constructor takes the entity's seed, then its UUID from it (`createInsecureUUID`);
     // the load replaces a given one.
-    let seed = soulshale_game::mob::new_entity_seed();
-    let uuid = uuid.unwrap_or_else(soulshale_game::mob::new_uuid);
-    full.insert("UUID", soulshale_game::mob::nbt::uuid_tag(uuid));
-    let loaded = soulshale_game::mob::nbt::load_mob(&full, seed).ok_or_else(failed)?;
-    let network_ids = Arc::clone(env.level.network_ids_arc());
+    let seed = soulshale_game::seeds::new_entity_seed(&level.seeds);
+    let uuid = uuid.unwrap_or_else(|| level.seeds.uuid());
+    if select::find_uuid(&level.entities, uuid).is_some() {
+        return Err(CommandError::new("commands.summon.failed.uuid", vec![]));
+    }
+    full.insert("UUID", Tag::uuid(uuid));
+    let loaded = soulshale_game::mob::load_mob(&full, seed).ok_or_else(failed)?;
+    let network_ids = Arc::clone(level.network_ids_arc());
     let id = soulshale_game::mob::spawn(
-        &mut env.level.entities,
+        &mut level.entities,
         &network_ids,
         loaded.uuid,
         loaded.pos,
@@ -841,12 +903,12 @@ fn summon_decor(
         }
         _ => Vec::new(),
     };
-    if let Some(mut e) = env.level.entities.store.get_mut(id) {
+    if let Some(mut e) = level.entities.store.get_mut(id) {
         e.set_velocity(loaded.velocity);
     }
-    env.level.entities.set_tags(id, tags);
-    soulshale_game::mob::entity_nbt::load_base(&mut env.level.entities, id, &full, true);
-    spawned(env, id, reason)
+    level.entities.set_tags(id, tags);
+    soulshale_game::mob::load_base(&mut level.entities, id, &full, true);
+    Ok(id)
 }
 
 /// [`summon_one`] of the other kinds with data of their own.
@@ -872,9 +934,11 @@ fn summon_with_data(
             Tag::Double(pos.z),
         ]),
     );
-    full.insert("UUID", soulshale_game::mob::nbt::uuid_tag(uuid));
-    // An arrow's own random starts from the seed its constructor took.
-    let seed = fresh_seed.filter(|_| soulshale_game::mob::projectile::is_arrow_kind(kind));
+    full.insert("UUID", Tag::uuid(uuid));
+    // A projectile's own random starts from the seed its constructor took.
+    let seed = fresh_seed.filter(|_| {
+        soulshale_game::mob::is_arrow_kind(kind) || soulshale_game::mob::is_missile_kind(kind)
+    });
     if !env.level.load_entity_seeded(full, seed) {
         return Err(failed());
     }
@@ -887,20 +951,21 @@ fn summon_with_data(
     if let (Some(seed), Some(orb)) = (fresh_seed, entities.experience_orb_mut(id)) {
         orb.random_state = soulshale_base::random::LegacyRandom::new(seed).state();
     }
-    spawned(env, id, reason)
+    spawned(env, id, reason, nbt)
 }
 
 /// [`summon_one`] of items, falling blocks, TNT and the kinds without data.
-fn summon_plain(
-    env: &mut Env<'_>,
+fn load_plain(
+    level: &mut Level,
     kind: EntityTypeId,
     uuid: u128,
     pos: Vec3,
     nbt: &soulshale_nbt::Compound,
     fresh_seed: Option<i64>,
-    reason: u32,
-) -> Result<Target, CommandError> {
+) -> Result<EntityId, CommandError> {
     use soulshale_game::entities::{FallingBlockData, PrimedTntData};
+    let level_data = level.game_data_arc().cloned();
+    let seeds = level.seeds.clone();
     let duplicate = || CommandError::new("commands.summon.failed.uuid", vec![]);
     let short = |key: &str, default: i32| {
         nbt.get(key)
@@ -911,13 +976,13 @@ fn summon_plain(
     // `BlockState.CODEC`: a block id or `{id, properties}` (`{Name, Properties}` too).
     let block_state = |key: &str, default: BlockState| {
         nbt.get(key)
-            .and_then(soulshale_game::level::block_entity::read_state_codec)
+            .and_then(soulshale_game::level::read_state_codec)
             .unwrap_or(default)
     };
     // The level's allocator (the server's shared one).
-    let network_id = env.level.network_ids_arc().next();
+    let network_id = level.network_ids_arc().next();
     let new = NewEntity::new(kind, network_id, uuid, pos);
-    let entities = &mut env.level.entities;
+    let entities = &mut level.entities;
     let id = if kind == ids::ITEM {
         let stack = match nbt.get("Item") {
             Some(Tag::Compound(c)) => soulshale_game::inventory::stack_from_nbt(c),
@@ -938,7 +1003,7 @@ fn summon_plain(
             short("PickupDelay", 0),
             None,
             soulshale_game::item_entity::loaded_random(
-                fresh_seed.unwrap_or_else(soulshale_game::mob::new_entity_seed),
+                fresh_seed.unwrap_or_else(|| seeds.entity_seed()),
             ),
         );
         data.age = short("Age", 0);
@@ -951,32 +1016,26 @@ fn summon_plain(
                 "BlockState",
                 soulshale_data::block::ids::SAND.default_state(),
             ),
-            nbt.get("DropItem")
-                .and_then(Tag::as_i64)
-                .is_none_or(|v| v != 0),
+            nbt.get_bool_or("DropItem", true),
             BlockPos::new(0, 0, 0),
             // The seed the fresh UUID's entity took: one draw of the seed stream per entity.
-            fresh_seed.unwrap_or_else(soulshale_game::mob::new_entity_seed),
+            fresh_seed.unwrap_or_else(|| seeds.entity_seed()),
         );
         data.time = nbt
             .get("Time")
             .and_then(Tag::as_i64)
             .and_then(|v| i32::try_from(v).ok())
             .unwrap_or(0);
-        data.hurt_entities = nbt.get("HurtEntities").and_then(Tag::as_i64).map_or_else(
-            || soulshale_game::block::falling::is_anvil(data.state.block()),
-            |v| v != 0,
-        );
+        data.hurt_entities = nbt.get_bool("HurtEntities").unwrap_or_else(|| {
+            soulshale_game::block::is_anvil(level_data.as_deref(), data.state.block())
+        });
         if let Some(Tag::Float(v)) = nbt.get("FallHurtAmount") {
             data.fall_hurt_amount = *v;
         }
         if let Some(v) = nbt.get("FallHurtMax").and_then(Tag::as_i64) {
             data.fall_hurt_max = i32::try_from(v).unwrap_or(40);
         }
-        data.cancel_drop = nbt
-            .get("CancelDrop")
-            .and_then(Tag::as_i64)
-            .is_some_and(|v| v != 0);
+        data.cancel_drop = nbt.get_bool_or("CancelDrop", false);
         if let Some(Tag::Compound(c)) = nbt.get("TileEntityData") {
             data.block_data = Some(Box::new(c.clone()));
         }
@@ -1010,8 +1069,25 @@ fn summon_plain(
     // `snapTo(pos)` after loading: the position is the command's, the rest the NBT's.
     let mut loaded = nbt.clone();
     loaded.remove("Pos");
-    data::apply_entity_nbt(entities, id, &loaded)?;
-    spawned(env, id, reason)
+    data::apply_entity_nbt(&seeds, level_data.as_deref(), entities, id, &loaded)?;
+    Ok(id)
+}
+
+fn plugin_data(
+    entities: &mut soulshale_game::entities::Entities,
+    id: soulshale_world::entity::EntityId,
+    reason: u32,
+    nbt: &soulshale_nbt::Compound,
+) {
+    if reason != soulshale_abi::events::spawn_reason::PLUGIN {
+        return;
+    }
+    if !nbt.get_bool_or("Bukkit.persist", true) {
+        entities.change_paper(id, |state| state.saved = false);
+    }
+    if let Some(Tag::Compound(data)) = nbt.get(soulshale_game::entities::PERSISTENT_DATA) {
+        entities.set_persistent_data(id, Some(data.clone()));
+    }
 }
 
 /// The spawn event of a summoned entity (`tryAddFreshEntityWithPassengers`) and the entity.
@@ -1019,7 +1095,9 @@ fn spawned(
     env: &mut Env<'_>,
     id: soulshale_world::entity::EntityId,
     reason: u32,
+    nbt: &soulshale_nbt::Compound,
 ) -> Result<Target, CommandError> {
+    plugin_data(&mut env.level.entities, id, reason, nbt);
     let failed = || CommandError::new("commands.summon.failed", vec![]);
     let made = select::local(&env.level.entities, env.world, id).ok_or_else(failed)?;
     if env.level.spawned(id, reason, 0) {
@@ -1059,7 +1137,7 @@ fn made(env: &Env<'_>, kind: EntityTypeId, uuid: u128) -> Target {
 
 /// A condition's count: 1/0 for the boolean conditions, the number of matches for `entity`,
 /// `data`, `blocks` and `items` (`CommandPredicate`, `CommandNumericPredicate`).
-fn test(
+pub(super) fn test(
     condition: ExecuteCondition,
     args: &Args,
     source: &CommandSource,
@@ -1149,9 +1227,7 @@ fn test(
             i32::from(value.is_some_and(|v| range.matches(v)))
         }
         ExecuteCondition::Blocks(masked) => regions(args, source, env, masked)?.unwrap_or(0),
-        ExecuteCondition::Entity => {
-            count(select::optional(env, source, selector(args, "entities")?)?.len())
-        }
+        ExecuteCondition::Entity => count(select::count(env, source, selector(args, "entities")?)?),
         // `checkCustomPredicate` with the level's random.
         ExecuteCondition::Predicate => {
             let predicate = super::loot_cmd::resource_or_inline(args, "predicate")?;
@@ -1165,6 +1241,7 @@ fn test(
             let entities = std::mem::take(&mut level.entities);
             let mut random = level.lend_random();
             let result = super::loot_cmd::test_predicate(
+                level.game_data(),
                 &entities,
                 Some(&*level),
                 env.global,
@@ -1208,7 +1285,7 @@ fn test(
             let accepted = super::items::accepted_items_of(args, "item_predicate", env)?;
             stacks
                 .iter()
-                .filter(|s| accepted.matches(s))
+                .filter(|s| accepted.matches(env.level.game_data(), s))
                 .map(|s| s.count)
                 .sum()
         }

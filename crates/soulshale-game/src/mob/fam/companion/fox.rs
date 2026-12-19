@@ -11,20 +11,21 @@
 
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
+use soulshale_data::block::property::{AGE, BERRIES};
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::{G, Goal as FamGoal, MeleeKind, SpawnContext, common, fam, st, st_mut};
+use crate::entity_data::DataWriter;
 use crate::item::{EquipmentSlot, ItemStack};
-use crate::level::Level;
 use crate::mob::common::{CommonGoal, MoveToBlock, TargetFilter};
 use crate::mob::equipment;
 use crate::mob::fam::{GroupData, Hurt, SpawnReason};
 use crate::mob::goals::{Goal as BaseGoal, TargetState, flag, reduced};
 use crate::mob::kinds::Kind;
 use crate::mob::{MobData, Tick, nav};
-use crate::player::encode::DataWriter;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::Level;
 
 const SITTING: u8 = 1;
 const CROUCHING: u8 = 4;
@@ -34,48 +35,7 @@ const SLEEPING: u8 = 32;
 const FACEPLANTED: u8 = 64;
 const DEFENDING: u8 = 128;
 
-/// The fox goals.
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    /// `FoxFloatGoal` (clears the states).
-    Float,
-    /// `FaceplantGoal`.
-    Faceplant { countdown: i32 },
-    /// `FoxPanicGoal` (not while defending).
-    Panic { pos: Vec3 },
-    /// `AvoidEntityGoal` while not defending.
-    Avoid(CommonGoal),
-    /// `StalkPreyGoal`.
-    StalkPrey,
-    /// `FoxPounceGoal`.
-    Pounce,
-    /// `SeekShelterGoal`.
-    SeekShelter { interval: i32, wanted: Vec3 },
-    /// `FoxMeleeAttackGoal` guard (the melee itself is the shared goal).
-    Sleep { countdown: i32 },
-    /// `FoxStrollThroughVillageGoal`: the reduced interval and the wanted village spot.
-    StrollThroughVillage {
-        interval: i32,
-        wanted: Option<BlockPos>,
-    },
-    /// `FoxEatBerriesGoal`.
-    EatBerries { base: MoveToBlock, waited: i32 },
-    /// `FoxSearchForItemsGoal`.
-    SearchForItems,
-    /// `PerchAndSearchGoal`.
-    PerchAndSearch {
-        rel_x: f64,
-        rel_z: f64,
-        look_time: i32,
-        looks_remaining: i32,
-    },
-    /// `DefendTrustedTargetGoal`.
-    DefendTrusted {
-        state: TargetState,
-        timestamp: i32,
-        found: Option<EntityId>,
-    },
-}
+pub use crate::state::mob::fam::companion::fox::Goal;
 
 pub fn flags(g: &Goal) -> u8 {
     #[allow(
@@ -145,7 +105,7 @@ pub fn is_defending(m: &MobData) -> bool {
 }
 
 /// `clearStates` of the fox `id` (`FoxBreedGoal.start` clears both parents).
-pub fn clear_states_of(ents: &mut crate::entities::Entities, id: EntityId) {
+pub fn clear_states_of(ents: &mut crate::state::Entities, id: EntityId) {
     let Some(m) = ents.mob_mut(id).filter(|m| m.kind == crate::mob::Kind::Fox) else {
         return;
     };
@@ -427,7 +387,7 @@ pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
         variant
     };
     if ctx.group_index >= 2 {
-        m.age = -24000;
+        m.age = crate::mob::age_lock::baby_start_age(m.kind);
         m.baby = true;
     }
     set_target_goals(m);
@@ -555,7 +515,7 @@ pub fn custom_server_ai_step(t: &mut Tick<'_, '_>) {
 
 /// `Fox.doHurtTarget` with the bite sound of its melee goal.
 pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
-    let r = crate::mob::combat::base_mob_attack(t, target);
+    let r = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
     crate::mob::kinds::play_sound(t, "minecraft:entity.fox.bite", 1.0, 1.0);
     Some(r)
 }
@@ -622,12 +582,7 @@ pub fn encode(w: &mut DataWriter<'_>, m: &MobData) {
 /// `Fox.addAdditionalSaveData`.
 pub fn save(m: &MobData, out: &mut Compound) {
     let s = st(m);
-    let list: Vec<Tag> = s
-        .trusted
-        .iter()
-        .flatten()
-        .map(|&u| Tag::IntArray(super::uuid_ints(u)))
-        .collect();
+    let list: Vec<Tag> = s.trusted.iter().flatten().map(|&u| Tag::uuid(u)).collect();
     out.insert("Trusted", List(list));
     out.insert("Sleeping", flag_of(m, SLEEPING));
     out.insert("Type", if m.variant == 1 { "snow" } else { "red" });
@@ -641,13 +596,9 @@ pub fn load(m: &mut MobData, tag: &Compound) {
     if let Some(Tag::List(l)) = tag.get("Trusted") {
         let mut i = 0;
         for t in &l.0 {
-            if let Tag::IntArray(v) = t
-                && v.len() == 4
+            if let Some(u) = t.as_uuid()
                 && i < 2
             {
-                let u = v
-                    .iter()
-                    .fold(0u128, |acc, &x| (acc << 32) | u128::from(x as u32));
                 trusted[i] = Some(u);
                 i += 1;
             }
@@ -655,13 +606,13 @@ pub fn load(m: &mut MobData, tag: &Compound) {
     }
     m.variant = i32::from(super::string(tag, "Type") == Some("snow"));
     let mut flags = 0;
-    if super::boolean(tag, "Sleeping") {
+    if tag.get_bool_or("Sleeping", false) {
         flags |= SLEEPING;
     }
-    if super::boolean(tag, "Sitting") {
+    if tag.get_bool_or("Sitting", false) {
         flags |= SITTING;
     }
-    if super::boolean(tag, "Crouching") {
+    if tag.get_bool_or("Crouching", false) {
         flags |= CROUCHING;
     }
     let s = st_mut(m);
@@ -815,13 +766,8 @@ fn hide_pos(t: &mut Tick<'_, '_>) -> Option<Vec3> {
 fn berry_target(t: &Tick<'_, '_>, pos: BlockPos) -> bool {
     let state = t.level.block(pos);
     match state.block().name() {
-        "minecraft:sweet_berry_bush" => state
-            .value("age")
-            .and_then(|a| a.parse::<i32>().ok())
-            .is_some_and(|a| a >= 2),
-        "minecraft:cave_vines" | "minecraft:cave_vines_plant" => {
-            state.value("berries") == Some("true")
-        }
+        "minecraft:sweet_berry_bush" => state.get(AGE).is_some_and(|a| a >= 2),
+        "minecraft:cave_vines" | "minecraft:cave_vines_plant" => state.get(BERRIES) == Some(true),
         _ => false,
     }
 }
@@ -854,7 +800,9 @@ fn can_fox_move(t: &Tick<'_, '_>) -> bool {
 /// `StrollThroughVillageGoal.canUse`: at night, now and then, a land spot nearer to the village
 /// centre of a village within 6 sections.
 fn stroll_through_village(t: &mut Tick<'_, '_>, interval: i32) -> Option<BlockPos> {
-    if crate::mob::has_controlling_passenger(t.ents, t.id) || t.cx.env.is_bright_outside() {
+    if crate::mob::has_controlling_passenger(t.level.game_data(), t.ents, t.id)
+        || t.cx.env.is_bright_outside()
+    {
         return None;
     }
     if t.mob().random.next_int_bounded(interval) != 0 {
@@ -941,11 +889,7 @@ pub fn can_use(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             let panics = t
                 .mob_ref()
                 .last_damage_source(t.game_time())
-                .is_some_and(|k| {
-                    t.env
-                        .types
-                        .is(k, crate::survival::damage::tag::PANIC_CAUSES)
-                });
+                .is_some_and(|k| t.env.types.is(k, crate::state::damage::tag::PANIC_CAUSES));
             if !panics {
                 return false;
             }
@@ -1321,7 +1265,7 @@ pub fn tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
             if let (Some(id), Some(o)) = (target, o)
                 && (o.pos.distance_to_sqr(t.pos()).sqrt() as f32) <= 2.0
             {
-                crate::mob::combat::base_mob_attack(t, id);
+                crate::mob::combat::base_mob_attack(t.level.game_data(), t, id);
             } else if t.core().rot().x_rot > 0.0
                 && t.on_ground()
                 && t.velocity().y != 0.0
@@ -1385,7 +1329,7 @@ fn eat_berries(t: &mut Tick<'_, '_>, pos: BlockPos) {
     let state = t.level.block(pos);
     match state.block().name() {
         "minecraft:sweet_berry_bush" => {
-            let age: i32 = state.value("age").and_then(|a| a.parse().ok()).unwrap_or(0);
+            let age: i32 = state.get(AGE).unwrap_or(0);
             let mut count = 1 + t.mob().random.next_int_bounded(2) + i32::from(age == 3);
             if t.mob_ref()
                 .equipment
@@ -1409,7 +1353,7 @@ fn eat_berries(t: &mut Tick<'_, '_>, pos: BlockPos) {
                 1.0,
                 1.0,
             );
-            if let Some(s) = state.with("age", "1") {
+            if let Some(s) = state.with(AGE, 1) {
                 t.cx.actions
                     .push(crate::mob::WorldAction::SetBlock(pos, s, 2));
             }
@@ -1419,7 +1363,7 @@ fn eat_berries(t: &mut Tick<'_, '_>, pos: BlockPos) {
             let berries = equipment::stack("minecraft:glow_berries");
             crate::mob::equipment::spawn_at_location(t, berries, 0.0);
             crate::mob::kinds::play_sound(t, "minecraft:block.cave_vines.pick_berries", 1.0, 1.0);
-            if let Some(s) = state.with("berries", "false") {
+            if let Some(s) = state.with(BERRIES, false) {
                 t.cx.actions
                     .push(crate::mob::WorldAction::SetBlock(pos, s, 2));
             }

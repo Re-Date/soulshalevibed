@@ -16,21 +16,12 @@ use soulshale_nbt::Compound;
 use soulshale_world::entity::EntityId;
 
 use super::{Kind, MobContext, MobData, Tick};
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
-/// The kind specific state of a boss (`None` for other mobs).
-#[derive(Clone, Debug, Default)]
-pub enum Ext {
-    #[default]
-    None,
-    Guardian(Box<guardian::State>),
-    Wither(Box<wither::State>),
-    Dragon(Box<dragon::State>),
-    Warden(Box<warden::State>),
-}
+pub use crate::state::mob::boss::Ext;
 
 /// The fresh state of `kind`.
 pub fn new_ext(kind: Kind) -> Ext {
@@ -99,14 +90,6 @@ impl Ext {
             _ => None,
         }
     }
-}
-
-/// Whether `kind` is one of this module's kinds.
-pub fn is_boss_kind(kind: Kind) -> bool {
-    matches!(
-        kind,
-        Kind::Guardian | Kind::ElderGuardian | Kind::Wither | Kind::EnderDragon | Kind::Warden
-    )
 }
 
 /// `registerGoals`.
@@ -339,6 +322,10 @@ pub fn load(m: &mut MobData, tag: &Compound) {
 }
 
 /// Entity data helpers for the kinds' synched values (`EntityDataSerializers` ids of 26.3).
+#[allow(
+    dead_code,
+    reason = "the complete serializer id table and its writers, also those no kind uses yet"
+)]
 pub mod data {
     use soulshale_protocol::codec::write_varint;
 
@@ -351,14 +338,7 @@ pub mod data {
     pub const PARTICLES: i32 = 17;
 
     /// Appends one data item.
-    pub fn item(out: &mut Vec<u8>, id: u8, serializer: i32, value: impl FnOnce(&mut Vec<u8>)) {
-        #[cfg(test)]
-        crate::player::encode::layout_tests::record(id, serializer);
-        crate::player::data_sync::mark_item(out);
-        out.push(id);
-        write_varint(out, serializer);
-        value(out);
-    }
+    pub use crate::entity_data::item;
 
     /// An int item, sent when `all` or not `default`.
     pub fn int(out: &mut Vec<u8>, id: u8, v: i32, default: i32, all: bool) {

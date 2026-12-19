@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, ChunkPos};
-use soulshale_worldgen::behaviour as shared;
+use soulshale_block as shared;
 
 use super::tiles::{PHASE_PART, Phases};
 use super::timings::{BlockCost, Timer, Untimed};
@@ -24,16 +24,21 @@ impl Level {
     /// `tickTime`: the game time advances.
     pub fn tick_time(&mut self) {
         self.handling_tick = true;
-        self.game_time += 1;
-        self.chunks.set_game_time(self.game_time);
-        self.entities.game_time = self.game_time;
+        self.set_game_time(self.game_time + 1);
     }
 
-    /// Sets the game time: all worlds run on the overworld's (`DerivedLevelData`).
+    /// Sets the game time: all worlds run on the overworld's (`DerivedLevelData`). The level
+    /// owns it; its chunks (scheduled ticks) and entities keep copies set only here.
     pub fn set_game_time(&mut self, game_time: i64) {
         self.game_time = game_time;
         self.chunks.set_game_time(game_time);
         self.entities.game_time = game_time;
+        // NearestLivingEntitySensor refreshes its list every 20 ticks.
+        if game_time % 20 == 0 && !self.entities.removed_mobs.is_empty() {
+            self.entities
+                .removed_mobs
+                .retain(|_, (_, _, at)| game_time.wrapping_sub(*at) < 20);
+        }
     }
 
     /// `blockTicks.tick(...)` and `fluidTicks.tick(...)`: the scheduled ticks due now, block

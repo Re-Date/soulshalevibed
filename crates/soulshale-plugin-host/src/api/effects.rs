@@ -28,7 +28,8 @@ pub(crate) const CHANGES: &[(&str, &[&str])] = &[
             "reconfigure",
         ],
     ),
-    ("Players", &["move_to", "save_data"]),
+    ("MenuTargets", &["open_remote", "close_remote"]),
+    ("Players", &["move_to", "move_now", "save_data"]),
     ("Recipes", &["add", "remove", "clear"]),
     (
         "Scoreboard",
@@ -59,6 +60,7 @@ pub(crate) const CHANGES: &[(&str, &[&str])] = &[
             "start_pregen",
             "set_pause_when_empty",
             "set_respawn_world",
+            "request_sprint",
         ],
     ),
     ("Slots", &["generator", "populator"]),
@@ -83,6 +85,20 @@ pub(crate) const CHANGES: &[(&str, &[&str])] = &[
 /// count themselves, and administration whose effect the recording keeps (kicks and transfers
 /// are leaves, a restart ends the session).
 pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
+    (
+        "Entities",
+        &[
+            "discard_prepared",
+            "prepared_property",
+            "set_prepared_property",
+            "prepared_attribute",
+            "set_prepared_base",
+            "prepared_slot",
+            "set_prepared_slot",
+            "prepared_data",
+        ],
+    ),
+    ("MenuStorage", &["track", "deposits"]),
     ("Advancements", &["list", "info", "toast"]),
     ("Bedrock", &["player", "send_form"]),
     (
@@ -268,6 +284,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "provide_service",
             "withdraw_service",
             "find_service",
+            "keep_awake",
         ],
     ),
     ("Maps", &["info", "holders"]),
@@ -322,6 +339,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "known",
             "send_chat",
             "delete_chat",
+            "hidden_by_default",
         ],
     ),
     ("Recipes", &["list", "info"]),
@@ -348,6 +366,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "access_list",
             "tick_state",
             "save_players",
+            "save_players_now",
             "whitelist_enforced",
             "set_whitelist_enforced",
             "spawn_protection",
@@ -363,9 +382,15 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "update_resources",
             "next_entity_id",
             "frozen_ticks_to_run",
+            "ban_entries",
+            "idle_timeout",
+            "default_game_mode",
         ],
     ),
-    ("Slots", &["permissions", "player_data"]),
+    (
+        "Slots",
+        &["permissions", "player_data", "permissions_with_location"],
+    ),
     ("Structures", &["load", "save", "find", "info", "release"]),
     (
         "Trim",
@@ -396,6 +421,8 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "find",
             "create",
             "unload",
+            "unload_now",
+            "save_now",
             "time",
             "weather",
             "game_rule",
@@ -404,6 +431,7 @@ pub(crate) const NO_CHANGE: &[(&str, &[&str])] = &[
             "open",
             "particles",
             "play_sound",
+            "plan_feature",
         ],
     ),
 ];

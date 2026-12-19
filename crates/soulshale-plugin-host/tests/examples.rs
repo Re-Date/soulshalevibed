@@ -14,6 +14,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "examples/trim.rs"]
+mod trim;
+
 use soulshale_plugin_host::{
     NoWorlds, PacketInterest, PacketProtocol, PluginHost, Protocol, Settings, loader,
 };
@@ -119,6 +122,20 @@ fn build_c(out: &Path) -> Option<PathBuf> {
     status.success().then_some(library)
 }
 
+/// A bundled plugin lets an empty server sleep (`performance.sleep`): it declares `sleep-safe`
+/// and holds nothing awake while it idles.
+fn assert_sleep_safe(host: &PluginHost) {
+    assert_eq!(
+        host.plugins_keeping_awake(),
+        Vec::<String>::new(),
+        "the plugin is sleep-safe"
+    );
+    assert!(
+        !host.holds_awake(),
+        "the idle plugin holds the server awake"
+    );
+}
+
 #[test]
 fn examples_and_conformance_load_through_the_abi() {
     let mut packages: Vec<String> = EXAMPLES
@@ -192,6 +209,13 @@ fn examples_and_conformance_load_through_the_abi() {
         );
     }
     host.enable_all(&mut NoWorlds);
+    // Plugins that do not declare `sleep-safe` keep an empty server awake (`performance.sleep`).
+    assert!(
+        host.plugins_keeping_awake()
+            .iter()
+            .any(|p| p == "conformance"),
+        "the conformance plugin keeps the server awake"
+    );
 
     // A handler the conformance plugin added in `enable` (events 1.14) gets the event.
     host.player_chat(None, 1, "Alex", "hi");
@@ -281,40 +305,12 @@ fn voice_plugin_runs_without_interventions() {
     assert_eq!(host.plugins(), [id]);
     assert!(host.command_trees().iter().any(|t| t.root.name == "voice"));
     host.enable_all(&mut NoWorlds);
+    assert_sleep_safe(&host);
     assert!(host.wants_channel("voicechat:request_secret"));
     host.plugin_message(1, "voicechat:request_secret", &20i32.to_be_bytes());
     host.plugin_message(1, "voicechat:update_state", &[1]);
     host.disable_all(&mut NoWorlds);
     assert_eq!(host.interventions(), 0, "the voice chat intervened");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-/// The trim plugin (`plugins/soulshale-trim`) loads through the ABI with its `/trim` command,
-/// and starts and stops without a server's world storage behind it.
-#[test]
-fn trim_plugin_loads() {
-    build(&["soulshale-trim".to_owned()]);
-    let dir = std::env::temp_dir().join(format!("soulshale-plugin-trim-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let plugins = dir.join("plugins");
-    let folder = root().join("plugins/soulshale-trim");
-    let library = target()
-        .join("debug")
-        .join(loader::library_file(&library_name(&folder)));
-    let id = install(&plugins, &folder, &library);
-    let host = PluginHost::load(
-        &plugins,
-        Settings {
-            enabled: true,
-            skip_crashed: false,
-            data_version: 1,
-            ..Settings::default()
-        },
-    );
-    assert_eq!(host.plugins(), [id]);
-    assert!(host.command_trees().iter().any(|t| t.root.name == "trim"));
-    host.enable_all(&mut NoWorlds);
-    host.disable_all(&mut NoWorlds);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -343,6 +339,7 @@ fn tablist_plugin_runs_without_interventions() {
     );
     assert_eq!(host.plugins(), [id]);
     host.enable_all(&mut NoWorlds);
+    assert_sleep_safe(&host);
     host.disable_all(&mut NoWorlds);
     assert_eq!(host.interventions(), 0, "the tab-list plugin intervened");
     let _ = std::fs::remove_dir_all(&dir);
@@ -374,6 +371,7 @@ fn distant_plugin_runs_without_interventions() {
     );
     assert_eq!(host.plugins(), [id]);
     host.enable_all(&mut NoWorlds);
+    assert_sleep_safe(&host);
     let channel = "distant_horizons:msg";
     assert!(host.wants_channel(channel));
     let message = |id: u16, body: &[u8]| {

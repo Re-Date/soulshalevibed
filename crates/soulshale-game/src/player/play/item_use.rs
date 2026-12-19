@@ -5,11 +5,13 @@
 //! `can_place_on` / `can_break` predicates are evaluated here too.
 
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::{AGE, CHEST_TYPE, FACING, LIT};
+use soulshale_data::block::values::ChestType;
 use soulshale_data::block::{BlockId, BlockKind, BlockState, ids as blocks};
 use soulshale_data::item::ids as items;
 use soulshale_protocol::components::ids;
 use soulshale_protocol::packets::play::serverbound::Hand;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{PlayContext, hurt_and_break};
 
@@ -26,6 +28,7 @@ pub(crate) use buckets::{mob_bucket_kind, mob_bucket_sound, release_mob};
 
 mod adventure;
 mod ray;
+use crate::enchant::world::StateProviderExt as _;
 pub use adventure::*;
 #[allow(
     unused_imports,
@@ -224,7 +227,8 @@ fn find_transform(
     pos: BlockPos,
     face: Direction,
 ) -> Option<(crate::block::transformer::TransformData, BlockState)> {
-    let d = crate::player::play::game_data()?;
+    let level_data = level.game_data_arc().cloned();
+    let d = level_data.as_deref()?;
     let list = match transformer {
         item::TransformerRef::Id(id) => d.block_transformers.by_id(id)?,
         item::TransformerRef::Name(name) => d.block_transformers.get(name)?,
@@ -253,9 +257,9 @@ fn is_copper_chest(state: BlockState) -> bool {
 
 /// `ChestBlock.getConnectedBlockPos`.
 fn connected_chest_pos(pos: BlockPos, state: BlockState) -> BlockPos {
-    use soulshale_worldgen::behaviour::clockwise;
-    let facing = state.direction("facing").unwrap_or(Direction::North);
-    let side = if state.value("type") == Some("left") {
+    use soulshale_block::clockwise;
+    let facing = state.get(FACING).unwrap_or(Direction::North);
+    let side = if state.get(CHEST_TYPE) == Some(ChestType::Left) {
         clockwise(facing)
     } else {
         clockwise(facing).opposite()
@@ -323,7 +327,10 @@ fn transform(ctx: &mut PlayContext<'_>, click: Click, transformer: item::Transfo
         pos,
         GameEventContext::with_state(player, updated),
     );
-    if t.copper_chest && is_copper_chest(old) && old.value("type").is_some_and(|v| v != "single") {
+    if t.copper_chest
+        && is_copper_chest(old)
+        && old.get(CHEST_TYPE).is_some_and(|v| v != ChestType::Single)
+    {
         let other = connected_chest_pos(pos, old);
         let other_state = level.block(other);
         level.game_event_block(
@@ -421,7 +428,7 @@ fn bone_meal(ctx: &mut PlayContext<'_>, click: Click) -> Used {
         // `growCrop` on the server: `SUCCESS_SERVER`.
         result = Used::SuccessServer;
         Some(pos)
-    } else if crate::block::is_face_sturdy(level.block(pos), click.face)
+    } else if crate::block_types::is_face_sturdy(level.block(pos), click.face)
         && crate::block::bonemeal::grow_water_plant_from(
             level,
             relative,
@@ -437,7 +444,7 @@ fn bone_meal(ctx: &mut PlayContext<'_>, click: Click) -> Used {
         return Used::Pass;
     };
     // `causeUseVibration`: the stack's `use_effects` (an emptied stack has none).
-    if !stack.is_empty() && crate::consumable::use_vibrations(&stack) {
+    if !stack.is_empty() && soulshale_item::consumable::use_vibrations(&stack) {
         level.game_event(
             events().item_interact_finish,
             at,
@@ -479,7 +486,7 @@ fn honeycomb(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     level.level_event(player, 3003, pos, 0);
     let sound = sound_id("item.honeycomb.wax_on");
     level.play_block_sound(player, pos, sound, SOUND_BLOCKS, 1.0, 1.0);
-    if is_copper_chest(old) && old.value("type").is_some_and(|v| v != "single") {
+    if is_copper_chest(old) && old.get(CHEST_TYPE).is_some_and(|v| v != ChestType::Single) {
         let other = connected_chest_pos(pos, old);
         let other_state = level.block(other);
         level.game_event_block(
@@ -510,10 +517,10 @@ fn shears(ctx: &mut PlayContext<'_>, click: Click) -> Used {
             | BlockKind::TwistingVinesBlock
             | BlockKind::CaveVinesBlock
     );
-    if !head || state.int("age").is_none_or(|age| age >= 25) {
+    if !head || state.get(AGE).is_none_or(|age| age >= 25) {
         return Used::Pass;
     }
-    let max_age = state.set_int("age", 25);
+    let max_age = state.set(AGE, 25);
     ctx.trigger_at(TriggerKind::ITEM_USED_ON_BLOCK, pos, |state| {
         Event::ItemUsedOnBlock(pos, state, stack)
     });
@@ -559,12 +566,12 @@ fn fire_charge(ctx: &mut PlayContext<'_>, click: Click) -> Used {
     let used = if lightable {
         let state = level.block(click.pos);
         play_fire_charge_sound(level, click.pos);
-        level.set_block_and_update(click.pos, state.set_flag("lit", true));
+        level.set_block_and_update(click.pos, state.set(LIT, true));
         level.game_event_at(player, events().block_change, click.pos);
         true
     } else {
         let target = click.pos.relative(click.face);
-        let fire = crate::block::place::base_fire_state(level, target);
+        let fire = crate::block::place::base_fire_state(Some(ctx.data), level, target);
         let placeable = level.block(target).is_air()
             && (level.can_survive(fire, target)
                 || crate::block::portal::lights_portal(level, target, forward));
@@ -700,14 +707,14 @@ pub(super) fn debug_stick(
         let value_at = property
             .values
             .iter()
-            .position(|v| state.value(property.name) == Some(*v));
+            .position(|v| state.value_by_name(property.name) == Some(*v));
         let Some(&next) = property
             .values
             .get(relative(property.values.len(), value_at))
         else {
             return Used::Fail;
         };
-        let new_state = state.with(property.name, next).unwrap_or(state);
+        let new_state = state.with_by_name(property.name, next).unwrap_or(state);
         ctx.level
             .set_block(pos, new_state, update::CLIENTS | update::KNOWN_SHAPE);
         message(
@@ -723,7 +730,7 @@ pub(super) fn debug_stick(
         selected.push((block.name().to_owned(), property.name.to_owned()));
         stack.set_component(ids::DEBUG_STICK_STATE, encode_debug_stick_state(&selected));
         set_held(ctx, hand, stack);
-        let value = state.value(property.name).unwrap_or_default();
+        let value = state.value_by_name(property.name).unwrap_or_default();
         message(
             ctx,
             "item.minecraft.debug_stick.select",
@@ -835,7 +842,7 @@ fn spawn_egg_in_liquid(
     let peaceful = ctx
         .level
         .level()
-        .is_some_and(|l| l.spawner_env.difficulty == crate::survival::rules::Difficulty::Peaceful);
+        .is_some_and(|l| l.spawner_env.difficulty == crate::rules::Difficulty::Peaceful);
     if peaceful && kind.is_some_and(|k| !k.allowed_in_peaceful()) {
         return Used::Fail;
     }
@@ -928,7 +935,7 @@ fn glass_bottle(ctx: &mut PlayContext<'_>, hand: Hand, y_rot: f32, x_rot: f32) -
         let sound = sound_id("item.bottle.fill_dragonbreath");
         level.play_sound(None, at.x, at.y, at.z, sound, SOUND_NEUTRAL, 1.0, 1.0);
         level.game_event(events().fluid_pickup, at, GameEventContext::of(player));
-        let target = crate::advancements::view::snapshot(&level.entities, cloud);
+        let target = crate::advancements::view::snapshot(Some(ctx.data), &level.entities, cloud);
         let stack = held(ctx, hand);
         ctx.trigger(Event::EntityItem(
             TriggerKind::PLAYER_INTERACTED_WITH_ENTITY,
@@ -965,9 +972,9 @@ fn glass_bottle(ctx: &mut PlayContext<'_>, hand: Hand, y_rot: f32, x_rot: f32) -
 fn swap_with_equipment_slot(ctx: &mut PlayContext<'_>, hand: Hand) -> Used {
     let in_hand = held(ctx, hand);
     // `canBeEquippedBy(player)`.
-    if !item::equippable(&in_hand)
-        .is_some_and(|e| e.can_be_equipped_by(soulshale_data::entity::ids::PLAYER.0))
-    {
+    if !item::equippable(&in_hand).is_some_and(|e| {
+        e.can_be_equipped_by(Some(ctx.data), soulshale_data::entity::ids::PLAYER.0)
+    }) {
         return Used::Pass;
     }
     let slot = item::equipment_slot(&in_hand);
@@ -1033,13 +1040,14 @@ pub(crate) fn on_equip_item(
     new: &ItemStack,
 ) {
     if ctx.actor.game_mode == soulshale_config::GameMode::Spectator
+        || ctx.actor.first_tick
         || old.same_item_same_components(new)
     {
         return;
     }
     let (player, at) = (ctx.actor.entity, ctx.actor.pos);
     let seed = crate::equip::equip_sound(slot, new)
-        .and(ctx.random.as_deref_mut())
+        .and(ctx.survival.as_deref_mut().map(|s| &mut s.random))
         .map(soulshale_base::random::RandomSource::next_long);
     let Some(level) = ctx.level.level_mut() else {
         return;

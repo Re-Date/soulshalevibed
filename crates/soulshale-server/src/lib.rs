@@ -45,7 +45,6 @@ mod server;
 mod session_recording;
 pub mod slot;
 mod spawn_speed;
-use soulshale_game::player::spectator;
 mod startup;
 mod survival;
 mod test_bot;
@@ -82,7 +81,7 @@ pub use session_recording::{
     FORMAT as SESSION_FORMAT, Untracked, bedrock_players, dimension_folder,
 };
 pub use slot::{Origin, Slot, SlotError};
-pub use soulshale_game::player::actor::player_actor;
+pub use soulshale_game::player::player_actor;
 pub use soulshale_net::{Inherited, SleepHandover, VirtualConnection, VirtualOpener};
 pub use systems::{CommandStorage, swap_command_storage};
 pub use tick_rate::TickRateManager;
@@ -95,3 +94,19 @@ pub use world_format::{convert_world, export_world, upgrade_world};
 #[cfg(feature = "test-support")]
 pub use world_setup::apply_simulation_rules;
 pub use world_setup::spawn_table;
+
+#[cfg(feature = "embedding")]
+pub mod embedding;
+
+#[cfg(feature = "embedding")]
+use embedding::{embedded, embedded_config, vanilla_cache};
+#[cfg(not(feature = "embedding"))]
+const fn embedded() -> bool {
+    false
+}
+#[cfg(not(feature = "embedding"))]
+const fn embedded_config(_: &mut soulshale_config::Config) {}
+#[cfg(not(feature = "embedding"))]
+fn vanilla_cache(dir: &std::path::Path) -> std::path::PathBuf {
+    dir.join("cache")
+}

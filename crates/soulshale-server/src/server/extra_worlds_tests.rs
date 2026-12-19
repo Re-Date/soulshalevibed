@@ -142,10 +142,19 @@ fn to(services: &crate::plugins::Services, world: WorldId) -> Location {
 }
 
 fn open(services: &crate::plugins::Services, name: &str, flags: u32) -> Result<WorldHandle, i32> {
+    open_in(services, name, flags, environment::NETHER)
+}
+
+fn open_in(
+    services: &crate::plugins::Services,
+    name: &str,
+    flags: u32,
+    environment: u32,
+) -> Result<WorldHandle, i32> {
     let spec = WorldCreate {
         size: soulshale_abi::size_of::<WorldCreate>(),
         name: Str::new(name),
-        environment: environment::NETHER,
+        environment,
         generator: Str::new("void"),
         seed: 7,
         flags,
@@ -332,6 +341,162 @@ fn extra_worlds_load_move_players_and_unload() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn invalid_density_rejects_world_before_saving_generator() {
+    use crate::world_setup::{BuiltInGenerators, WorldGen};
+    use soulshale_storage::level_dat::{LevelData, Spawn};
+    use soulshale_worldgen::template::StructureTemplateManager;
+
+    let (dir, mut server) = start("invalid-density", "");
+    let folder = dir.join("Broken");
+    let key = "minecraft:broken";
+    let generator = serde_json::json!({
+        "type": "minecraft:noise",
+        "biome_source": {},
+        "settings": {
+            "noise": {},
+            "noise_router": {"temperature": {"type": "minecraft:interpolated"}}
+        }
+    });
+    WorldGen::create_single(
+        &folder,
+        (key, "minecraft:overworld"),
+        Some(&generator),
+        37,
+        true,
+    )
+    .unwrap();
+    let mut level = LevelData::new("Broken");
+    level.spawn = Some(Spawn {
+        dimension: key.to_owned(),
+        pos: [0, 64, 0],
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+    level.write(&folder).unwrap();
+    let file = folder.join("level.dat");
+    let before = fs::read(&file).unwrap();
+
+    let packs = soulshale_datapack::load(&[]).unwrap();
+    server.factory.generator = Box::new(BuiltInGenerators {
+        templates: Arc::new(StructureTemplateManager::new(&packs)),
+        packs: Some(Arc::new(packs)),
+        world_gen: WorldGen::empty(),
+        created: Arc::clone(&server.factory.terrains),
+        extra: Arc::clone(&server.factory.extra_gens),
+        config: Arc::new(server.config.clone()),
+        dense_chunks: 0,
+        worldgen_cache_shift: 0,
+        java_math: None,
+    });
+    let spec = crate::worlds::WorldSpec::from_config(&soulshale_config::ExtraWorld::new("Broken"))
+        .unwrap();
+    let error = server.open_world(&spec, false).unwrap_err().to_string();
+    assert!(error.contains(key), "{error}");
+    assert!(
+        error.contains("density function: unknown type interpolated"),
+        "{error}"
+    );
+    assert_eq!(fs::read(file).unwrap(), before);
+    assert!(!server.factory.terrains.lock().unwrap().contains_key(key));
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn imported_save_keeps_its_nested_dimension_across_restart() {
+    use soulshale_storage::level_dat::{LevelData, Spawn};
+
+    let (dir, mut server) = start("nested", "");
+    let root = "world/dimensions/minecraft/imported";
+    let folder = dir.join(root);
+    let nested = "dimensions/minecraft/overworld";
+    let region = folder.join(nested).join("region");
+    fs::create_dir_all(&region).unwrap();
+    fs::create_dir_all(folder.join("region")).unwrap();
+    let file = region.join("r.10.10.mca");
+    fs::write(&file, [0; 8192]).unwrap();
+    let key = "minecraft:overworld";
+    crate::world_setup::WorldGen::create_single(&folder, (key, key), None, 37, true).unwrap();
+    let mut level = LevelData::new("Imported");
+    level.spawn = Some(Spawn {
+        dimension: key.to_owned(),
+        pos: [0, 64, 0],
+        yaw: 0.0,
+        pitch: 0.0,
+    });
+    level.write(&folder).unwrap();
+
+    let check = |server: &Server, id| {
+        let (_, _, seed, world, chunks) = info(&server.services(), id);
+        assert_eq!(seed, 37);
+        assert_eq!(world, root);
+        assert_eq!(chunks, format!("{root}/{nested}"));
+    };
+    let handle = open_in(
+        &server.services(),
+        "Imported",
+        world_create_flag::EXISTING,
+        environment::NORMAL,
+    )
+    .unwrap();
+    let id = WorldId(u16::try_from(handle.index).unwrap());
+    server.step_until_loaded(id);
+    check(&server, id);
+    server.shutdown();
+
+    let server = start_in(&dir, "[extra-worlds.Imported]\n");
+    let id = server
+        .global
+        .world
+        .dimensions
+        .world("minecraft:imported")
+        .unwrap();
+    check(&server, id);
+    server.shutdown();
+
+    let entities = folder.join("entities");
+    fs::create_dir_all(&entities).unwrap();
+    let other = entities.join("r.10.10.mca");
+    fs::write(&other, b"other").unwrap();
+    assert!(crate::worlds::world_folder(&dir, "world", "Imported", "minecraft:imported").is_err());
+    assert_eq!(fs::read(file).unwrap(), [0; 8192]);
+    assert_eq!(fs::read(other).unwrap(), b"other");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn check_extra_spawn(server: &mut Server, id: WorldId, x: i32, set: bool) {
+    use crate::plugins::PluginWorld;
+    use soulshale_plugin_host::api::{Owned, WorldsWrite};
+
+    let Worlds::Sequential(worlds) = &mut server.worlds else {
+        unreachable!("sequential test server")
+    };
+    let w = worlds[id.index()].as_mut().unwrap();
+    let mut plugin = PluginWorld(w, &*server.frame);
+    let world = plugin.handle();
+    let x = f64::from(x);
+    if set {
+        let to = Location {
+            world,
+            pos: Vec3 {
+                x: x + 0.25,
+                y: 89.5,
+                z: -19.75,
+            },
+            yaw: 47.5,
+            pitch: -18.0,
+        };
+        WorldsWrite::set_spawn(&mut plugin, world, &to).unwrap();
+    }
+    let at = WorldsRead::spawn(&plugin, world).unwrap();
+    assert_eq!(at.world.index, world.index);
+    assert_eq!([at.pos.x, at.pos.y, at.pos.z], [x, 89.0, -20.0]);
+    assert_eq!((at.yaw, at.pitch), (47.5, -18.0));
+    let (pos, yaw) = w.players.level.spawn;
+    assert_eq!((pos.x, pos.y, pos.z, yaw), (x + 0.5, 89.0, -19.5, 47.5));
+}
+
 /// A new world goes into the default world's dimension folder of its key also when that folder
 /// exists already, empty (Multiverse-Core 5 checks that folder and refused a world kept in
 /// `<name>/` beside it); it loads there after a restart. A world in its own folder from before
@@ -374,15 +539,49 @@ fn new_worlds_are_dimension_folders_and_old_ones_stay() {
         ("Old", "Old/dimensions/minecraft/old")
     );
     assert!(!dir.join("world/dimensions/minecraft/old").exists());
+    let mut overrides = soulshale_storage::read_saved_data(&hub_dir, "paper:level_overrides")
+        .unwrap()
+        .unwrap();
+    overrides.insert("custom:kept", 42);
+    soulshale_storage::write_saved_data(&hub_dir, "paper:level_overrides", overrides).unwrap();
+    check_extra_spawn(&mut server, hub, 20, true);
+    server.unload_world(hub, true).unwrap();
+    let saved = soulshale_storage::level_dat::LevelData::read(&hub_dir)
+        .unwrap()
+        .unwrap()
+        .spawn
+        .unwrap();
+    assert_eq!(saved.pos, [20, 89, -20]);
+    let overrides = soulshale_storage::read_saved_data(&hub_dir, "paper:level_overrides")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        overrides.get("custom:kept"),
+        Some(&soulshale_nbt::Tag::Int(42))
+    );
+    let paper = soulshale_storage::level_dat::LevelData::from_nbt(overrides)
+        .spawn
+        .unwrap();
+    assert_eq!(
+        (paper.pos, paper.yaw, paper.pitch),
+        (saved.pos, 47.5, -18.0)
+    );
+    let reopened = open(&services, "Hub", world_create_flag::EXISTING).unwrap();
+    assert_eq!(reopened.index, u32::from(hub.0));
+    server.step_until_loaded(hub);
+    check_extra_spawn(&mut server, hub, 20, false);
+    check_extra_spawn(&mut server, hub, 37, true);
+    check_extra_spawn(&mut server, old, -42, true);
     server.shutdown();
 
     // After a restart both load where they are.
     let mut server = start_in(&dir, "");
     let services = server.services();
-    for (name, seed) in [("Hub", 7), ("Old", 5)] {
+    for (name, seed, x) in [("Hub", 7, 37), ("Old", 5, -42)] {
         let id = open(&services, name, world_create_flag::EXISTING).unwrap();
         let id = WorldId(u16::try_from(id.index).unwrap());
         server.step_until_loaded(id);
+        check_extra_spawn(&mut server, id, x, false);
         assert_eq!(
             server.global.world.dimensions.seed(id),
             Some(seed),
@@ -433,6 +632,102 @@ fn extra_worlds_tick_on_their_own_threads() {
     assert_eq!(server.open_world(&spec, false).unwrap(), lobby);
     server.step_once();
     assert!(dims.is_loaded(lobby));
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_all_reports_level_dat_failure_and_recovery() {
+    let (dir, mut server) = start("save-all-failure", "");
+    let (events, received) = std::sync::mpsc::channel();
+    server.events = crate::events::Events::new(Arc::new(move |event| {
+        if let crate::ServerEvent::Saved {
+            generation,
+            flushed,
+        } = event
+        {
+            events.send((*generation, *flushed)).unwrap();
+        }
+    }));
+    let level = &server.global.world.level;
+    let path = level.data.dir().join("level.dat");
+    level.writer().flush();
+    if path.exists() {
+        fs::remove_file(&path).unwrap();
+    }
+    fs::create_dir(&path).unwrap();
+
+    let save = |server: &mut Server, flush| {
+        let (done, result) = std::sync::mpsc::channel();
+        server.save_everything(
+            flush,
+            true,
+            Some(Box::new(move |ok| done.send(ok).unwrap())),
+        );
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Ok(ok) = result.try_recv() {
+                return ok;
+            }
+            assert!(Instant::now() < deadline, "save did not finish");
+            server.step_once();
+        }
+    };
+    assert!(!save(&mut server, false));
+    assert!(!save(&mut server, true));
+    assert!(server.global.world.level.level_writes.pending());
+    fs::remove_dir(&path).unwrap();
+    assert!(save(&mut server, true));
+    assert!(path.is_file());
+    assert!(!server.global.world.level.level_writes.pending());
+    assert_eq!(received.recv_timeout(WAIT).unwrap(), (1, true));
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_save_keeps_a_lent_world_and_its_generation() {
+    use soulshale_plugin_host::GlobalWorlds;
+
+    let (dir, mut server) = start(
+        "save-failure",
+        "[performance.tick]\nparallel-dimensions = true\n\n[extra-worlds.lobby]\ngenerator = \"void\"\n",
+    );
+    let dims = server.global.world.dimensions.clone();
+    let id = dims.world("minecraft:lobby").unwrap();
+    let generation = dims.generation(id).unwrap();
+    let handle = WorldHandle {
+        index: u32::from(id.0),
+        generation,
+    };
+    let level = &server.global.world.level;
+    let path = level.data.dir().join("level.dat");
+    level.writer().flush();
+    if path.exists() {
+        fs::remove_file(&path).unwrap();
+    }
+    fs::create_dir_all(&path).unwrap();
+    {
+        let mut worlds = lent::LentWorlds::new(&mut server);
+        worlds.lend();
+        assert_eq!(worlds.unload_now(handle, true), Err(status::ERROR));
+        assert!(dims.is_loaded(id));
+        assert_eq!(dims.generation(id), Some(generation));
+        assert!(worlds.unload_now(handle, false).is_err());
+    }
+    assert!(server.handle().run_in_world(id, |_| {}));
+    fs::remove_dir(&path).unwrap();
+    {
+        let mut worlds = lent::LentWorlds::new(&mut server);
+        worlds.lend();
+        worlds.save_players_now().unwrap();
+        worlds.save_now(handle, false).unwrap();
+        assert!(worlds.unload_now(handle, false).is_err());
+        worlds.unload_now(handle, true).unwrap();
+        assert!(!dims.is_loaded(id));
+        assert_ne!(dims.generation(id), Some(generation));
+        assert_eq!(worlds.save_now(handle, true), Err(status::NOT_FOUND));
+    }
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }
@@ -518,6 +813,84 @@ fn new_worlds_prepare_off_the_server_thread() {
 }
 
 #[test]
+fn forced_chunk_has_live_block_entities_when_a_world_reopens() {
+    use soulshale_abi::{BlockPos, blocks::set_mode, chunks::chunk_state};
+    use soulshale_plugin_host::GlobalWorlds;
+    use soulshale_plugin_host::api::{BlocksRead, BlocksWrite, ChunksRead, ChunksWrite};
+
+    let (dir, mut server) = start("forced-sign", "");
+    let creator = WorldCreator {
+        name: "Arena",
+        environment: environment::NORMAL,
+        generator: "void",
+        seed: Some(7),
+        structures: false,
+        dimension_type: "",
+        spawn: Some(([0.0, 80.0, 0.0], 0.0)),
+        base: "",
+    };
+    let pos = BlockPos {
+        x: 16,
+        y: 80,
+        z: 22,
+    };
+    let sign = u32::from(soulshale_data::block::ids::OAK_SIGN.default_state().0);
+    let reopened;
+    {
+        let mut worlds = lent::LentWorlds::new(&mut server);
+        worlds.lend();
+        let arena = worlds.open_world(&creator, true).unwrap();
+        let mut handle = None;
+        let result = worlds.with_world(arena, &mut |w| {
+            let world = w.handle();
+            handle = Some(world);
+            ChunksWrite::load(w, world, 1, 1).unwrap();
+            assert!(BlocksWrite::set(w, world, pos, sign, set_mode::NO_PHYSICS).unwrap());
+            BlocksWrite::merge_entity_nbt(w, world, pos, "{is_waxed:1b}").unwrap();
+            ChunksWrite::set_force_loaded(w, world, 1, 1, true).unwrap();
+            status::OK
+        });
+        assert_eq!(result, status::OK);
+        worlds.unload_now(handle.unwrap(), true).unwrap();
+        reopened = worlds.open_world(&creator, false).unwrap();
+        let result = worlds.with_world(reopened, &mut |w| {
+            let world = w.handle();
+            assert!(ChunksRead::is_force_loaded(w, world, 1, 1).unwrap());
+            assert_ne!(
+                ChunksRead::state(w, world, 1, 1).unwrap(),
+                chunk_state::UNLOADED
+            );
+            assert_eq!(BlocksRead::get(w, world, pos).unwrap(), sign);
+            let bytes = BlocksRead::entity_nbt_bytes(w, world, pos).unwrap();
+            let data = soulshale_nbt::read::read_named(
+                &mut &bytes[..],
+                &mut soulshale_nbt::Budget::network(),
+            )
+            .unwrap();
+            assert!(data.get_bool_or("is_waxed", false));
+            ChunksWrite::load(w, world, 1, 1).unwrap();
+            BlocksWrite::merge_entity_nbt(w, world, pos, "{is_waxed:0b}").unwrap();
+            status::OK
+        });
+        assert_eq!(result, status::OK);
+    }
+    server.step_once();
+    {
+        let mut worlds = lent::LentWorlds::new(&mut server);
+        worlds.lend();
+        let result = worlds.with_world(reopened, &mut |w| {
+            let text = BlocksRead::entity_nbt(w, w.handle(), pos).unwrap();
+            let data = soulshale_nbt::snbt::parse_compound(&text).unwrap();
+            assert!(!data.get_bool_or("is_waxed", true));
+            status::OK
+        });
+        assert_eq!(result, status::OK);
+    }
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn global_callbacks_use_every_world_and_open_worlds_at_once() {
     use soulshale_plugin_host::GlobalWorlds;
     for (name, toml) in [
@@ -578,6 +951,104 @@ fn global_callbacks_use_every_world_and_open_worlds_at_once() {
             server.step_once();
         }
         assert_eq!(dims.world("minecraft:arena").map(|w| w.0), Some(3));
+        server.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn event_views_read_the_current_spawn_of_each_world() {
+    use crate::plugins::{PluginWorld, hooks_of_world};
+    use soulshale_game::hooks::LentLevel;
+    use soulshale_plugin_host::api::{Owned, WorldsWrite};
+
+    let (dir, mut server) = start(
+        "event-spawn",
+        "[extra-worlds.arena]\ngenerator = \"void\"\n",
+    );
+    let Worlds::Sequential(worlds) = &mut server.worlds else {
+        unreachable!("sequential test server")
+    };
+    let changes = [
+        (1, [-20.25, 89.5, 20.25], 45.0, -30.0),
+        (3, [20.25, 93.5, -12.75], 30.0, 15.0),
+        (0, [-4.25, 78.25, 9.25], -90.0, 20.0),
+    ];
+    for (index, [x, y, z], yaw, pitch) in changes {
+        let w = worlds[index].as_mut().unwrap();
+        let hooks = hooks_of_world(&server.global, w.id());
+        let mut plugin = PluginWorld(w, &*server.frame);
+        let world = plugin.handle();
+        let to = Location {
+            world,
+            pos: Vec3 { x, y, z },
+            yaw,
+            pitch,
+        };
+        WorldsWrite::set_spawn(&mut plugin, world, &to).unwrap();
+        let mut lent = LentLevel::of(w.level_mut());
+        let at = WorldsRead::spawn(&hooks.lent_view(&mut lent), world).unwrap();
+        assert_eq!([at.pos.x, at.pos.y, at.pos.z], [x, y, z].map(f64::floor));
+        assert_eq!((at.yaw, at.pitch), (yaw, pitch));
+    }
+    server.step_once();
+    let Worlds::Sequential(worlds) = &server.worlds else {
+        unreachable!("sequential test server")
+    };
+    for (index, pos, yaw, pitch) in changes {
+        let w = worlds[index].as_ref().unwrap();
+        let hooks = hooks_of_world(&server.global, w.id());
+        let view = hooks.view(soulshale_game::hooks::HookWorld::of(w.level()));
+        let at = WorldsRead::spawn(&view, view.handle()).unwrap();
+        assert_eq!(at.world.index, u32::from(w.id().0));
+        assert_eq!([at.pos.x, at.pos.y, at.pos.z], pos.map(f64::floor));
+        assert_eq!((at.yaw, at.pitch), (yaw, pitch));
+    }
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn exclusive_player_move_finishes_before_returning() {
+    use soulshale_plugin_host::{GlobalWorlds, api::EntitiesRead};
+
+    for (name, toml) in [
+        ("move-sequential", ""),
+        (
+            "move-parallel",
+            "[performance.tick]\nparallel-dimensions = true\n",
+        ),
+    ] {
+        let (dir, mut server) = start(name, toml);
+        let uuid = 0x1234;
+        let _inbound = server.join_unread("Traveller", uuid, None, 2);
+        for _ in 0..3 {
+            server.step_once();
+        }
+        let services = server.services();
+        let mut destination = to(&services, WorldId(1));
+        destination.pos.y = 95.0;
+        {
+            let mut worlds = lent::LentWorlds::new(&mut server);
+            worlds.lend();
+            let mut stale = destination;
+            stale.world.generation += 1;
+            assert_eq!(worlds.move_player_now(uuid, &stale), Err(status::NOT_FOUND));
+            assert_eq!(worlds.entity_world(uuid), Some(0));
+            worlds.move_player_now(uuid, &destination).unwrap();
+            assert_eq!(worlds.entity_world(uuid), Some(1));
+            let mut position = None;
+            worlds.with_world(1, &mut |world| {
+                let pos = EntitiesRead::location(&*world, Uuid::from_u128(uuid))
+                    .unwrap()
+                    .pos;
+                position = Some((pos.x, pos.y, pos.z));
+                status::OK
+            });
+            assert_eq!(position, Some((0.5, 95.0, 0.5)));
+        }
+        server.step_once();
+        assert_eq!(server.world_of(uuid), Some(WorldId(1)));
         server.shutdown();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -746,6 +1217,109 @@ fn a_new_player_placed_elsewhere_waits_for_its_own_chunks() {
         "the player is placed"
     );
     assert!(loaded(&server), "placed only above its own loaded chunk");
+    server.shutdown();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn damage_and_death_read_live_player_distances() {
+    use soulshale_abi::entities::prop;
+    use soulshale_command_exec::CommandFrame;
+    use soulshale_game::hooks::{Death, EventKind, GameHooks, HookWorld};
+    use soulshale_game::survival::DamageSource;
+    use soulshale_plugin_host::api::EntitiesRead;
+
+    #[derive(Default)]
+    struct Listener(Mutex<Vec<(EventKind, i64, i64)>>);
+
+    impl Listener {
+        fn read(&self, world: HookWorld<'_>, player: u128, kind: EventKind) {
+            let stacks = crate::plugins::Stacks::default();
+            let view = crate::plugins::LevelView::new(world, 0, 0, &stacks);
+            let get = |p| view.get(Uuid::from_u128(player), p).unwrap().i;
+            let distances = (
+                kind,
+                get(prop::PLAYER_VIEW_DISTANCE),
+                get(prop::PLAYER_SIMULATION_DISTANCE),
+            );
+            self.0.lock().unwrap().push(distances);
+        }
+    }
+
+    impl GameHooks for Listener {
+        fn wants(&self, kind: EventKind) -> bool {
+            matches!(kind, EventKind::EntityDamage | EventKind::PlayerDeath)
+        }
+
+        fn entity_damage(
+            &self,
+            world: soulshale_game::hooks::DamageWorld<'_>,
+            entity: u128,
+            _: &str,
+            _: &str,
+            amount: f32,
+            _: f32,
+            _: Option<u128>,
+            _: Option<u128>,
+        ) -> Option<f32> {
+            self.read(world.read(), entity, EventKind::EntityDamage);
+            let soulshale_game::hooks::DamageWorld::Level(level) = world else {
+                panic!("damage outside the tick must lend the live level");
+            };
+            let id = level.entities.player_by_uuid(entity).unwrap();
+            level.entities.player_mut(id).unwrap().survival.xp.level = 34;
+            Some(amount)
+        }
+
+        fn player_death(
+            &self,
+            world: HookWorld<'_>,
+            player: u128,
+            _: &str,
+            _: Option<u128>,
+            _: &mut Death,
+        ) {
+            self.read(world, player, EventKind::PlayerDeath);
+        }
+    }
+
+    let (dir, mut server) = start("damage-distances", "");
+    let uuid = 0x1234;
+    let _inbound = server.join_unread("Traveller", uuid, None, 2);
+    server.step_until_held(WorldId(0), uuid);
+    let Worlds::Sequential(worlds) = &mut server.worlds else {
+        unreachable!("sequential test server")
+    };
+    let world = worlds[0].as_mut().unwrap();
+    let listener = Arc::new(Listener::default());
+    world.set_rule_view_distance(4);
+    world.set_rule_simulation_distance(3);
+    let level = world.level_mut();
+    level.set_hooks(listener.clone());
+    let id = level.entities.player_by_uuid(uuid).unwrap();
+    level
+        .entities
+        .player_mut(id)
+        .unwrap()
+        .connection
+        .movement
+        .mark_client_loaded();
+    let source = DamageSource::of(server.global.world.level.damage_types.generic);
+    let dimension = "minecraft:overworld";
+    assert!(server.frame.hurt_player(level, dimension, id, source, 2.0));
+    assert_eq!(level.entities.player(id).unwrap().survival.health, 18.0);
+    assert_eq!(level.entities.player(id).unwrap().survival.xp.level, 34);
+    world.set_rule_view_distance(6);
+    world.set_rule_simulation_distance(5);
+    server.frame.kill_player(world.level_mut(), dimension, id);
+    assert_eq!(
+        *listener.0.lock().unwrap(),
+        [
+            (EventKind::EntityDamage, 4, 3),
+            (EventKind::EntityDamage, 6, 5),
+            (EventKind::PlayerDeath, 6, 5),
+        ]
+    );
     server.shutdown();
     let _ = fs::remove_dir_all(&dir);
 }

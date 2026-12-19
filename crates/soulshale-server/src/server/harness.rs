@@ -19,6 +19,16 @@ impl ServerBuilder {
         self
     }
 
+    /// Every level shares the seed streams `seeds` (parity scenarios: new entities, shuffled
+    /// behaviour lists and the wandering trader spawner take Vanilla's recorded seeds).
+    pub fn parity_seeds(
+        &mut self,
+        seeds: Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>>,
+    ) -> &mut Self {
+        self.parity_seeds = Some(seeds);
+        self
+    }
+
     /// Wraps the provider that fills the `chunk-generator` slot (the built-in one unless a
     /// plugin fills it), e.g. to serve some dimensions from it and others from a test
     /// generator.
@@ -277,7 +287,7 @@ impl Server {
         &mut self,
         name: &str,
         uuid: u128,
-        sink: Arc<dyn soulshale_game::player::sink::PacketSink>,
+        sink: Arc<dyn soulshale_game::player::PacketSink>,
     ) -> soulshale_protocol::InboundSender {
         self.join_unread(name, uuid, Some(sink), 2)
     }
@@ -288,7 +298,7 @@ impl Server {
         &mut self,
         name: &str,
         uuid: u128,
-        sink: Option<Arc<dyn soulshale_game::player::sink::PacketSink>>,
+        sink: Option<Arc<dyn soulshale_game::player::PacketSink>>,
         view_distance: u8,
     ) -> soulshale_protocol::InboundSender {
         self.join_unread(name, uuid, sink, view_distance)
@@ -300,7 +310,7 @@ impl Server {
         &mut self,
         name: &str,
         uuid: u128,
-        sink: Option<Arc<dyn soulshale_game::player::sink::PacketSink>>,
+        sink: Option<Arc<dyn soulshale_game::player::PacketSink>>,
         view_distance: u8,
         (dimension, pos, rot): (&str, [f64; 3], [f32; 2]),
     ) -> soulshale_protocol::InboundSender {
@@ -321,7 +331,7 @@ impl Server {
         &mut self,
         name: &str,
         uuid: u128,
-        sink: Option<Arc<dyn soulshale_game::player::sink::PacketSink>>,
+        sink: Option<Arc<dyn soulshale_game::player::PacketSink>>,
         view_distance: u8,
     ) -> soulshale_protocol::InboundSender {
         self.join_saved(name, uuid, sink, view_distance, None, None)
@@ -334,7 +344,7 @@ impl Server {
         &mut self,
         name: &str,
         uuid: u128,
-        sink: Option<Arc<dyn soulshale_game::player::sink::PacketSink>>,
+        sink: Option<Arc<dyn soulshale_game::player::PacketSink>>,
         view_distance: u8,
         (dimension, pos, rot): (&str, [f64; 3], [f32; 2]),
     ) -> soulshale_protocol::InboundSender {
@@ -351,14 +361,14 @@ impl Server {
         &mut self,
         name: &str,
         uuid: u128,
-        sink: Option<Arc<dyn soulshale_game::player::sink::PacketSink>>,
+        sink: Option<Arc<dyn soulshale_game::player::PacketSink>>,
         view_distance: u8,
         saved: Option<soulshale_storage::player_data::PlayerData>,
         spawn_at: Option<crate::players::SpawnAt>,
     ) -> soulshale_protocol::InboundSender {
         /// A connection nobody reads.
         struct Unread;
-        impl soulshale_game::player::sink::PacketSink for Unread {
+        impl soulshale_game::player::PacketSink for Unread {
             fn send_body(&self, _: Vec<u8>) -> bool {
                 true
             }
@@ -395,9 +405,7 @@ impl Server {
             stats: None,
             advancements: None,
             address: "harness".to_owned(),
-            inbox: Arc::new(Mutex::new(
-                soulshale_game::player::chat::ChatInbox::default(),
-            )),
+            inbox: Arc::new(Mutex::new(soulshale_game::player::ChatInbox::default())),
             transferred: false,
             details: None,
             spawn_at,

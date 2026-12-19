@@ -4,8 +4,8 @@
 
 use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
 use soulshale_data::block::ids;
+use soulshale_data::block::property::{ENABLED, FACING};
 use soulshale_data::item::ids as items;
-use soulshale_worldgen::behaviour::StateExt;
 
 use crate::block::container::items_mut;
 use crate::item::ItemStack;
@@ -203,7 +203,7 @@ fn block_changes_wake() {
     twin.ticks(12);
     assert!(twin.asleep());
     twin.apply(|l| {
-        let state = l.block(HOPPER).set_direction("facing", Direction::East);
+        let state = l.block(HOPPER).set(FACING, Direction::East);
         l.set_block(HOPPER, state, update::ALL);
     });
     twin.tick();
@@ -211,12 +211,12 @@ fn block_changes_wake() {
     // Powered and unpowered again without any other change: still nothing to do.
     twin.ticks(40);
     twin.apply(|l| {
-        let state = l.block(HOPPER).set_flag("enabled", false);
+        let state = l.block(HOPPER).set(ENABLED, false);
         l.set_block(HOPPER, state, update::CLIENTS);
     });
     twin.ticks(3);
     twin.apply(|l| {
-        let state = l.block(HOPPER).set_flag("enabled", true);
+        let state = l.block(HOPPER).set(ENABLED, true);
         l.set_block(HOPPER, state, update::CLIENTS);
     });
     twin.ticks(3);
@@ -299,8 +299,9 @@ fn cooldowns_run_on() {
 /// below) let the hopper sleep; the furnace's next result wakes it.
 #[test]
 fn busy_neighbours_let_it_sleep() {
-    crate::menu::tests::install_data();
+    let data = crate::menu::tests::install_data();
     let mut twin = Twin::new();
+    twin.apply(|l| l.set_game_data(Some(std::sync::Arc::clone(&data))));
     twin.apply(|l| {
         place(l, BELOW, ids::SHULKER_BOX);
         place(l, ABOVE, ids::FURNACE);

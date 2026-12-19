@@ -557,11 +557,13 @@ impl api::BlocksGlobal for GlobalSnapshot {}
 impl api::BossBarsGlobal for GlobalSnapshot {}
 impl api::ChunksGlobal for GlobalSnapshot {}
 impl api::ClientGlobal for GlobalSnapshot {}
+impl api::EntitiesGlobal for GlobalSnapshot {}
 impl api::StructuresGlobal for GlobalSnapshot {}
 impl api::CommandsGlobal for GlobalSnapshot {}
 impl api::DataGlobal for GlobalSnapshot {}
 impl api::HostingGlobal for GlobalSnapshot {}
 impl api::InventoriesGlobal for GlobalSnapshot {}
+impl api::MenuStorageGlobal for GlobalSnapshot {}
 impl api::ItemsGlobal for GlobalSnapshot {}
 impl api::MapsGlobal for GlobalSnapshot {}
 impl api::NetworkGlobal for GlobalSnapshot {}

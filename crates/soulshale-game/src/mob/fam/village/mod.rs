@@ -3,7 +3,7 @@
 //! The family hooks dispatch by kind: [`villager::Hooks`] for villagers (brain AI, gossip,
 //! professions, sleeping, breeding) and [`trader::Hooks`] for wandering traders (goals,
 //! despawn timer). What both share as merchants (offers, the trading player, the unhappy
-//! counter, the 8 slot inventory) is [`Merchant`]; trading itself is in [`crate::trading`].
+//! counter, the 8 slot inventory) is [`Merchant`]; trading itself is in [`soulshale_gamedata::trading`].
 
 pub mod ai;
 pub mod conversions;
@@ -20,64 +20,23 @@ use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{FamilyHooks, Hurt, Interact, SpawnContext, SpawnReason};
-use crate::entities::Entities;
+use crate::entity_data::DataWriter;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::brain::behavior::Shape;
 use crate::mob::brain::{MemoryStatus, MemoryType};
 use crate::mob::path::MalusTable;
 use crate::mob::{Environment, Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::damage::DamageSource;
-use crate::survival::player::Env;
-use crate::trading::MerchantOffers;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 
 /// The family's hooks.
 #[derive(Debug)]
 pub struct Hooks;
 
-/// What villagers and wandering traders share (`AbstractVillager`).
-#[derive(Clone, Debug, Default)]
-pub struct Merchant {
-    /// `offers`: `None` until first asked for (`getOffers` generates them).
-    pub offers: Option<MerchantOffers>,
-    /// `tradingPlayer`.
-    pub trading_player: Option<EntityId>,
-    /// `DATA_UNHAPPY_COUNTER`.
-    pub unhappy_counter: i32,
-    /// The `SimpleContainer(8)` inventory.
-    pub inventory: [ItemStack; 8],
-    /// `Villager.villagerXp` (`Xp`).
-    pub villager_xp: i32,
-    /// `Villager.lastRestockGameTime` (`LastRestock`).
-    pub last_restock: i64,
-    /// `Villager.numberOfRestocksToday` (`RestocksToday`).
-    pub restocks_today: i32,
-    /// `Villager.lastRestockCheckDay` (not saved).
-    pub last_restock_check_day: i64,
-    /// `Villager.lastTradedPlayer`: the reputation event of the last trade, taken by the
-    /// villager's `customServerAiStep`.
-    pub last_traded_player: Option<EntityId>,
-    /// The trading player's UUID and Hero of the Village amplifier, as of the start of the
-    /// trade or the last refresh (`updateSpecialPrices`).
-    pub trading_uuid: u128,
-    pub trading_hero: Option<i32>,
-}
-
-/// The kind state of the family's mobs (in [`super::Ext::Village`]).
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    pub merchant: Merchant,
-    pub villager: villager::Villager,
-    pub trader: trader::Trader,
-}
-
-/// The family's goals (wandering traders; villagers think with their brain).
-#[derive(Clone, Copy, Debug)]
-pub enum Goal {
-    Trader(trader::Goal),
-}
+pub use crate::state::mob::fam::village::{Goal, Merchant, State};
 
 /// The family's brain behaviours (villagers).
 pub use ai::Behavior;
@@ -169,14 +128,17 @@ impl FamilyHooks for Hooks {
     fn jump_in_liquid(t: &mut Tick<'_, '_>) -> bool {
         by_kind!(t.mob_ref().kind, jump_in_liquid(t))
     }
-    fn ambient_sound(m: &mut MobData) -> Option<&'static str> {
-        by_kind!(m.kind, ambient_sound(m))
+    fn ambient_sound(
+        data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+    ) -> Option<&'static str> {
+        by_kind!(m.kind, ambient_sound(data, m))
     }
-    fn hurt_sound(m: &MobData) -> &'static str {
-        by_kind!(m.kind, hurt_sound(m))
+    fn hurt_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+        by_kind!(m.kind, hurt_sound(data, m))
     }
-    fn death_sound(m: &MobData) -> &'static str {
-        by_kind!(m.kind, death_sound(m))
+    fn death_sound(data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
+        by_kind!(m.kind, death_sound(data, m))
     }
     fn experience_reward(m: &mut MobData) -> i32 {
         by_kind!(m.kind, experience_reward(m))
@@ -221,8 +183,8 @@ impl FamilyHooks for Hooks {
             rider_jump(ents, env, vehicle, strength)
         );
     }
-    fn is_food(kind: Kind, item: u16) -> bool {
-        by_kind!(kind, is_food(kind, item))
+    fn is_food(game_data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
+        by_kind!(kind, is_food(game_data, kind, item))
     }
     fn init(m: &mut MobData) {
         by_kind!(m.kind, init(m));
@@ -233,8 +195,12 @@ impl FamilyHooks for Hooks {
     fn created(m: &mut MobData, game_time: i64, day_time: i64) {
         by_kind!(m.kind, created(m, game_time, day_time));
     }
-    fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
-        by_kind!(m.kind, finalize_spawn(m, ctx));
+    fn finalize_spawn(
+        data: Option<&soulshale_gamedata::GameData>,
+        m: &mut MobData,
+        ctx: &mut SpawnContext<'_>,
+    ) {
+        by_kind!(m.kind, finalize_spawn(data, m, ctx));
     }
     fn before_tick(t: &mut Tick<'_, '_>) {
         by_kind!(t.mob_ref().kind, before_tick(t));
@@ -327,12 +293,16 @@ impl FamilyHooks for Hooks {
         by_kind!(m.kind, rider_controls_mob(m))
     }
     fn breed_offspring(
+        data: Option<&soulshale_gamedata::GameData>,
         parent: &MobData,
         partner: &MobData,
         child: &mut MobData,
         random: &mut LegacyRandom,
     ) {
-        by_kind!(parent.kind, breed_offspring(parent, partner, child, random));
+        by_kind!(
+            parent.kind,
+            breed_offspring(data, parent, partner, child, random)
+        );
     }
     fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
         by_kind!(m.kind, encode_data(w, m));
@@ -346,8 +316,8 @@ impl FamilyHooks for Hooks {
     fn living_flags(m: &MobData) -> u8 {
         by_kind!(m.kind, living_flags(m))
     }
-    fn save(m: &MobData, out: &mut Compound) {
-        by_kind!(m.kind, save(m, out));
+    fn save(data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
+        by_kind!(m.kind, save(data, m, out));
     }
     fn load(m: &mut MobData, tag: &Compound) {
         by_kind!(m.kind, load(m, tag));

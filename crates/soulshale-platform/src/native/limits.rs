@@ -5,7 +5,7 @@ use crate::limits::{Limits, ProcessStats};
 
 #[cfg(target_os = "linux")]
 mod cgroup;
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod proc;
 mod process;
 
@@ -83,9 +83,9 @@ impl Limits for Native {
 
     #[inline]
     fn allowed_cpus() -> Option<usize> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return proc::allowed_cpus();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
@@ -106,17 +106,17 @@ impl Limits for Native {
 
     #[inline]
     fn total_memory() -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return proc::meminfo("MemTotal:");
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
     #[inline]
     fn available_memory() -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return proc::meminfo("MemAvailable:");
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
@@ -127,25 +127,25 @@ impl Limits for Native {
 
     #[inline]
     fn huge_page_memory() -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return process::huge_page_memory();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
     #[inline]
     fn cpu_model() -> Option<String> {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return proc::cpu_model();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         None
     }
 
     #[inline]
     fn steal_share() -> f64 {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         return proc::steal_share();
-        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        #[cfg(not(target_os = "linux"))]
         0.0
     }
 
@@ -157,7 +157,11 @@ impl Limits for Native {
     #[inline]
     fn raise_open_files() -> Option<u64> {
         #[cfg(unix)]
-        return open_files::raise();
+        #[allow(
+            clippy::useless_conversion,
+            reason = "`rlim_t` is u32 on i686 Linux with glibc and u64 on 64-bit Linux"
+        )]
+        return open_files::raise().map(u64::from);
         #[cfg(not(unix))]
         None
     }
@@ -166,7 +170,7 @@ impl Limits for Native {
     /// owns or may write; for others nothing happens.
     #[inline]
     fn page_out_program() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         proc::page_out_program();
     }
 
@@ -197,7 +201,7 @@ mod open_files {
     #[cfg(target_os = "macos")]
     const MACOS_OPEN_MAX: u64 = 10_240;
 
-    pub(super) fn raise() -> Option<u64> {
+    pub(super) fn raise() -> Option<nix::sys::resource::rlim_t> {
         use nix::sys::resource::{Resource, getrlimit, setrlimit};
         let (soft, hard) = getrlimit(Resource::RLIMIT_NOFILE).ok()?;
         if soft >= hard {

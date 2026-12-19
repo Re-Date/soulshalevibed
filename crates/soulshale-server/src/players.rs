@@ -15,15 +15,12 @@ use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_config::GameMode;
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
-use soulshale_game::player::actor::player_actor;
-use soulshale_game::player::chat::ChatInbox;
-use soulshale_game::player::data_sync::{DataSync, SentData};
-use soulshale_game::player::encode::encode_update_with;
-use soulshale_game::player::join::{self, LevelInfo};
-use soulshale_game::player::play::Actor;
+use soulshale_game::player::{
+    Actor, ChatInbox, DataSync, LevelInfo, SentData, encode_update_with, player_actor,
+};
 
 use soulshale_game::player::{Body, ChunkSource, ClientInformation, GameProfile, PacketSink};
-use soulshale_game::survival::player::Survival;
+use soulshale_game::survival::Survival;
 use soulshale_protocol::compress::Codec;
 use soulshale_protocol::tap::{BatchMark, PacketTap, Stage};
 use soulshale_protocol::text::Component;
@@ -445,7 +442,7 @@ pub(crate) fn joined_message(
     name: &str,
     uuid: u128,
 ) -> soulshale_protocol::text::Component {
-    soulshale_game::player::join::joined_message(crate::scoreboard::display_name(
+    soulshale_game::player::joined_message(crate::scoreboard::display_name(
         &global.parts(),
         name,
         uuid,
@@ -455,9 +452,6 @@ pub(crate) fn joined_message(
 /// The players' side of a world.
 pub(crate) struct WorldPlayers {
     pub(crate) level: LevelInfo,
-    /// A plugin's own spawn of the default world's Nether or End (Paper's level overrides);
-    /// the server's respawn data stays untouched.
-    pub(crate) own_spawn: Option<soulshale_storage::level_dat::Spawn>,
     store: PlayerDataStore,
     view_distance: i32,
     leaving: Vec<(EntityId, Option<Box<Component>>)>,
@@ -483,7 +477,7 @@ pub(crate) struct WorldPlayers {
     )>,
     /// The collisions of the players' moves, worked out ahead on the tick phase threads (by
     /// player row; empty while the packets are handled on one thread).
-    moves_ahead: Vec<soulshale_game::player::movement::MovesAhead>,
+    moves_ahead: Vec<soulshale_game::player::MovesAhead>,
     /// The structure lookups of the advancement checks, kept from tick to tick.
     structures: crate::progress::StructureCaches,
 }
@@ -500,7 +494,6 @@ impl WorldPlayers {
         WorldPlayers {
             view_distance: level.view_distance,
             level,
-            own_spawn: None,
             store,
             leaving: Vec::new(),
             left: Vec::new(),
@@ -519,6 +512,13 @@ impl WorldPlayers {
     /// (`performance.crowd.waypoint-interval`).
     pub(crate) fn set_waypoint_interval(&mut self, interval: u8) {
         self.waypoints.interval = interval;
+    }
+
+    /// A plugin requests the same respawn as the client.
+    pub(crate) fn request_respawn(&mut self, id: EntityId) {
+        if !self.respawns.contains(&id) {
+            self.respawns.push(id);
+        }
     }
 
     /// The players that asked to respawn since the last call.
@@ -623,7 +623,7 @@ impl WorldPlayers {
             let Some(mut entity) = store.get_mut(id) else {
                 continue;
             };
-            soulshale_game::effect::living::sync_player_attributes(&mut entity, player);
+            soulshale_game::effect::sync_player_attributes(&mut entity, player);
             let network_id = entity.as_ref().network_id().0;
             self.dirty_attributes.extend(
                 player
@@ -632,9 +632,7 @@ impl WorldPlayers {
                     .drain(..)
                     .map(|update| (id, update)),
             );
-            if let Some(update) =
-                soulshale_game::effect::living::player_range_update(network_id, player)
-            {
+            if let Some(update) = soulshale_game::effect::player_range_update(network_id, player) {
                 self.dirty_attributes.push((id, update));
             }
         }
@@ -652,7 +650,7 @@ impl WorldPlayers {
             let sprinting = entity.flags().contains(EntityFlags::SPRINTING);
             let network_id = entity.network_id().0;
             if let Some(update) =
-                soulshale_game::effect::living::player_sprint_update(network_id, player, sprinting)
+                soulshale_game::effect::player_sprint_update(network_id, player, sprinting)
             {
                 self.dirty_attributes.push((id, update));
             }
@@ -667,7 +665,7 @@ impl WorldPlayers {
             let (Some(entity), Some(mob)) = (entities.store.get(id), entities.mob(id)) else {
                 continue;
             };
-            if let Some(update) = soulshale_game::effect::living::mob_attributes_update(
+            if let Some(update) = soulshale_game::effect::mob_attributes_update(
                 entity.network_id().0,
                 mob,
                 &[soulshale_game::effect::attribute::Attribute::MOVEMENT_SPEED],
@@ -859,6 +857,7 @@ fn actor_of(
 ) -> Actor {
     let permission_level = crate::commands::permission_level(&global.parts(), entity.uuid());
     player_actor(
+        Some(&*global.world.game()),
         entity,
         game_mode,
         survival,
@@ -909,7 +908,7 @@ pub(crate) fn player_entry(
         uuid: crate::player_list::Uuid(arrival.uuid),
         name: arrival.profile.name.clone(),
         world,
-        info: soulshale_game::player::join::InfoEntry {
+        info: soulshale_game::player::InfoEntry {
             uuid: arrival.uuid,
             profile: arrival.profile.clone(),
             game_mode: arrival.game_mode,

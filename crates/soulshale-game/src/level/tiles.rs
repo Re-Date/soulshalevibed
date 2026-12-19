@@ -115,6 +115,7 @@ pub struct TileReply<T> {
     /// The tile.
     pub tile: TilePos,
     /// Who worked it out.
+    #[allow(dead_code, reason = "shown in the reply's debug output")]
     pub owner: OwnerId,
     /// What the tile wants to change.
     pub changes: T,
@@ -690,8 +691,8 @@ mod tests {
     use super::*;
     use crate::level::tests::flat_level;
     use crate::level::update;
+    use soulshale_block::StateExt;
     use soulshale_data::block::ids;
-    use soulshale_worldgen::behaviour::StateExt;
 
     /// A fork on real threads: every job on its own thread.
     pub(crate) fn threaded_fork(n: usize, job: &(dyn Fn(usize) + Sync)) {

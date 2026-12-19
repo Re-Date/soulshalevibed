@@ -7,19 +7,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use soulshale_base::Vec3;
 use soulshale_command_exec::{CommandFrame, WorldPorts};
 use soulshale_game::level::Level;
 use soulshale_protocol::packets::play::clientbound::{GameEvent, SetTime};
 use soulshale_protocol::text::Component;
 use soulshale_server_state::WorldId;
-use soulshale_storage::level_dat::Spawn;
+use soulshale_server_state::parts::WorldState;
 use soulshale_storage::saved_data::SavedDataStore;
 use soulshale_world::entity::EntityId;
 
 /// The plugins and what they hold. Owner: the plugin bridge.
 #[derive(Debug)]
 pub struct PluginParts {
+    /// True between entering the empty-server pause and resuming world ticks.
+    pub paused: std::sync::atomic::AtomicBool,
+    /// Forwarded player logins are configured.
+    pub proxy_enabled: bool,
+    /// The world's configured features, shared with generator callbacks after setup.
+    pub trees: std::sync::OnceLock<Arc<soulshale_game::block::TreeFeatures>>,
     /// The plugins.
     pub plugins: soulshale_plugin_host::PluginHost,
     /// The packet tap the network layer asks about every packet (the plugins' packet
@@ -32,6 +37,52 @@ pub struct PluginParts {
     /// A plugin asked for chunks since the last tick (a chunk ticket or request): an empty
     /// server does not pause while plugins pregenerate, and a paused one resumes.
     pub plugin_chunk_work: std::sync::atomic::AtomicBool,
+}
+
+impl PluginParts {
+    /// Initializes plugin state before the world factory supplies its configured features.
+    pub fn new(
+        proxy_enabled: bool,
+        plugins: soulshale_plugin_host::PluginHost,
+        packet_tap: Arc<soulshale_protocol::tap::PacketTap>,
+    ) -> Self {
+        Self {
+            paused: std::sync::atomic::AtomicBool::new(false),
+            proxy_enabled,
+            trees: std::sync::OnceLock::new(),
+            plugins,
+            packet_tap,
+            item_stacks: Arc::default(),
+            client_views: crate::client_views::ClientViews::default(),
+            plugin_chunk_work: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl<'a> crate::Hooks<'a> {
+    /// The hooks of a world by its id.
+    pub fn of_world(plugin: &'a PluginParts, state: &'a WorldState, world: WorldId) -> Self {
+        Self::for_id(plugin, state, Some(world))
+    }
+
+    /// The hooks of the world with this dimension key.
+    pub fn of(plugin: &'a PluginParts, state: &'a WorldState, dimension: &str) -> Self {
+        Self::for_id(plugin, state, state.dimensions.world(dimension))
+    }
+
+    fn for_id(plugin: &'a PluginParts, state: &'a WorldState, world: Option<WorldId>) -> Self {
+        Self {
+            packet_frame: None,
+            host: &plugin.plugins,
+            world: world.map_or(0, |w| u32::from(w.0)),
+            generation: world
+                .and_then(|w| state.dimensions.generation(w))
+                .unwrap_or(0),
+            stacks: &plugin.item_stacks,
+            spawn: state.level.spawn_reader(),
+            weather: state.level.weather_cell(),
+        }
+    }
 }
 
 /// Work for a world's owner, with the world's ports.
@@ -186,6 +237,8 @@ impl dyn PluginFrame {
 /// A world as its owner lends it to a plugin call, implemented by the server's world: the
 /// world's game state ([`WorldPorts`]) plus what only plugins need.
 pub trait PluginPorts: WorldPorts {
+    /// Break a loaded block with this world's player, returning the removal result.
+    fn break_as_player(&mut self, player: u128, pos: soulshale_base::BlockPos) -> bool;
     /// The server's frame.
     fn plugin_frame(&self) -> Arc<dyn PluginFrame>;
 
@@ -194,16 +247,6 @@ pub trait PluginPorts: WorldPorts {
 
     /// The dimension's saved data (`<dimension>/data/`).
     fn saved_data(&self) -> &SavedDataStore;
-
-    /// The spawn the world's players respawn at, with its yaw (set with
-    /// [`WorldPorts::set_spawn`]).
-    fn spawn(&self) -> (Vec3, f32);
-
-    /// The own spawn a plugin set for the Nether or End.
-    fn own_spawn(&self) -> Option<&Spawn>;
-
-    /// Sets the own spawn of the Nether or End.
-    fn set_own_spawn(&mut self, spawn: Spawn);
 
     /// Whether the world is hardcore.
     fn hardcore(&self) -> bool;
@@ -252,14 +295,14 @@ pub trait PluginPorts: WorldPorts {
     )>;
 
     /// A plugin's action on the dragon fight; `None` when the world has none.
-    fn dragon_fight_act(
-        &mut self,
-        act: soulshale_game::mob::boss::dragon::fight::PluginAct,
-    ) -> Option<bool>;
+    fn dragon_fight_act(&mut self, act: soulshale_game::mob::PluginAct) -> Option<bool>;
 
     /// The hurts and effects of an explosion a plugin made in the level, as after one of the
     /// tick.
     fn after_explosion(&mut self);
+
+    /// Queues a respawn request for a dead player in this world.
+    fn request_respawn(&mut self, player: u128) -> bool;
 
     /// Sends `player` its world again (`respawn`: as after a respawn); false when it is not
     /// in this world.
@@ -270,7 +313,15 @@ pub trait PluginPorts: WorldPorts {
     fn reload_player(&mut self, player: u128) -> std::io::Result<bool>;
 
     /// Saves `player`'s data now; false when it is not in this world.
-    fn save_player_data(&mut self, player: u128) -> bool;
+    fn save_player_data(&mut self, player: u128) -> std::io::Result<bool>;
+
+    /// Commit a complete saved deposit or acknowledge its last receipt. False means no room.
+    fn restore_saved(
+        &mut self,
+        player: u128,
+        stack: soulshale_game::item::ItemStack,
+        receipt: u128,
+    ) -> std::io::Result<bool>;
 
     /// Saves the data of every player of the world.
     fn save_players(&mut self);
@@ -293,7 +344,7 @@ pub trait MobPorts {
     /// `world_gen_settings.dat`'s `bonus_chest`.
     fn bonus_chest(&self) -> bool;
     /// The dragon fight of the End.
-    fn fight(&self) -> Option<&soulshale_game::mob::boss::dragon::fight::DragonFight>;
+    fn fight(&self) -> Option<&soulshale_game::mob::DragonFight>;
     /// The boss bar of the boss `id` (`uuid`).
     fn boss_bar(&self, id: EntityId, uuid: u128) -> Option<&soulshale_game::boss_bar::BossBar>;
     /// The TNT limit per tick.

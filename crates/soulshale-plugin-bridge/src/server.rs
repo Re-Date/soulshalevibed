@@ -2,7 +2,7 @@
 //! to everyone and the access lists, as `/op`, `/whitelist`, `/ban` and `/ban-ip` change them.
 
 use soulshale_abi::server::{AccessEntry, ServerStats, access_list, tick_flag};
-use soulshale_abi::{Uuid as AbiUuid, WorldHandle, status};
+use soulshale_abi::{Str, Uuid as AbiUuid, WorldHandle, status};
 use soulshale_plugin_host::Text;
 use soulshale_plugin_host::api::{Caller, Error, Result, ServerGlobal};
 use soulshale_protocol::text::Component;
@@ -220,13 +220,60 @@ impl ServerGlobal for Services {
         Ok(())
     }
 
+    fn ban_entries(
+        &self,
+        _caller: &Caller<'_>,
+        list: u32,
+        out: &mut dyn FnMut(&Str),
+    ) -> Result<()> {
+        let ip = match list {
+            access_list::BAN => false,
+            access_list::IP_BAN => true,
+            _ => return Err(Error::invalid("not a ban list")),
+        };
+        let entries = self.live()?.parts().roster.access.ban_entries(ip);
+        for entry in entries {
+            out(&Str::new(&entry.to_string()));
+        }
+        Ok(())
+    }
+
+    fn idle_timeout(&self, _caller: &Caller<'_>) -> Result<i32> {
+        Ok(self.live()?.parts().roster.access.idle_timeout())
+    }
+
+    fn default_game_mode(&self, _caller: &Caller<'_>) -> Result<i32> {
+        Ok(self.live()?.parts().world.level.default_game_type())
+    }
+
+    fn request_sprint(&self, _caller: &Caller<'_>, ticks: i32) -> Result<bool> {
+        let ticks = u64::try_from(ticks)
+            .ok()
+            .filter(|n| *n > 0)
+            .ok_or_else(|| Error::invalid("sprint duration must be positive"))?;
+        let global = self.live()?;
+        let parts = global.parts();
+        let interrupted = parts.ticking.tick_rate().request_sprint(ticks);
+        let (state, _) = parts.ticking.packets();
+        parts.roster.players.broadcast(&state, None);
+        Ok(interrupted)
+    }
+
     fn tick_state(&self, _caller: &Caller<'_>) -> Result<u32> {
         let global = self.live()?;
         let rate = global.parts().ticking.tick_rate();
         let flag = |on: bool, bit: u32| if on { bit } else { 0 };
         Ok(flag(rate.is_frozen(), tick_flag::FROZEN)
             | flag(rate.is_sprinting(), tick_flag::SPRINTING)
-            | flag(rate.is_stepping(), tick_flag::STEPPING))
+            | flag(rate.is_stepping(), tick_flag::STEPPING)
+            | flag(
+                global
+                    .plugin()
+                    .paused
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                tick_flag::PAUSED,
+            )
+            | flag(global.plugin().proxy_enabled, tick_flag::PROXY_ENABLED))
     }
 
     fn set_pause_allowed(&self, caller: &Caller<'_>, allowed: bool) -> Result<()> {
@@ -380,7 +427,12 @@ impl ServerGlobal for Services {
         let shared = std::sync::Arc::clone(&global);
         // The respawn data moves to the world's own spawn (`setRespawnData` with its position).
         self.live()?.run_in_world(id, move |w| {
-            let spawn = super::block_spawn::spawn_of(w, &*shared);
+            let Some(spawn) = super::block_spawn::spawn(
+                w.level(),
+                Some(shared.parts().world.level.spawn_reader()),
+            ) else {
+                return;
+            };
             let [x, y, z] = spawn.pos;
             #[allow(
                 clippy::cast_possible_truncation,

@@ -24,6 +24,7 @@ pub use temperature::biome_info_noise;
 
 use serde_json::Value;
 use soulshale_chunk::BiomeId;
+use soulshale_data::registry::HolderSetRef;
 use soulshale_datapack::LoadedPacks;
 
 use crate::Error;
@@ -118,13 +119,13 @@ impl BiomeData {
 /// A carver holder set: an id, a `#tag` or a list of ids.
 fn carver_list(json: &Value, packs: &LoadedPacks) -> Result<Vec<String>, Error> {
     match json {
-        Value::String(s) => match s.strip_prefix('#') {
-            Some(tag) => packs
+        Value::String(s) => match HolderSetRef::parse(s) {
+            HolderSetRef::Tag(tag) => packs
                 .tags(CARVER_REGISTRY)
-                .and_then(|tags| tags.get(tag))
+                .and_then(|tags| tags.get(&*tag))
                 .cloned()
                 .ok_or_else(|| Error::new(format!("unknown carver tag #{tag}"))),
-            None => Ok(vec![s.clone()]),
+            HolderSetRef::Id(id) => Ok(vec![id.into_owned()]),
         },
         Value::Array(list) => list
             .iter()
@@ -191,5 +192,32 @@ impl BiomeRegistry {
     /// All biomes in protocol id order.
     pub fn all(&self) -> &[BiomeData] {
         &self.biomes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soulshale_platform::fs;
+
+    /// A carver `#tag` without a namespace is a `minecraft` tag (`TagKey` codec).
+    #[test]
+    fn carver_tag_without_namespace_is_a_minecraft_tag() {
+        let dir = std::env::temp_dir().join(format!("ss-carver-tag-{}", std::process::id()));
+        let data = dir.join("data/minecraft");
+        fs::create_dir_all(data.join("worldgen/carver")).unwrap();
+        fs::create_dir_all(data.join("tags/worldgen/carver")).unwrap();
+        fs::write(data.join("worldgen/carver/cave.json"), "{}").unwrap();
+        fs::write(
+            data.join("tags/worldgen/carver/underground.json"),
+            r#"{"values": ["minecraft:cave"]}"#,
+        )
+        .unwrap();
+        let packs = soulshale_datapack::load(&[dir.as_path()]).unwrap();
+        fs::remove_dir_all(&dir).ok();
+        for tag in ["#underground", "#minecraft:underground", "#:underground"] {
+            let carvers = carver_list(&Value::String(tag.into()), &packs).unwrap();
+            assert_eq!(carvers, ["minecraft:cave"], "{tag}");
+        }
     }
 }

@@ -32,6 +32,11 @@ pub mod flags {
 /// A live world a feature places into (`ServerLevel` as the feature's level, e.g. a growing
 /// sapling): writes and scheduled ticks go to the world with all their side effects.
 pub trait LiveLevel {
+    /// The level random when the feature uses it too, for draws by neighbour updates.
+    fn shared_random(&mut self) -> Option<&mut soulshale_base::random::LegacyRandom> {
+        None
+    }
+
     /// `setBlock(pos, state, flags)` in the world, with neighbour and shape updates.
     fn set_block(&mut self, pos: BlockPos, state: BlockState, flags: i32) -> bool;
     /// `scheduleTick(pos, block, delay)`.
@@ -518,7 +523,7 @@ impl<'a> WorldGenRegion<'a> {
             // `ImposterProtoChunk.setBlockState` writes nothing; the post-processing mark still
             // goes to the chunk of its position.
             if update_flags & flags::KNOWN_SHAPE == 0
-                && let Some(post) = crate::behaviour::post_process_pos(self, state, pos)
+                && let Some(post) = soulshale_block::post_process_pos(self, state, pos)
             {
                 self.mark_post_processing(post);
             }
@@ -551,7 +556,7 @@ impl<'a> WorldGenRegion<'a> {
             chunk.remove_block_entity(pos);
         }
         if update_flags & flags::KNOWN_SHAPE == 0
-            && let Some(post) = crate::behaviour::post_process_pos(self, state, pos)
+            && let Some(post) = soulshale_block::post_process_pos(self, state, pos)
         {
             self.mark_post_processing(post);
         }
@@ -660,6 +665,11 @@ impl<'a> WorldGenRegion<'a> {
             .mark_post_processing(pos.x, pos.y, pos.z);
     }
 
+    /// A created entity survives a write of another entity block until chunk promotion.
+    pub(crate) fn block_entity_id(&mut self, pos: BlockPos) -> Option<&str> {
+        self.block_entity_mut(pos)?.get("id")?.as_str()
+    }
+
     /// `getBlockEntity(pos)`: the block entity data, created from a placeholder on first access
     /// (`DUMMY` becomes the block's block entity type).
     pub fn block_entity_mut(&mut self, pos: BlockPos) -> Option<&mut Compound> {
@@ -669,6 +679,9 @@ impl<'a> WorldGenRegion<'a> {
         if matches!(tag.get("id"), Some(Tag::String(id)) if id == "DUMMY") {
             let kind = block_entity_type(state)?;
             tag.insert("id", Tag::String(kind.into()));
+            if kind == "minecraft:end_gateway" {
+                tag.insert("Age", Tag::Long(0));
+            }
         }
         Some(tag)
     }

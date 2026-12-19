@@ -10,51 +10,25 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, PlayerUse};
+
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_data::block::property::{FACING, ROTATION};
 use soulshale_data::block::{BlockId, BlockKind, BlockState};
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_protocol::text::Component;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
 use crate::item::ItemStack;
-use crate::level::{BlockEntity, Level};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 use soulshale_world::entity::EntityId;
 
 /// `SoundSource.BLOCKS`.
 const BLOCKS: u8 = 4;
-/// The 16 dye colours in `DyeColor` order.
-pub const DYE_COLORS: [&str; 16] = [
-    "white",
-    "orange",
-    "magenta",
-    "light_blue",
-    "yellow",
-    "lime",
-    "pink",
-    "gray",
-    "light_gray",
-    "cyan",
-    "purple",
-    "blue",
-    "brown",
-    "green",
-    "red",
-    "black",
-];
+pub use soulshale_item::item_name::DYE_COLORS;
 
-/// One side of a sign (`SignText`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct SignText {
-    /// The four lines.
-    pub messages: [Component; 4],
-    /// `filtered_messages`: the lines for players with text filtering, when they differ.
-    pub filtered: Option<Box<[Component; 4]>>,
-    /// `color`: a dye colour name.
-    pub color: &'static str,
-    /// `has_glowing_text`.
-    pub glowing: bool,
-}
+pub use crate::state::block::sign::{Sign, SignText};
 
 impl Default for SignText {
     fn default() -> Self {
@@ -80,7 +54,7 @@ impl SignText {
     pub fn of_component(stack: &ItemStack, id: u16) -> SignText {
         stack
             .component(id)
-            .and_then(|w| crate::item_nbt::component_to_nbt(id, w))
+            .and_then(|w| soulshale_item::item_nbt::component_to_nbt(id, w))
             .and_then(|t| match t {
                 Tag::Compound(c) => Some(SignText::load(&c)),
                 _ => None,
@@ -90,7 +64,7 @@ impl SignText {
 
     /// This side as a `sign_text_front`/`sign_text_back` component value.
     pub fn component(&self, id: u16) -> Option<Box<[u8]>> {
-        crate::item_nbt::component_from_nbt(id, &Tag::Compound(self.save()))
+        soulshale_item::item_nbt::component_from_nbt(id, &Tag::Compound(self.save()))
     }
 
     /// `hasMessage`: any non-empty line.
@@ -142,24 +116,9 @@ impl SignText {
                 .find(|d| d == color)
                 .unwrap_or("black");
         }
-        text.glowing = matches!(c.get("has_glowing_text"), Some(Tag::Byte(v)) if *v != 0);
+        text.glowing = c.get_bool_or("has_glowing_text", false);
         text
     }
-}
-
-/// A sign block entity.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Sign {
-    /// `front_text`.
-    pub front: SignText,
-    /// `back_text`.
-    pub back: SignText,
-    /// `is_waxed`.
-    pub waxed: bool,
-    /// `playerWhoMayEdit`.
-    pub editor: Option<u128>,
-    /// `allow_op_features`: the click commands run (signs of old worlds, set by the data fixers).
-    pub allow_op_features: bool,
 }
 
 impl Sign {
@@ -184,15 +143,14 @@ impl Sign {
 
     /// Loads the stored fields.
     pub fn load(&mut self, nbt: &Compound) {
-        self.allow_op_features =
-            matches!(nbt.get("allow_op_features"), Some(Tag::Byte(v)) if *v != 0);
+        self.allow_op_features = nbt.get_bool_or("allow_op_features", false);
         if let Some(Tag::Compound(c)) = nbt.get("front_text") {
             self.front = SignText::load(c);
         }
         if let Some(Tag::Compound(c)) = nbt.get("back_text") {
             self.back = SignText::load(c);
         }
-        self.waxed = matches!(nbt.get("is_waxed"), Some(Tag::Byte(v)) if *v != 0);
+        self.waxed = nbt.get_bool_or("is_waxed", false);
     }
 }
 
@@ -249,10 +207,10 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 
 /// `getYRotationDegrees`.
 fn y_rotation(state: BlockState) -> f32 {
-    if let Some(rotation) = state.int("rotation") {
+    if let Some(rotation) = state.get(ROTATION) {
         return rotation as f32 * 22.5;
     }
-    match state.direction("facing") {
+    match state.get(FACING) {
         Some(Direction::West) => 90.0,
         Some(Direction::North) => 180.0,
         Some(Direction::East) => 270.0,
@@ -453,7 +411,7 @@ pub(crate) fn open_allowed(
 
 /// The dye colour of a stack's `dye` component (patched or the item's default).
 pub(crate) fn dye_color(stack: &ItemStack) -> Option<&'static str> {
-    let id = crate::menu::station::dye_color(stack)?;
+    let id = soulshale_item::components::dye_color(stack)?;
     DYE_COLORS.get(usize::try_from(id).ok()?).copied()
 }
 
@@ -480,7 +438,7 @@ fn use_item_on(
     let chains = match state.block().info().kind {
         BlockKind::CeilingHangingSignBlock => context.face == Direction::Down,
         BlockKind::WallHangingSignBlock => {
-            let facing = state.direction("facing").unwrap_or(Direction::North);
+            let facing = state.get(FACING).unwrap_or(Direction::North);
             axis(context.face) != axis(facing)
         }
         _ => false,
@@ -539,9 +497,9 @@ fn use_item_on(
     level.block_entity_changed(pos);
     // `executeClickCommandsIfPresent` after a dye, ink or wax was applied.
     execute_click_commands(level, pos, context.player, front);
-    let events = crate::level::game_event::events();
+    let events = crate::game_events::events();
     let player = context.player;
-    let context = crate::level::game_event::GameEventContext::with_state(Some(player), state);
+    let context = crate::output::GameEventContext::with_state(Some(player), state);
     level.game_event_block(events.block_change, pos, context);
     let used = crate::stats::Stat::of(crate::stats::StatType::Used, id.0);
     level.award_stat(player, used, 1);
@@ -670,14 +628,14 @@ pub fn tick(level: &mut Level, pos: BlockPos, _state: BlockState) {
             let p = e.pos();
             let eye = Vec3::new(
                 p.x,
-                p.y + crate::player::player_eye_height(&level.entities, id),
+                p.y + crate::player_size::player_eye_height(&level.entities, id),
                 p.z,
             );
             let dx = (x - eye.x).max(eye.x - (x + 1.0)).max(0.0);
             let dy = (y - eye.y).max(eye.y - (y + 1.0)).max(0.0);
             let dz = (z - eye.z).max(eye.z - (z + 1.0)).max(0.0);
             let range =
-                crate::player::play::interaction_ranges(&player.inventory, player.game_mode).0
+                Game::interaction_ranges(level.game_data(), &player.inventory, player.game_mode).0
                     + 4.0;
             dx * dx + dy * dy + dz * dz < range * range
         })

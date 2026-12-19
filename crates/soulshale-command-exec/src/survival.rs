@@ -1,9 +1,11 @@
 //! The survival commands: `time` on the world clocks, `weather`, `gamerule` and `kill`.
 
 use soulshale_command::error::{Arg as ErrArg, CommandError};
-use soulshale_game::survival::clock::MoveResult;
-use soulshale_game::survival::rules::{Rule, RuleType};
-use soulshale_game::survival::weather::{RAIN_DELAY, RAIN_DURATION, THUNDER_DURATION, sample};
+use soulshale_data::registry::qualify;
+use soulshale_game::survival::{
+    MoveResult, RAIN_DELAY, RAIN_DURATION, Rule, RuleType, THUNDER_DURATION,
+    weather_sample as sample,
+};
 use soulshale_protocol::text::{Arg, Component};
 
 use super::Env;
@@ -30,11 +32,7 @@ pub fn clock(
 ) -> Result<(usize, String), CommandError> {
     let level = &global.world.level;
     if let Some(name) = named {
-        let id = if name.contains(':') {
-            name.to_owned()
-        } else {
-            format!("minecraft:{name}")
-        };
+        let id = qualify(name).into_owned();
         level
             .clocks()
             .index(&id)
@@ -101,7 +99,7 @@ pub fn time_set(
 ) -> Result<i32, CommandError> {
     {
         let clocks = global.world.level.clocks();
-        let current = clocks.clocks.get(clock).map_or(0, |c| c.total_ticks);
+        let current = clocks.total_ticks(clock);
         if current == i64::from(ticks) {
             return Err(error(
                 "commands.time.set.already_at_time",
@@ -144,7 +142,7 @@ pub fn time_add(
     let total = {
         let mut clocks = global.world.level.clocks();
         clocks.add_ticks(clock, ticks);
-        clocks.clocks.get(clock).map_or(0, |c| c.total_ticks)
+        clocks.total_ticks(clock)
     };
     clock_changed(global, clock);
     source.send_success(
@@ -165,20 +163,12 @@ pub fn time_set_marker(
     (clock, name): (usize, String),
     marker: &str,
 ) -> Result<i32, CommandError> {
-    let marker = if marker.contains(':') {
-        marker.to_owned()
-    } else {
-        format!("minecraft:{marker}")
-    };
+    let marker = qualify(marker).into_owned();
     let (result, before, mut total) = {
         let mut clocks = global.world.level.clocks();
-        let before = clocks.clocks.get(clock).map_or(0, |c| c.total_ticks);
+        let before = clocks.total_ticks(clock);
         let result = clocks.move_to_marker(clock, &marker);
-        (
-            result,
-            before,
-            clocks.clocks.get(clock).map_or(0, |c| c.total_ticks),
-        )
+        (result, before, clocks.total_ticks(clock))
     };
     // Paper's `TimeSkipEvent` of the move: cancelled, the clock stays; changed, it moves by the
     // plugin's amount.
@@ -289,13 +279,7 @@ pub fn time_query(
     global: &Parts<'_>,
     (clock, name): (usize, String),
 ) -> i32 {
-    let total = global
-        .world
-        .level
-        .clocks()
-        .clocks
-        .get(clock)
-        .map_or(0, |c| c.total_ticks);
+    let total = global.world.level.clocks().total_ticks(clock);
     source.send_success(
         global,
         Component::translatable_args(
@@ -315,11 +299,7 @@ pub fn time_timeline(
     timeline: &str,
     repetition: bool,
 ) -> Result<i32, CommandError> {
-    let timeline = if timeline.contains(':') {
-        timeline.to_owned()
-    } else {
-        format!("minecraft:{timeline}")
-    };
+    let timeline = qualify(timeline).into_owned();
     let value = {
         let clocks = global.world.level.clocks();
         let Some(info) = clocks.timeline(&timeline) else {
@@ -337,7 +317,7 @@ pub fn time_timeline(
                 vec![ErrArg::Str(timeline), ErrArg::Str(name)],
             ));
         }
-        let total = clocks.clocks.get(clock).map_or(0, |c| c.total_ticks);
+        let total = clocks.total_ticks(clock);
         if repetition {
             info.period_count(total)
         } else {
@@ -399,7 +379,7 @@ pub fn weather(
 fn weather_command_event(
     source: &CommandSource,
     global: &Parts<'_>,
-    before: &soulshale_game::survival::weather::WeatherData,
+    before: &soulshale_game::survival::WeatherData,
 ) {
     if !source
         .frame
@@ -484,11 +464,7 @@ pub fn game_rule_set(
             crate::source::SourceKind::Player { uuid, .. } => *uuid,
             _ => 0,
         };
-        let key = if info.name.contains(':') {
-            info.name.to_owned()
-        } else {
-            format!("minecraft:{}", info.name)
-        };
+        let key = qualify(info.name).into_owned();
         let mut ev = soulshale_game::hooks::Event {
             player,
             key,
@@ -562,9 +538,9 @@ pub fn on_game_rule_changed(
         }
     } else if rule == Rule::LIMITED_CRAFTING || rule == Rule::IMMEDIATE_RESPAWN {
         let event = if rule == Rule::LIMITED_CRAFTING {
-            soulshale_game::survival::weather::event::LIMITED_CRAFTING
+            soulshale_game::survival::LIMITED_CRAFTING
         } else {
-            soulshale_game::survival::weather::event::IMMEDIATE_RESPAWN
+            soulshale_game::survival::IMMEDIATE_RESPAWN
         };
         broadcast_all(
             global,

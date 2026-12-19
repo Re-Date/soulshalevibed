@@ -7,11 +7,11 @@ use std::sync::Arc;
 use soulshale_base::Vec3;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Args, Parsed, SuggestionsBuilder};
+use soulshale_command_exec::syntax::{CommandId, suggest};
 use soulshale_command_exec::{
     CommandFrame, CommandSource, Env, Parts, SourceKind, SurvivalAction, UnknownCommand,
     WorldPorts, WorldTask,
 };
-use soulshale_game::commands::{CommandId, suggest};
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
 use soulshale_nbt::Compound;
@@ -36,7 +36,7 @@ impl CommandFrame for Frame {
         self.run_in_world(world, move |w: &mut ServerWorld| task(w))
     }
 
-    fn save_all(&self, flush: bool, then: Box<dyn FnOnce() + Send>) -> bool {
+    fn save_all(&self, flush: bool, then: Box<dyn FnOnce(bool) + Send>) -> bool {
         let Some(handle) = self.handle.get() else {
             return false;
         };
@@ -81,7 +81,7 @@ impl CommandFrame for Frame {
 
     fn broadcast_chat(
         &self,
-        message: &soulshale_game::player::chat::ChatMessage,
+        message: &soulshale_game::player::ChatMessage,
         chat_type: &soulshale_protocol::chat::ChatTypeBound,
         log_key: &str,
     ) {
@@ -106,7 +106,7 @@ impl CommandFrame for Frame {
         from: soulshale_config::GameMode,
         to: soulshale_config::GameMode,
     ) -> bool {
-        crate::plugins::game_mode_change(self, player, from, to)
+        crate::plugins::game_mode_change(self, None, player, from, to)
     }
 
     fn player_kick(&self, world: WorldId, player: u128, reason: Component) -> Option<Component> {
@@ -165,18 +165,30 @@ impl CommandFrame for Frame {
             .execute_command(command, sender, input, args, Some(&mut view))
     }
 
-    fn has_permission(&self, player: u128, node: &str, operator: bool) -> bool {
+    fn has_permission(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<soulshale_plugin_host::Location>,
+    ) -> bool {
         self.global
             .plugin
             .plugins
-            .has_permission(player, node, operator)
+            .has_permission_at(player, node, operator, at)
     }
 
-    fn permission_answer(&self, player: u128, node: &str, operator: bool) -> Option<bool> {
+    fn permission_answer(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<soulshale_plugin_host::Location>,
+    ) -> Option<bool> {
         self.global
             .plugin
             .plugins
-            .permission_answer(player, node, operator)
+            .permission_answer_at(player, node, operator, at)
     }
 
     fn async_suggestions(&self) -> bool {
@@ -244,11 +256,12 @@ impl CommandFrame for Frame {
             let input = builder.input().to_owned();
             let args = soulshale_command_exec::dispatch::plugin_args(None, source, args, &input)
                 .unwrap_or_default();
-            let list = self.global.plugin.plugins.suggest(
+            let list = self.global.plugin.plugins.suggest_with_rotation(
                 provider,
                 &source.plugin_sender(),
                 &args,
                 builder.remaining(),
+                Some(source.rot),
             );
             builder.suggest_matching(list.iter().map(String::as_str));
             return true;
@@ -290,48 +303,22 @@ impl CommandFrame for Frame {
         level: &mut Level,
         dimension: &str,
         id: EntityId,
-        source: soulshale_game::survival::damage::DamageSource,
+        source: soulshale_game::survival::DamageSource,
         amount: f32,
     ) -> bool {
-        let mut events = Vec::new();
-        // The level random, as in the world's tick.
-        let mut random = level.lend_random();
-        let hurt = WorldSurvival::hurt(
-            &mut level.entities,
-            Some(&level.chunks),
-            &mut random,
+        WorldSurvival::hurt(
+            level,
             &self.global,
             &self.shared(),
             dimension,
             id,
             source,
             amount,
-            &mut events,
-        );
-        level.restore_random(random);
-        for (event, pos, context) in events {
-            level.game_event(event, pos, context);
-        }
-        hurt
+        )
     }
 
     fn kill_player(&self, level: &mut Level, dimension: &str, id: EntityId) {
-        let mut events = Vec::new();
-        let mut random = level.lend_random();
-        WorldSurvival::kill(
-            &mut level.entities,
-            Some(&level.chunks),
-            &mut random,
-            &self.global,
-            &self.shared(),
-            dimension,
-            id,
-            &mut events,
-        );
-        level.restore_random(random);
-        for (event, pos, context) in events {
-            level.game_event(event, pos, context);
-        }
+        WorldSurvival::kill(level, &self.global, &self.shared(), dimension, id);
     }
 
     fn settle_advancements(&self, env: &mut Env<'_>, dimension: &str) {

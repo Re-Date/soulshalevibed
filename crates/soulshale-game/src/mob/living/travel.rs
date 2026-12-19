@@ -1,5 +1,7 @@
 //! Travel and collision movement of living mobs.
 
+use crate::actions::{Game, MinecartActions, VehicleActions};
+
 use super::super::Tick;
 use super::super::physics;
 use super::{
@@ -8,6 +10,7 @@ use super::{
 };
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::{FACING, OPEN};
 use soulshale_world::entity::EntityFlags;
 
 /// `computeModifiedFriction`.
@@ -43,26 +46,31 @@ pub fn move_relative(t: &mut Tick<'_, '_>, speed: f32, input: Vec3) {
 /// the same way (`trapdoorUsableAsLadder`).
 pub fn on_climbable(t: &Tick<'_, '_>) -> bool {
     use super::super::Kind;
-    use soulshale_worldgen::behaviour::StateExt;
     match t.mob_ref().kind {
         Kind::Spider | Kind::CaveSpider => return t.mob_ref().climbing,
         k if k.is_abstract_horse() => return false,
         Kind::Phantom | Kind::HappyGhast | Kind::Ghast => return false,
         _ => {}
     }
-    let pos = t.block_pos();
-    let state = t.level.block(pos);
-    if t.env.facts.is_climbable(state.block()) {
+    climbable_at(t.level, t.env.facts, t.block_pos())
+}
+
+pub(super) fn climbable_at(
+    level: &crate::state::Level,
+    facts: &crate::survival::blocks::BlockFacts,
+    pos: BlockPos,
+) -> bool {
+    let state = level.block(pos);
+    if facts.is_climbable(state.block()) {
         return true;
     }
     if state.block().info().kind != soulshale_data::block::BlockKind::TrapDoorBlock
-        || !state.flag("open")
+        || !state.flag(OPEN)
     {
         return false;
     }
-    let below = t.level.block(BlockPos::new(pos.x, pos.y - 1, pos.z));
-    below.block() == soulshale_data::block::ids::LADDER
-        && below.direction("facing") == state.direction("facing")
+    let below = level.block(BlockPos::new(pos.x, pos.y - 1, pos.z));
+    below.block() == soulshale_data::block::ids::LADDER && below.get(FACING) == state.get(FACING)
 }
 
 /// `LivingEntity.travel`.
@@ -99,9 +107,10 @@ pub fn base_travel(t: &mut Tick<'_, '_>, input: Vec3) {
 fn float_in_liquid_while_ridden(t: &mut Tick<'_, '_>) {
     use super::super::Kind;
     let kind = t.mob_ref().kind;
-    let floats = crate::entity_tags::has(
+    let floats = crate::tags::entity_known(
+        t.level.game_data(),
         kind.type_id(),
-        crate::entity_tags::bit::CAN_FLOAT_WHILE_RIDDEN,
+        soulshale_data::tags::entity_type::CAN_FLOAT_WHILE_RIDDEN,
     )
     .unwrap_or(matches!(
         kind,
@@ -180,9 +189,12 @@ fn travel_in_air(t: &mut Tick<'_, '_>, input: Vec3) {
     // `onClimbable() || wasInPowderSnow && PowderSnowBlock.canEntityWalkOnPowderSnow(this)`.
     let snow_climb = t.mob_ref().was_in_powder_snow && {
         let m = t.mob_ref();
-        crate::effect::entity_in_tag(m.kind.type_id(), "minecraft:powder_snow_walkable_mobs")
-            || m.equipment.get(crate::item::EquipmentSlot::Feet).item
-                == soulshale_data::item::ids::LEATHER_BOOTS.0
+        crate::status::entity_in_tag(
+            t.level.game_data(),
+            m.kind.type_id(),
+            soulshale_data::tags::entity_type::POWDER_SNOW_WALKABLE_MOBS,
+        ) || m.equipment.get(crate::item::EquipmentSlot::Feet).item
+            == soulshale_data::item::ids::LEATHER_BOOTS.0
     };
     if (t.mob_ref().horizontal_collision || t.mob_ref().jumping) && (climbable || snow_climb) {
         movement.y = 0.2;
@@ -191,7 +203,7 @@ fn travel_in_air(t: &mut Tick<'_, '_>, input: Vec3) {
     if let Some(a) = t
         .mob_ref()
         .effects
-        .amplifier(crate::effect::MobEffect::LEVITATION)
+        .amplifier(soulshale_item::effect::MobEffect::LEVITATION)
     {
         y += (0.05 * f64::from(a + 1) - movement.y) * 0.2;
     } else if t.level.is_loaded(below) {
@@ -247,6 +259,7 @@ fn travel_in_fluid(t: &mut Tick<'_, '_>, input: Vec3) {
         // Depth Strider on the boots (`getAttributeValue(WATER_MOVEMENT_EFFICIENCY)`).
         let m = t.mob_ref();
         let mut walker = super::super::equipment::attribute(
+            t.level.game_data(),
             m,
             "minecraft:water_movement_efficiency",
             m.attrs.water_movement_efficiency,
@@ -262,7 +275,7 @@ fn travel_in_fluid(t: &mut Tick<'_, '_>, input: Vec3) {
         }
         if t.mob_ref()
             .effects
-            .has(crate::effect::MobEffect::DOLPHINS_GRACE)
+            .has(soulshale_item::effect::MobEffect::DOLPHINS_GRACE)
         {
             slow_down = 0.96;
         }
@@ -289,18 +302,15 @@ fn travel_in_fluid(t: &mut Tick<'_, '_>, input: Vec3) {
         if !t.exists() {
             return;
         }
-        let threshold = fluid_jump_threshold(t);
-        if t.mob_ref().fluids.lava_height <= threshold {
-            let v = t.velocity().multiply(0.5, f64::from(0.8_f32), 0.5);
-            t.set_velocity(fluid_falling_adjusted(base_gravity, falling, v));
-        } else {
-            let v = t.velocity() * 0.5;
-            t.set_velocity(v);
-        }
-        if base_gravity != 0.0 {
-            let v = t.velocity();
-            t.set_velocity(Vec3::new(v.x, v.y - base_gravity / 4.0, v.z));
-        }
+        let shallow = t.mob_ref().fluids.lava_height <= fluid_jump_threshold(t);
+        let sprinting = t.core().flags().contains(EntityFlags::SPRINTING);
+        t.set_velocity(lava_motion(
+            t.velocity(),
+            base_gravity,
+            falling,
+            shallow,
+            sprinting,
+        ));
     }
     // `jumpOutOfFluid`: 26.4 only while jumping, swimming or steered.
     let v = t.velocity();
@@ -308,7 +318,7 @@ fn travel_in_fluid(t: &mut Tick<'_, '_>, input: Vec3) {
         || t.core()
             .flags()
             .contains(soulshale_world::entity::EntityFlags::SWIMMING)
-        || crate::mob::has_controlling_passenger(t.ents, t.id);
+        || crate::mob::has_controlling_passenger(t.level.game_data(), t.ents, t.id);
     if trying && t.mob_ref().horizontal_collision {
         let probe = t
             .aabb()
@@ -318,6 +328,32 @@ fn travel_in_fluid(t: &mut Tick<'_, '_>, input: Vec3) {
         {
             t.set_velocity(Vec3::new(v.x, f64::from(0.3_f32), v.z));
         }
+    }
+}
+
+/// `travelInLava` after the move. Adding gravity also adds positive zero to both
+/// horizontal components, including a negative zero left by a collision.
+pub(crate) fn lava_motion(
+    v: Vec3,
+    gravity: f64,
+    falling: bool,
+    shallow: bool,
+    sprinting: bool,
+) -> Vec3 {
+    let m = if shallow {
+        let slowed = v.multiply(0.5, f64::from(0.8_f32), 0.5);
+        if sprinting {
+            slowed
+        } else {
+            fluid_falling_adjusted(gravity, falling, slowed)
+        }
+    } else {
+        v.multiply(0.5, 0.5, 0.5)
+    };
+    if gravity == 0.0 {
+        m
+    } else {
+        Vec3::new(m.x + 0.0, m.y - gravity / 4.0, m.z + 0.0)
     }
 }
 
@@ -358,7 +394,7 @@ fn vehicle_block_collision(t: &mut Tick<'_, '_>, delta: Vec3, movement: Vec3) {
         return;
     };
     let pos = t.pos();
-    crate::minecart::hooks::block_collision(&*hooks, t.level, t.ents, t.id, pos, delta, movement);
+    Game::block_collision(&*hooks, t.level, t.ents, t.id, pos, delta, movement);
 }
 
 /// The part of `Entity.move` after the mover's own adjustments: collide, move, the collision
@@ -372,7 +408,7 @@ pub(super) fn move_and_collide(t: &mut Tick<'_, '_>, delta: Vec3) {
     let on_ground = t.on_ground();
     let aabb = t.aabb();
     let on_lava = t.mob_ref().nav.stands_on_lava;
-    let snow = snow_collision(t.mob_ref(), aabb);
+    let snow = snow_collision(t.level.game_data(), t.mob_ref(), aabb);
     // `getEntityCollisions(this, box.expandTowards(movement).expandTowards(0, maxUpStep, 0))`.
     let mut solid = Vec::new();
     crate::block::piston::solid_entity_boxes(
@@ -417,7 +453,7 @@ pub(super) fn move_and_collide(t: &mut Tick<'_, '_>, delta: Vec3) {
     let moved_vertically = delta.y.abs() > 0.0;
     let mut vertical = t.mob_ref().vertical_collision;
     // `isLocalInstanceAuthoritative`: always, unless a player steers the mob.
-    if moved_vertically || !crate::vehicle::player_controlled(t.ents, t.id) {
+    if moved_vertically || !Game::player_controlled(t.ents, t.id) {
         vertical = delta.y != movement.y;
         let below = vertical && delta.y < 0.0;
         t.mob().vertical_collision = vertical;
@@ -513,7 +549,7 @@ fn restitute_after_collisions(
         // `bounceOn` (the shelf mushroom's sound) and the `bounce` game event.
         if effect_state.block() == soulshale_data::block::ids::SHELF_MUSHROOM {
             let pos = pos_below_affecting_movement(t);
-            crate::survival::play_sound(
+            crate::output::play_sound(
                 t.env.out,
                 None,
                 Vec3::new(
@@ -525,24 +561,29 @@ fn restitute_after_collisions(
                 soulshale_protocol::packets::play::clientbound::SoundSource::Blocks,
                 1.0,
                 1.0,
-                crate::survival::sound_seed(),
+                crate::output::sound_seed(&t.level.seeds),
             );
         }
         let pos = t.pos();
-        post_game_event(t, crate::level::game_event::events().bounce, pos, None);
+        post_game_event(t, crate::game_events::events().bounce, pos, None);
     }
     t.set_velocity(after);
 }
 
 /// The mob's powder snow collision: falling more than 2.5 blocks lands on it, powder snow
 /// walkers (`#powder_snow_walkable_mobs`, leather boots) stand on it.
-fn snow_collision(m: &super::super::MobData, aabb: Aabb) -> physics::SnowCollision {
+fn snow_collision(
+    data: Option<&soulshale_gamedata::GameData>,
+    m: &super::super::MobData,
+    aabb: Aabb,
+) -> physics::SnowCollision {
     use super::super::Kind;
     if m.fall_distance > 2.5 {
         physics::SnowCollision::Falling
-    } else if crate::entity_tags::has(
+    } else if crate::tags::entity_known(
+        data,
         m.kind.type_id(),
-        crate::entity_tags::bit::POWDER_SNOW_WALKABLE_MOBS,
+        soulshale_data::tags::entity_type::POWDER_SNOW_WALKABLE_MOBS,
     )
     .unwrap_or(matches!(
         m.kind,

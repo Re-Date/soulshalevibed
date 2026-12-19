@@ -14,19 +14,18 @@ use super::ReadWorld;
 use soulshale_abi::entities::prop as p;
 use soulshale_abi::entities::{attribute_op, item_use_end};
 use soulshale_abi::{hand, status};
-use soulshale_data::entity::ATTRIBUTES;
-use soulshale_game::effect::Operation;
-use soulshale_game::effect::attribute::Attribute;
+use soulshale_data::entity::{ATTRIBUTES, ids};
+use soulshale_data::registry::qualify;
+use soulshale_game::effect::{MobEffect, Operation, attribute::Attribute};
 use soulshale_game::entities::Entities;
 use soulshale_game::player::using;
-use soulshale_nbt::{Compound, Tag};
 use soulshale_plugin_host::Text;
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_protocol::text::Component;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::PluginWorld;
-use super::player_props::{any_entity, float, qualified, whole};
+use super::player_props::{any_entity, float, whole};
 
 type Result<T> = std::result::Result<T, i32>;
 
@@ -42,7 +41,7 @@ fn decor_like(entities: &Entities, id: EntityId) -> bool {
     entities.decor(id).is_some()
         || entities
             .mob(id)
-            .is_some_and(|m| soulshale_game::decoration::stand::is_stand(m.kind))
+            .is_some_and(|m| soulshale_game::decoration::is_stand(m.kind))
 }
 
 /// The shared flag (synched data 0) of a settable flag property: crouching, sprinting, fall
@@ -71,29 +70,38 @@ fn decor_key(prop: u32) -> Option<&'static str> {
     })
 }
 
-fn nbt_flag(data: &Compound, key: &str) -> bool {
-    data.get(key).and_then(Tag::as_i64).is_some_and(|v| v != 0)
-}
-
 /// A flag of a decoration or armor stand from its entity data.
-fn decor_flag(entities: &Entities, id: EntityId, key: &str) -> Result<f64> {
-    let data = soulshale_command_exec::entity_nbt(entities, id).ok_or(status::NOT_FOUND)?;
-    Ok(flag(nbt_flag(&data, key)))
+fn decor_flag(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    entities: &Entities,
+    id: EntityId,
+    key: &str,
+) -> Result<f64> {
+    let data =
+        soulshale_command_exec::entity_nbt(game_data, entities, id).ok_or(status::NOT_FOUND)?;
+    Ok(flag(data.get_bool_or(key, false)))
 }
 
 /// Sets a flag of a decoration or armor stand as `/data merge entity` would; `UNSUPPORTED`
 /// when the entity does not keep it.
-fn set_decor_flag(entities: &mut Entities, id: EntityId, key: &str, on: bool) -> Result<()> {
-    let old = soulshale_command_exec::entity_nbt(entities, id).ok_or(status::NOT_FOUND)?;
-    if nbt_flag(&old, key) == on {
+fn set_decor_flag(
+    seeds: &soulshale_game::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    entities: &mut Entities,
+    id: EntityId,
+    key: &str,
+    on: bool,
+) -> Result<()> {
+    let old = soulshale_command_exec::entity_nbt(data, entities, id).ok_or(status::NOT_FOUND)?;
+    if old.get_bool_or(key, false) == on {
         return Ok(());
     }
     let mut new = old.clone();
     new.insert(key, on);
-    soulshale_command_exec::apply_entity_nbt(entities, id, &new)
+    soulshale_command_exec::apply_entity_nbt(seeds, data, entities, id, &new)
         .map_err(|_| status::INVALID_ARGUMENT)?;
-    let now = soulshale_command_exec::entity_nbt(entities, id).ok_or(status::NOT_FOUND)?;
-    if nbt_flag(&now, key) == on {
+    let now = soulshale_command_exec::entity_nbt(data, entities, id).ok_or(status::NOT_FOUND)?;
+    if now.get_bool_or(key, false) == on {
         Ok(())
     } else {
         Err(status::UNSUPPORTED)
@@ -141,28 +149,24 @@ pub(super) fn entity_get(w: &impl ReadWorld, entity: u128, prop: u32) -> Result<
         p::GLIDING => return Ok(flag(flags.contains(EntityFlags::FALL_FLYING))),
         p::SWIMMING => return Ok(flag(flags.contains(EntityFlags::SWIMMING))),
         p::PORTAL_COOLDOWN => return Ok(f64::from(portal_cooldown(entities, id))),
-        p::FALL_DISTANCE => {
-            // The acting player in the events of its own packets (NoCheatPlus compares it
-            // with its own in every move event).
-            if let Some(lent) = lent_player(w, entities, id, entity) {
-                return Ok(lent.fall_distance);
-            }
-        }
         _ => {}
     }
     if let Some(key) = decor_key(prop)
         && decor_like(entities, id)
     {
-        return decor_flag(entities, id, key);
+        return decor_flag(crate::game_data_of(w).as_deref(), entities, id, key);
     }
     match prop {
         p::NO_GRAVITY => return Ok(flag(flags.contains(EntityFlags::NO_GRAVITY))),
         p::INVISIBLE => return Ok(flag(flags.contains(EntityFlags::INVISIBLE))),
-        p::GLOWING => return Ok(flag(flags.contains(EntityFlags::GLOWING))),
+        p::GLOWING => return Ok(flag(flags.contains(EntityFlags::GLOWING_TAG))),
         _ => {}
     }
-    if let Some(player) = entities.player(id) {
-        let s = &player.survival;
+    if let Some(s) = entities
+        .player(id)
+        .map(|p| &p.survival)
+        .or_else(|| w.lent_attributes(entity).map(|lent| lent.survival))
+    {
         return Ok(match prop {
             p::HEALTH | p::MAX_HEALTH | p::AIR | p::FIRE_TICKS => {
                 super::player_props::player_get(w, entity, prop)?
@@ -199,7 +203,10 @@ pub(super) fn entity_get(w: &impl ReadWorld, entity: u128, prop: u32) -> Result<
             p::NO_AI => flag(m.no_ai),
             p::PERSISTENT => flag(m.persistent),
             p::AGE if m.kind.ageable() => f64::from(m.age),
-            p::READY_TO_SHEAR => flag(soulshale_game::mob::fam::shear::ready(m)),
+            p::READY_TO_SHEAR => flag(soulshale_game::mob::shear_ready(
+                crate::game_data_of(w).as_deref(),
+                m,
+            )),
             p::TICKS_LIVED => f64::from(m.tick_count),
             // Mobs use their bow or crossbow in the main hand.
             p::ITEM_USE_HAND if m.using_item >= 0 => f64::from(hand::MAIN),
@@ -218,6 +225,80 @@ pub(super) fn entity_get(w: &impl ReadWorld, entity: u128, prop: u32) -> Result<
             .map(|t| f64::from(t.tick_count))
             .ok_or(status::INVALID_ARGUMENT),
         _ => Err(status::INVALID_ARGUMENT),
+    }
+}
+
+pub(super) fn set_glowing(entities: &mut Entities, id: EntityId, on: bool) -> Result<()> {
+    let glowing_effect = if let Some(mob) = entities.mob_mut(id) {
+        if soulshale_game::decoration::is_stand(mob.kind) {
+            soulshale_game::decoration::stand_state_mut(mob).glowing = on;
+        }
+        mob.effects.has(MobEffect::GLOWING)
+    } else if entities.store.get(id).ok_or(status::NOT_FOUND)?.kind() == ids::PLAYER {
+        let player = entities.player(id).ok_or(status::WRONG_OWNER)?;
+        player.survival.effects.has(MobEffect::GLOWING)
+    } else {
+        false
+    };
+    set_lent_glowing(entities, id, on, glowing_effect)
+}
+
+pub(super) fn set_lent_glowing(
+    entities: &mut Entities,
+    id: EntityId,
+    on: bool,
+    glowing_effect: bool,
+) -> Result<()> {
+    let decor = entities.decor(id).is_some();
+    let mut e = entities.store.get_mut(id).ok_or(status::NOT_FOUND)?;
+    if !decor {
+        e.set_flags(EntityFlags::GLOWING_TAG, on);
+    }
+    e.set_flags(EntityFlags::GLOWING, on || glowing_effect);
+    Ok(())
+}
+
+#[test]
+fn glowing_tag_and_effect_control_the_client_outline() {
+    use soulshale_game::effect::EffectInstance;
+    use soulshale_game::hooks::HookWorld;
+    use soulshale_game::player::all_entity_data;
+    use soulshale_nbt::Tag;
+
+    let stacks = crate::items::Stacks::default();
+    let mut level = crate::test_level::flat_level();
+    for (uuid, kind) in [(1, "cow"), (2, "armor_stand"), (3, "item_display")] {
+        let tag = crate::entities::parse_snbt("{Pos:[0.5d,-59.0d,0.5d]}")
+            .expect("entity")
+            .with("id", Tag::String(qualify(kind).into_owned()))
+            .with("UUID", Tag::uuid(uuid));
+        assert!(level.load_entity(tag), "{kind}");
+        let id = level.entities.store.by_uuid(uuid).expect("spawned");
+        for (on, effect) in [(true, false), (false, false), (true, false), (false, true)] {
+            if effect {
+                if kind == "item_display" {
+                    break;
+                }
+                let fx = level.entities.effects_mut(id).expect("living entity");
+                fx.force_add(EffectInstance::new(MobEffect::GLOWING, 100, 0));
+            }
+            level.entities.store.clear_sync_flags();
+            set_glowing(&mut level.entities, id, on).expect("set glowing");
+            let view = crate::LevelView::new(HookWorld::of(&level), 0, 0, &stacks);
+            assert_eq!(entity_get(&view, uuid, p::GLOWING), Ok(flag(on)));
+            assert_eq!(
+                level
+                    .save_entity(id)
+                    .expect("saved")
+                    .get_bool_or("Glowing", false),
+                on
+            );
+            let flags = level.entities.store.get(id).expect("live").flags();
+            assert_eq!(flags.contains(EntityFlags::DATA_DIRTY), !effect);
+            let data = all_entity_data(&level.entities, id).expect("metadata");
+            assert!(data.starts_with(&[0, 0]));
+            assert_eq!(data[2] & 0x40 != 0, on || effect, "{kind}");
+        }
     }
 }
 
@@ -286,10 +367,20 @@ pub(super) fn entity_set(
             | p::INVISIBLE
     );
     let on = is_flag && whole(value, 0..=1)? == 1;
+    if prop == p::GLOWING {
+        return set_glowing(w.0.entities_mut(), id, on);
+    }
     if let Some(key) = decor_key(prop)
         && decor_like(w.0.entities(), id)
     {
-        return set_decor_flag(w.0.entities_mut(), id, key, on);
+        return set_decor_flag(
+            &crate::seeds_of(&*w),
+            crate::game_data_of(&*w).as_deref(),
+            w.0.entities_mut(),
+            id,
+            key,
+            on,
+        );
     }
     let is_player = w.0.entities().player(id).is_some();
     let is_mob = w.0.entities().mob(id).is_some();
@@ -300,6 +391,11 @@ pub(super) fn entity_set(
         p::NO_GRAVITY | p::INVISIBLE | p::CUSTOM_NAME_VISIBLE
             if prop != p::CUSTOM_NAME_VISIBLE || is_player || is_mob =>
         {
+            if prop == p::INVISIBLE
+                && let Some(m) = w.0.entities_mut().mob_mut(id)
+            {
+                m.persistent_invisible = on;
+            }
             let bit = match prop {
                 p::NO_GRAVITY => EntityFlags::NO_GRAVITY,
                 p::INVISIBLE => EntityFlags::INVISIBLE,
@@ -312,20 +408,6 @@ pub(super) fn entity_set(
                     .ok_or(status::NOT_FOUND)?;
             if e.as_ref().flags().contains(bit) != on {
                 e.set_flags(bit, on);
-                e.mark_data_dirty();
-            }
-            return Ok(());
-        }
-        // Players and mobs keep no glowing tag apart from the effect's flag.
-        p::GLOWING if is_player || is_mob => return Err(status::UNSUPPORTED),
-        p::GLOWING => {
-            let mut e =
-                w.0.entities_mut()
-                    .store
-                    .get_mut(id)
-                    .ok_or(status::NOT_FOUND)?;
-            if e.as_ref().flags().contains(EntityFlags::GLOWING) != on {
-                e.set_flags(EntityFlags::GLOWING, on);
                 e.mark_data_dirty();
             }
             return Ok(());
@@ -467,7 +549,7 @@ fn set_mob(w: &mut PluginWorld<'_>, id: EntityId, prop: u32, value: f64, on: boo
             return Ok(());
         }
         // CraftBukkit: `setHealth(0)`, then `die(generic)` at once (no damage, as Paper).
-        let source = soulshale_game::survival::damage::DamageSource::of(
+        let source = soulshale_game::survival::DamageSource::of(
             w.1.parts().world.level.damage_types.generic,
         );
         let (w_level, w_frame) = w.0.level_and_frame();
@@ -476,11 +558,20 @@ fn set_mob(w: &mut PluginWorld<'_>, id: EntityId, prop: u32, value: f64, on: boo
                 Some(m) if !m.is_dead_or_dying() => m.health = 0.0,
                 _ => return,
             }
-            soulshale_game::mob::combat::blame_and_die(level, ents, e, cx, id, source);
+            soulshale_game::mob::blame_and_die(level, ents, e, cx, id, source);
         });
         return Ok(());
     }
-    let entities = w.0.entities_mut();
+    set_live_mob(w.0.entities_mut(), id, prop, value, on)
+}
+
+pub(super) fn set_live_mob(
+    entities: &mut Entities,
+    id: EntityId,
+    prop: u32,
+    value: f64,
+    on: bool,
+) -> Result<()> {
     let live_max = live_max_health(entities, id);
     let m = entities.mob_mut(id).ok_or(status::NOT_FOUND)?;
     // Whether the synched entity data changed.
@@ -573,7 +664,7 @@ pub(super) fn entity_name(w: &impl ReadWorld, entity: u128) -> Result<Option<Str
     let entities = w.entities()?;
     let id = any_entity(entities, entity)?;
     Ok(name_of(entities, id)
-        .and_then(soulshale_game::mob::nbt::component_tag)
+        .and_then(soulshale_game::mob::component_tag)
         .map(|tag| Component::from_nbt(&tag).to_json_string()))
 }
 
@@ -586,8 +677,7 @@ pub(super) fn set_entity_name(
     let encoded = match name {
         Some(text) => {
             let tag = super::component(text).to_nbt();
-            let bytes =
-                soulshale_game::mob::nbt::tag_component(&tag).ok_or(status::INVALID_ARGUMENT)?;
+            let bytes = soulshale_game::mob::tag_component(&tag).ok_or(status::INVALID_ARGUMENT)?;
             if bytes.len() > MAX_NAME_BYTES {
                 return Err(status::INVALID_ARGUMENT);
             }
@@ -697,8 +787,8 @@ fn lent_kind(entities: &Entities, id: EntityId) -> Result<soulshale_data::entity
 
 /// An attribute of the Vanilla registry by its id (`movement_speed` is
 /// `minecraft:movement_speed`).
-fn attribute_named(name: &str) -> Result<Attribute> {
-    let name = qualified(name);
+pub(super) fn attribute_named(name: &str) -> Result<Attribute> {
+    let name = qualify(name);
     ATTRIBUTES
         .iter()
         .position(|a| a.name == name)
@@ -772,12 +862,11 @@ pub(super) fn viewers(w: &PluginWorld<'_>, entity: u128) -> Result<Vec<u128>> {
 
 /// `/attribute ... base set`; a base outside the attribute's range is `INVALID_ARGUMENT`.
 pub(super) fn set_attribute_base(
-    w: &mut PluginWorld<'_>,
+    entities: &mut Entities,
     entity: u128,
     name: &str,
     value: f64,
 ) -> Result<()> {
-    let entities = w.0.entities_mut();
     let id = any_entity(entities, entity)?;
     let a = attribute_of(entities, id, name, false)?;
     // `setBaseValue` keeps any value (the attribute's value is clamped to its range); one that
@@ -793,8 +882,7 @@ pub(super) fn set_attribute_base(
 
 /// `AttributeMap.getInstance` of an attribute the entity's type has (`NOT_FOUND` for one it
 /// does not have): its instance is saved from now on.
-pub(super) fn touch_attribute(w: &mut PluginWorld<'_>, entity: u128, name: &str) -> Result<()> {
-    let entities = w.0.entities_mut();
+pub(super) fn touch_attribute(entities: &mut Entities, entity: u128, name: &str) -> Result<()> {
     let id = any_entity(entities, entity)?;
     let a = attribute_named(name)?;
     soulshale_game::effect::attribute_map::touch(entities, id, a).map_err(|e| match e {
@@ -807,29 +895,92 @@ pub(super) fn touch_attribute(w: &mut PluginWorld<'_>, entity: u128, name: &str)
 /// `... modifier remove` (`NOT_FOUND` when it is not); the value and the trackers follow
 /// with the entity's next effect sync.
 pub(super) fn attribute_modifier(
-    w: &mut PluginWorld<'_>,
+    entities: &mut Entities,
     entity: u128,
     name: &str,
     modifier: &str,
-    change: Option<(f64, u32)>,
+    change: Option<(f64, Operation)>,
 ) -> Result<()> {
     use soulshale_game::effect::attribute_map as map;
-    let entities = w.0.entities_mut();
     let id = any_entity(entities, entity)?;
     let a = attribute_of(entities, id, name, false)?;
     let Some((amount, operation)) = change else {
         return map::remove_modifier(entities, id, a, modifier, false)
             .map_err(|_| status::NOT_FOUND);
     };
-    let operation = match operation {
-        attribute_op::ADD_VALUE => Operation::AddValue,
-        attribute_op::ADD_MULTIPLIED_BASE => Operation::AddMultipliedBase,
-        attribute_op::ADD_MULTIPLIED_TOTAL => Operation::AddMultipliedTotal,
-        _ => return Err(status::INVALID_ARGUMENT),
-    };
-    if !amount.is_finite() {
-        return Err(status::INVALID_ARGUMENT);
-    }
     map::add_modifier(entities, id, a, modifier, amount, operation, false)
         .map_err(|_| status::INVALID_ARGUMENT)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum AttributeWrite<'a> {
+    Touch,
+    Base(f64),
+    Modifier(&'a str, Option<(f64, Operation)>),
+}
+
+pub(super) fn write_lent_attribute(
+    w: &mut super::LevelView<'_>,
+    entity: u128,
+    name: &str,
+    write: AttributeWrite<'_>,
+) -> soulshale_plugin_host::api::Result<()> {
+    use soulshale_game::effect::attribute_map as map;
+    use soulshale_plugin_host::api::Error;
+    if w.lent_play(entity).is_none() {
+        let entities = w.event_entities()?;
+        return match write {
+            AttributeWrite::Touch => touch_attribute(entities, entity, name),
+            AttributeWrite::Base(value) => set_attribute_base(entities, entity, name, value),
+            AttributeWrite::Modifier(id, change) => {
+                attribute_modifier(entities, entity, name, id, change)
+            }
+        }
+        .map_err(Error::code);
+    }
+    let (entities, survival) = w
+        .acting_player(entity)?
+        .entities_and_survival()
+        .ok_or_else(Error::wrong_owner)?;
+    let id = any_entity(entities, entity).map_err(Error::code)?;
+    let kind = lent_kind(entities, id).map_err(Error::code)?;
+    let attribute = attribute_named(name).map_err(Error::code)?;
+    let has = map::has_attribute(kind, attribute);
+    match write {
+        AttributeWrite::Touch => {
+            if !has {
+                return Err(Error::code(status::NOT_FOUND));
+            }
+            let base = survival
+                .effects
+                .modifiers
+                .base(attribute)
+                .unwrap_or_else(|| attribute.base_of(kind));
+            survival.attributes.entry(attribute, base);
+            Ok(())
+        }
+        AttributeWrite::Base(value) => {
+            if !has && !map::registered(entities, id, attribute) {
+                return Err(Error::code(status::INVALID_ARGUMENT));
+            }
+            let value = if value.is_finite() {
+                value
+            } else {
+                attribute.sanitize(value)
+            };
+            map::lent_base(survival, kind, attribute, value);
+            Ok(())
+        }
+        AttributeWrite::Modifier(modifier, change) => {
+            if !has && !map::registered(entities, id, attribute) {
+                return Err(Error::code(status::INVALID_ARGUMENT));
+            }
+            map::lent_modifier(survival, kind, attribute, modifier, change).map_err(|e| {
+                Error::code(match e {
+                    map::AttributeError::NoModifier => status::NOT_FOUND,
+                    _ => status::INVALID_ARGUMENT,
+                })
+            })
+        }
+    }
 }

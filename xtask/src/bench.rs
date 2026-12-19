@@ -1,6 +1,6 @@
 //! `cargo xtask bench`: the benchmark suite. Every scenario runs against Soulshale and the
 //! reference servers (Paper, Vanilla; Velocity for the proxy) on the benchmark server
-//! soulshale-bench (#186; `SOULSHALE_BENCH_HOST` overrides it) with
+//! configured by `SOULSHALE_BENCH_HOST` with
 //! the same settings (`soulshale-bench props`: seed, normal world, peaceful, view and
 //! simulation distance 10, offline mode) and a fresh world per scenario. The load bots
 //! (`tools/loadbot`) run on the benchmark server too, as in `cargo xtask loadtest`.
@@ -8,8 +8,7 @@
 //! Results: `target/bench/<time>/results.json` (full), raw per-server files under
 //! /opt/soulshale/bench/suite/<time>/ on the test server, and with `--publish` the summaries in
 //! `benchmarks/results/latest.json` and `history.json` plus the generated
-//! `benchmarks/README.md` that the documentation reads. `bench nightly` runs the whole suite
-//! for a new dev commit in a worktree and pushes the results on a branch.
+//! `benchmarks/README.md` that the documentation reads.
 //!
 //! Every server runs under the same fixed hardware profile (`soulshale-bench limit`, 4c8g; the
 //! weak scenario 1c1g), and every run records the test server's hardware and per server the
@@ -31,6 +30,7 @@ mod servers;
 use crate::loadtest::{self, Session, Target, bench_cmd, bench_json, round};
 use servers::{WORLD_SERVERS, target_of};
 
+mod chunks;
 mod gate;
 mod pins;
 pub use pins::pin_paper;
@@ -100,6 +100,9 @@ enum Kind {
     Pregen,
     /// `save-all flush` after bots flew through new terrain.
     Save,
+    /// Soulshale's chunk throughput: pre-generation, teleports and flight over an existing
+    /// world ([`chunks`]).
+    Chunks,
     /// Small container (a hardware profile of `soulshale-bench limit`); idle RSS, then one bot
     /// through the steps with the movement checks on.
     Weak {
@@ -304,6 +307,28 @@ const SCENARIOS: &[Scenario] = &[
         kind: Kind::Pregen,
     },
     Scenario {
+        name: "chunks",
+        title: "Chunk throughput: pre-generation, teleports, flight over an existing world",
+        what: "Soulshale only, measured every night. A fresh world: `/soulshale pregen` of the \
+               square of radius 512 blocks around 0, 0 (warm-up), then of the square of radius \
+               1 024 blocks around 1 000 000, 1 000 000 (16 641 chunks), once with 1 and once \
+               with 4 compute workers: chunks per second from the start until it is finished. \
+               Then, after a restart (the area is generated, nothing loaded), one bot teleports \
+               (`/tp`) to 9 points of the area 600 blocks apart: from the command until the \
+               first chunk of its new view arrived and until all of them did (median). Then 3 \
+               times, after a restart each: 5 bots in lanes 416 blocks apart fly 1 664 blocks \
+               east through the area at up to 1 000 blocks/s, waiting at every chunk they do \
+               not have yet like the game client: chunks received per second until the last \
+               one is at its end with its whole view (median of the 3).",
+        servers: &["soulshale", "soulshale-paper"],
+        headline: (
+            "chunks generated per second, 4 workers",
+            "chunks/s",
+            Better::Higher,
+        ),
+        kind: Kind::Chunks,
+    },
+    Scenario {
         name: "weak",
         title: "Weak hardware: 1 core, 1 GiB",
         what: "The server in a cgroup with a CPU quota of one core and a memory limit of \
@@ -497,7 +522,6 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         }
         ["report"] => report(root),
         ["publish", source] => publish(root, source),
-        ["nightly", rest @ ..] => nightly(root, rest),
         ["gate", rest @ ..] => gate::gate(root, rest),
         ["pins", rest @ ..] => pins::pins(root, rest),
         ["locks"] => {
@@ -508,7 +532,51 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
     }
 }
 
+fn checkout_revision(root: &Path) -> Result<(String, String, bool)> {
+    let commit = loadtest::git(root, &["rev-parse", "--short=12", "HEAD"])?;
+    let code_commit = loadtest::git(
+        root,
+        &[
+            "log",
+            "-1",
+            "--format=%h",
+            "--abbrev=12",
+            "HEAD",
+            "--",
+            ".",
+            ":(exclude)benchmarks",
+        ],
+    )?;
+    let dirty = !loadtest::git(
+        root,
+        &[
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+            "--",
+            ".",
+            ":(exclude)benchmarks",
+        ],
+    )?
+    .is_empty();
+    Ok((commit, code_commit, dirty))
+}
+
+fn probe_references(ctx: &mut Ctx, scenarios: &[&Scenario]) -> Result<()> {
+    check_references(ctx, &["paper", "vanilla"])?;
+    prepare(ctx, scenarios, true)?;
+    let ping = measure::fresh_start(ctx, "velocity", loadtest::Target::Velocity, None);
+    let proxy = bench_cmd(&ctx.host, &["stop", "velocity"]);
+    let backend = bench_cmd(&ctx.host, &["stop", "soulshale"]);
+    println!("Velocity: {}", ping?);
+    proxy?;
+    backend?;
+    Ok(())
+}
+
 fn suite(root: &Path, args: &[&str]) -> Result<()> {
+    let probe = args == ["probe"];
+    let args: &[&str] = if probe { &["proxy"] } else { args };
     let mut names = Vec::new();
     let mut only_servers: Option<Vec<String>> = None;
     let mut publish = false;
@@ -550,32 +618,7 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
         .filter(|s| names.contains(&s.name))
         .collect();
 
-    let commit = loadtest::git(root, &["rev-parse", "--short=12", "HEAD"])?;
-    let code_commit = loadtest::git(
-        root,
-        &[
-            "log",
-            "-1",
-            "--format=%h",
-            "--abbrev=12",
-            "HEAD",
-            "--",
-            ".",
-            ":(exclude)benchmarks",
-        ],
-    )?;
-    let dirty = !loadtest::git(
-        root,
-        &[
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-            "--",
-            ".",
-            ":(exclude)benchmarks",
-        ],
-    )?
-    .is_empty();
+    let (commit, code_commit, dirty) = checkout_revision(root)?;
     if publish && profile != loadtest::LIMITS {
         return Err(format!(
             "--publish keeps the fixed profile {}: results under --limits are experiments",
@@ -587,7 +630,7 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
     }
     let stamp = loadtest::command_output(Command::new("date").args(["-u", "+%Y%m%dT%H%M%SZ"]))?;
     let mut ctx = Ctx {
-        host: loadtest::bench_host(),
+        host: loadtest::bench_host()?,
         root,
         bin_dir: crate::target_dir(root).join("release-fast"),
         versions: BTreeMap::new(),
@@ -602,9 +645,13 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
         "hardware: {}",
         ctx.hardware["baseline"].as_str().unwrap_or("?")
     );
+    if probe {
+        return probe_references(&mut ctx, &scenarios);
+    }
     check_references(&mut ctx, &measured(&scenarios, only_servers.as_deref()))?;
     prepare(&ctx, &scenarios, deploy)?;
 
+    let record = !dirty && std::env::var_os("SOULSHALE_DIAGNOSE").is_none();
     let out_dir = root.join("target/bench").join(&stamp);
     let mut results = Map::new();
     for scenario in &scenarios {
@@ -621,7 +668,7 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
         for server in run {
             println!("== {} on {}", scenario.name, server);
             let result = measure(&mut ctx, scenario, server, repeat);
-            if !dirty {
+            if record {
                 let _ = loadtest::store(
                     &ctx.host,
                     &result,
@@ -647,7 +694,7 @@ fn suite(root: &Path, args: &[&str]) -> Result<()> {
     });
     let text = serde_json::to_string_pretty(&run).map_err(|e| e.to_string())?;
     crate::write(&out_dir.join("results.json"), &text)?;
-    if !dirty {
+    if record {
         // The whole run next to the raw files: `bench publish <time>` reads it from there.
         let _ = loadtest::store(
             &ctx.host,
@@ -1036,6 +1083,39 @@ fn median(mut v: Vec<f64>) -> Option<f64> {
     v.get(v.len() / 2).copied()
 }
 
+/// A storm measures the time to finish both waves. A timeout followed by a full hold
+/// window, or a saturated generator during either wave, cannot give that time.
+fn storm_invalid(r: &Value, cpus: Option<f64>) -> Option<String> {
+    let Some(cpus) = r["bot_cpus"].as_f64().or(cpus).filter(|n| *n > 0.0) else {
+        return Some("unknown load bot CPU count".into());
+    };
+    let steps = r["steps"].as_array().map_or(&[][..], Vec::as_slice);
+    for target in [1000, 2000] {
+        let Some(step) = steps.iter().find(|s| s["target"] == target) else {
+            return Some(format!("missing wave at {target} players"));
+        };
+        if step["ramp_complete"] == false {
+            return Some(format!("ramp stopped before {target} bots joined"));
+        }
+        if step["players"] != target {
+            return Some(format!(
+                "wave incomplete ({} of {target} online)",
+                step["players"]
+            ));
+        }
+        if let Some(why) = loadtest::step_invalid(step, Some(cpus)) {
+            return Some(why);
+        }
+        let Some(used) = step["ramp_bots_cpu_percent"].as_f64() else {
+            return Some("no load bot CPU measurement during the ramp".into());
+        };
+        if used >= loadtest::BOTS_SATURATED_PERCENT * cpus {
+            return Some(format!("the ramp used {used:.0} % of {cpus} bot CPUs"));
+        }
+    }
+    None
+}
+
 /// The summary number of a scenario result.
 fn headline(scenario: &Scenario, r: &Value) -> Value {
     if r["status"] == "unsupported" || r["status"] == "error" {
@@ -1053,6 +1133,7 @@ fn headline(scenario: &Scenario, r: &Value) -> Value {
         "save" => r["save_s"].clone(),
         "weak" => r["max_mspt"].clone(),
         "pregen" => r["chunks_per_s"].clone(),
+        "chunks" => r["pregen_chunks_per_s_4"].clone(),
         "proxy" => step(500).map_or(Value::Null, |s| s["cpu_percent"].clone()),
         "flight" => step(100).map_or(Value::Null, |s| s["near_missing_percent"].clone()),
         "paths" => r["steps"]
@@ -1065,6 +1146,7 @@ fn headline(scenario: &Scenario, r: &Value) -> Value {
             })
             .map_or(Value::Null, |v| json!(v)),
         "spread" => step(500).map_or(Value::Null, |s| s["mspt"]["p95"].clone()),
+        "join-storm" if storm_invalid(r, None).is_some() => Value::Null,
         "join-storm" => step(2000).map_or(Value::Null, |s| s["ramp_s"].clone()),
         "dense" => {
             let has_mspt = r["steps"]
@@ -1125,7 +1207,7 @@ fn environment(ctx: &Ctx) -> Value {
             "soulshale-paper": "the same Soulshale build with the rule profile balanced (faster than Vanilla without changes players notice: activation range, spawning and the like)",
             "paper": format!("{}, default configuration (Paper's own optimisations on), Java 25, -Xms1G -Xmx6G", paper_build(ctx)),
             "vanilla": format!("Mojang's server.jar {}, Java 25, -Xms1G -Xmx6G", ctx.jars.get("vanilla").and_then(|j| j["version"].as_str()).or_else(|| ctx.versions.get("vanilla").map(String::as_str)).unwrap_or("(version not recorded)")),
-            "velocity": "Velocity 4.3.1 build 45, Java 25, -Xms512M -Xmx2G, modern forwarding",
+            "velocity": "Velocity 4.4.1 build 1, Java 25, -Xms512M -Xmx2G, modern forwarding",
             "soulshale-proxy": "soulshale-proxy from the same commit, modern forwarding",
         },
         "reference_jars": ctx.jars,
@@ -1192,98 +1274,3 @@ fn protocol(root: &Path) -> Result<i64> {
 }
 
 // --- Scenario builds (Vanilla command syntax; the area corner is x, y, z) ---
-
-/// `cargo xtask bench nightly [--no-push]`: when dev has new code since the published results,
-/// runs the whole suite on it in the worktree target/bench/tree and commits the results there
-/// on the branch `bench/results-<date>` (pushed unless --no-push). Prints the branch. Then the
-/// load test of #88 on the same commit: 1000, 2000 and 5000 players on a quiet host at night.
-fn nightly(root: &Path, args: &[&str]) -> Result<()> {
-    let push = match args {
-        [] => true,
-        ["--no-push"] => false,
-        _ => return Err(crate::USAGE.to_owned()),
-    };
-    loadtest::git(root, &["fetch", "--quiet", "origin", "dev"])?;
-    let code = loadtest::git(
-        root,
-        &[
-            "log",
-            "-1",
-            "--format=%h",
-            "--abbrev=12",
-            "origin/dev",
-            "--",
-            ".",
-            ":(exclude)benchmarks",
-        ],
-    )?;
-    let published = loadtest::git(
-        root,
-        &["show", &format!("origin/dev:{RESULTS}/latest.json")],
-    )
-    .ok()
-    .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-    let last = published
-        .as_ref()
-        .and_then(|p| p["code_commit"].as_str())
-        .unwrap_or("");
-    if !last.is_empty() && (last.starts_with(&code) || code.starts_with(last)) {
-        println!("dev has no new code since the last run ({code}): nothing to do");
-        return Ok(());
-    }
-    let tree = root.join("target/bench/tree");
-    if tree.exists() {
-        crate::devenv::run(Command::new("git").current_dir(&tree).args([
-            "checkout",
-            "--quiet",
-            "--force",
-            "--detach",
-            "origin/dev",
-        ]))?;
-    } else {
-        crate::devenv::run(Command::new("git").current_dir(root).args([
-            "worktree",
-            "add",
-            "--detach",
-            &tree.to_string_lossy(),
-            "origin/dev",
-        ]))?;
-    }
-    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
-    let xtask = |args: &[&str]| {
-        crate::devenv::run(
-            Command::new(&cargo)
-                .current_dir(&tree)
-                .env("CARGO_TARGET_DIR", crate::target_dir(root))
-                .args(["run", "--locked", "-q", "-p", "xtask", "--"])
-                .args(args),
-        )
-    };
-    xtask(&["bench", "all", "--publish"])?;
-    let date = loadtest::command_output(Command::new("date").args(["-u", "+%Y-%m-%d"]))?;
-    let branch = format!("bench/results-{date}");
-    let git = |args: &[&str]| crate::devenv::run(Command::new("git").current_dir(&tree).args(args));
-    git(&["checkout", "--quiet", "-B", &branch])?;
-    git(&["add", "benchmarks"])?;
-    git(&[
-        "commit",
-        "--quiet",
-        "-m",
-        &format!(
-            "Benchmarks: nightly suite results for dev {code}\n\n\
-             benchmarks/results/latest.json, history.json and benchmarks/README.md from \
-             `cargo xtask bench all --publish` (#71).\n\n\
-             Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
-        ),
-    ])?;
-    if push {
-        git(&["push", "--quiet", "--force", "origin", &branch])?;
-    }
-    println!(
-        "results committed on branch {branch}{}",
-        if push { " (pushed)" } else { "" }
-    );
-    // Its results stay on the test server (/opt/soulshale/bench/results); a regression of the
-    // gate fails the nightly run after the suite results are committed.
-    xtask(&["loadtest", "--steps", "1000,2000,2500"])
-}

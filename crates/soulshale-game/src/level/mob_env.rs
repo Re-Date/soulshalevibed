@@ -8,13 +8,15 @@ use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
 
 use super::Level;
-use crate::entities::Entities;
-use crate::mob::{MobContext, WorldAction};
-use crate::survival::Effect;
-use crate::survival::blocks::{BlockAccess, BlockFacts};
-use crate::survival::damage::DamageTypes;
-use crate::survival::player::Env;
-use crate::survival::rules::GameRules;
+use crate::contact_blocks::BlockAccess;
+use crate::contact_blocks::BlockFacts;
+use crate::output::Effect;
+use crate::rules::GameRules;
+use crate::state::Entities;
+use crate::state::context::Env;
+use crate::state::context::MobContext;
+use crate::state::damage::DamageTypes;
+use crate::state::mob::world_action::WorldAction;
 
 struct Blocks<'a>(&'a Level);
 
@@ -53,6 +55,8 @@ pub fn with_mob_env<R>(
         };
         let mut env = Env {
             types,
+            data: level_ref.game_data(),
+            seeds: &level_ref.seeds,
             facts,
             blocks: &blocks,
             rules,
@@ -121,7 +125,7 @@ fn apply(level: &mut Level, out: Vec<Effect>, mut cx: MobContext) {
                     pos,
                     velocity,
                     y_rot,
-                    crate::item_entity::ItemData::new(stack, pickup_delay, None, random),
+                    crate::state::item_entity::ItemData::new(stack, pickup_delay, None, random),
                 );
                 if let Some(dropper) = dropper
                     && let Some(hooks) = level

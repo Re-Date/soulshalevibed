@@ -11,10 +11,18 @@ impl Chunks {
     pub fn checkpoint(&self, pos: ChunkPos) -> Option<CheckpointChunk> {
         let holder = self.holders.get(&pos)?;
         let chunk = holder.chunk.as_ref()?;
+        let (block_ticks, fluid_ticks) = if holder.unpromoted {
+            (chunk.block_ticks.clone(), chunk.fluid_ticks.clone())
+        } else {
+            (
+                self.block_ticks.pack(pos, self.game_time),
+                self.fluid_ticks.pack(pos, self.game_time),
+            )
+        };
         Some(CheckpointChunk {
             chunk: Arc::clone(chunk),
-            block_ticks: self.block_ticks.pack(pos, self.game_time),
-            fluid_ticks: self.fluid_ticks.pack(pos, self.game_time),
+            block_ticks,
+            fluid_ticks,
             inhabited_time: chunk.inhabited_time.saturating_add(holder.inhabited),
             last_update: self.game_time,
         })
@@ -37,7 +45,7 @@ impl Chunks {
 
     /// Starts a save round (autosave, `/save-all`): every chunk changed so far is captured by
     /// [`Chunks::autosave_step`] from the remaining time of the next ticks. A round that is
-    /// still running takes the new changes over. `then` runs once the round is committed.
+    /// still running takes the new changes over. `then` runs with the round's result.
     pub fn start_save_round(&mut self, then: Option<SavedCallback>) {
         let mut retry = self.save.start_round(self.changed.drain(..), then);
         // A chunk loaded again took the kept snapshot and is saved from its holder.
@@ -50,6 +58,16 @@ impl Chunks {
                     .is_none_or(|system| system.status(pos).is_none())
         });
         self.save.submit(&retry, false);
+    }
+
+    /// The latest commit without confirmation, including a failed synchronous save.
+    pub fn unconfirmed_commit(&self) -> Option<u64> {
+        self.save.unconfirmed()
+    }
+
+    /// Whether dropping the world could interrupt a write or discard a retained retry.
+    pub fn outstanding_writes(&self) -> bool {
+        self.save.outstanding()
     }
 
     /// Whether a save round is running.
@@ -129,7 +147,7 @@ impl Chunks {
             .spawn(0, Box::new(move || generator.prepare()));
     }
 
-    /// Runs `then` once the running save round is committed, at once if none runs.
+    /// Runs `then` with the running save round's result, at once if none runs.
     pub fn when_saved(&mut self, then: SavedCallback) {
         self.save.when_saved(then);
     }
@@ -142,8 +160,21 @@ impl Chunks {
         if !flush {
             return;
         }
-        // Jobs that write chunks finish first, so no changed chunk is busy.
-        self.wait_until(|_, system| system.in_flight == 0 && system.relighting.is_empty());
+        // Jobs that write chunks finish first, so no changed chunk is busy; so do the light
+        // updates still queued, so the light saved is the light of the blocks saved.
+        loop {
+            self.wait_until(|_, system| system.in_flight == 0 && system.relighting.is_empty());
+            if self.relight.is_empty() {
+                break;
+            }
+            let started = self.with_system(|system, world| {
+                system.start_relights(world);
+                !system.relighting.is_empty()
+            });
+            if started != Some(true) {
+                break;
+            }
+        }
         // Relights applied while waiting changed chunks too.
         self.start_save_round(None);
         let pending = self.save.take_round();
@@ -157,14 +188,7 @@ impl Chunks {
         // Every encode job submits its records first, so the commit covers them.
         self.wait_until(|chunks, _| chunks.save.is_idle());
         let round = self.save.finish_round(self.tick);
-        let (tx, rx) = mpsc::channel();
-        self.save.when_committed(
-            round,
-            Box::new(move || {
-                let _ = tx.send(());
-            }),
-        );
-        self.wait_until(|_, _| rx.try_recv().is_ok());
+        self.wait_until(|chunks, _| chunks.save.finished >= round);
     }
 
     /// Applies results until `done` holds (blocking; flush and shutdown only).

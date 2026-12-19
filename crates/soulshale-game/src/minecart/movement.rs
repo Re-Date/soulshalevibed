@@ -11,19 +11,19 @@
 
 use soulshale_base::math::{atan2, cos, floor, sin, wrap_degrees_f};
 use soulshale_base::{Aabb, BlockPos, Vec3};
+use soulshale_block::StateExt;
 use soulshale_data::block::{BlockState, ids as block_ids};
 use soulshale_world::entity::{EntityFlags, EntityId, Rotation};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{MinecartData, MinecartKind};
 use crate::block::is_rail;
 use crate::block::rail::RailShape;
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::level::signal::powered;
 use crate::mob::{MobContext, WorldAction, physics};
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 use crate::survival::inside::Movement;
-use crate::survival::player::Env;
 
 /// `AbstractMinecart.EXITS`: the two block offsets a rail shape connects, as (x, y, z).
 pub fn exits(shape: RailShape) -> ([i32; 3], [i32; 3]) {
@@ -162,6 +162,7 @@ pub(super) fn tick(
     cx: &mut MobContext,
     id: EntityId,
 ) {
+    let seeds = env.seeds;
     if ents.minecart_improvements {
         super::improved::tick(level, ents, env, cx, id);
         return;
@@ -190,12 +191,12 @@ pub(super) fn tick(
     let on_rails = is_rail(state.block());
     c.data_mut().on_rails = on_rails;
     if on_rails {
-        move_along_track(&mut c, rail_pos, state);
+        move_along_track(seeds, &mut c, rail_pos, state);
         if state.is(block_ids::ACTIVATOR_RAIL) && c.exists() {
             super::activate(c.ents, c.env, c.cx, id, powered(state));
         }
     } else {
-        come_off_track(&mut c, None);
+        come_off_track(seeds, &mut c, None);
     }
     if !c.exists() {
         return;
@@ -244,7 +245,12 @@ fn current_block_pos_or_rail_below(level: &Level, pos: Vec3) -> BlockPos {
     clippy::too_many_lines,
     reason = "ports Vanilla's `moveAlongTrack` in one piece for parity review"
 )]
-fn move_along_track(c: &mut Cart<'_, '_>, pos: BlockPos, state: BlockState) {
+fn move_along_track(
+    seeds: &crate::seeds::Seeds,
+    c: &mut Cart<'_, '_>,
+    pos: BlockPos,
+    state: BlockState,
+) {
     c.data_mut().fall_distance = 0.0;
     let start = c.pos();
     let old_pos = get_pos(c.level, start);
@@ -334,6 +340,7 @@ fn move_along_track(c: &mut Cart<'_, '_>, pos: BlockPos, state: BlockState) {
     let max = cart_max_speed(c);
     let v = c.velocity();
     move_cart(
+        seeds,
         c,
         Vec3::new(
             (scale * v.x).clamp(-max, max),
@@ -573,7 +580,11 @@ fn push_along(push: Vec3, movement: Vec3) -> Vec3 {
 
 /// `AbstractMinecart.comeOffTrack`; `path` records the moves (`movementThisTick`) with the
 /// experiment.
-pub(super) fn come_off_track(c: &mut Cart<'_, '_>, path: Option<&mut Vec<Movement>>) {
+pub(super) fn come_off_track(
+    seeds: &crate::seeds::Seeds,
+    c: &mut Cart<'_, '_>,
+    path: Option<&mut Vec<Movement>>,
+) {
     let max = cart_max_speed(c);
     let v = c.velocity();
     let mut v = Vec3::new(v.x.clamp(-max, max), v.y, v.z.clamp(-max, max));
@@ -592,8 +603,8 @@ pub(super) fn come_off_track(c: &mut Cart<'_, '_>, path: Option<&mut Vec<Movemen
     }
     c.set_velocity(v);
     match path {
-        Some(path) => super::improved::move_cart(c, v, path),
-        None => move_cart(c, v, None),
+        Some(path) => super::improved::move_cart(seeds, c, v, path),
+        None => move_cart(seeds, c, v, None),
     }
     if !c.exists() {
         return;
@@ -703,7 +714,7 @@ impl physics::Blocks for Ignoring<'_> {
         }
     }
 
-    fn border(&self) -> Option<&crate::level::border::WorldBorder> {
+    fn border(&self) -> Option<&crate::state::level::border::WorldBorder> {
         self.inner.border()
     }
 
@@ -729,7 +740,7 @@ fn root_vehicle(ents: &Entities, id: EntityId) -> EntityId {
     root
 }
 
-/// `isPushable` of the entities minecarts meet: mobs ([`crate::entities::mob_pushable`]),
+/// `isPushable` of the entities minecarts meet: mobs ([`crate::mob::living::mob_pushable`]),
 /// live players (not spectators), boats and minecarts.
 pub(super) fn pushable(
     chunks: &soulshale_world::chunks::Chunks,
@@ -737,7 +748,7 @@ pub(super) fn pushable(
     id: EntityId,
 ) -> bool {
     if let Some(m) = ents.mob(id) {
-        return crate::entities::mob_pushable(chunks, ents, id, m);
+        return crate::mob::living::mob_pushable(chunks, ents, id, m);
     }
     if let Some(p) = ents.player(id) {
         return !p.unseen() && !p.survival.is_dead_or_dying();
@@ -748,12 +759,25 @@ pub(super) fn pushable(
 /// `Entity.move(MoverType.SELF, delta)` of a minecart, then `applyEffectsFromBlocks`
 /// (`AbstractMinecart.move` without the experiment). With `path` (the experiment) the move
 /// is recorded there (`addMovementThisTick`) and the blocks do not react yet.
-pub(super) fn move_cart(c: &mut Cart<'_, '_>, delta: Vec3, path: Option<&mut Vec<Movement>>) {
+pub(super) fn move_cart(
+    seeds: &crate::seeds::Seeds,
+    c: &mut Cart<'_, '_>,
+    delta: Vec3,
+    path: Option<&mut Vec<Movement>>,
+) {
     let Some(e) = c.ents.store.get(c.id) else {
         return;
     };
     let (pos, aabb) = (e.pos(), e.aabb());
     let no_gravity = e.flags().contains(EntityFlags::NO_GRAVITY);
+    let stuck = c.data().stuck;
+    let delta = if stuck.length_sqr() > 1.0e-7 {
+        c.data_mut().stuck = Vec3::ZERO;
+        c.set_velocity(Vec3::ZERO);
+        delta.multiply(stuck.x, stuck.y, stuck.z)
+    } else {
+        delta
+    };
     let movement = collide(c, aabb, delta);
     let movement_length = movement.length_sqr();
     let mut new_pos = pos;
@@ -819,11 +843,11 @@ pub(super) fn move_cart(c: &mut Cart<'_, '_>, delta: Vec3, path: Option<&mut Vec
             if restitution > 0.0 {
                 // `bounceOn`, then `gameEvent(BOUNCE)`.
                 if effect_state.block() == block_ids::SHELF_MUSHROOM {
-                    crate::survival::player::shelf_mushroom_bounce(c.env.out, new_pos);
+                    crate::survival::player::shelf_mushroom_bounce(seeds, c.env.out, new_pos);
                 }
-                crate::survival::game_event(
+                crate::output::game_event(
                     c.env.out,
-                    crate::level::game_event::events().bounce,
+                    crate::game_events::events().bounce,
                     new_pos,
                     Some(c.id),
                 );
@@ -910,8 +934,8 @@ fn cart_fall_on(c: &mut Cart<'_, '_>, new_pos: Vec3, effect_state: BlockState, f
     if let Some(distance) = distance {
         super::fall_on(c.ents, c.env, c.cx, c.id, distance);
     }
-    c.env.out.push(crate::survival::Effect::GameEvent {
-        event: crate::level::game_event::events().hit_ground,
+    c.env.out.push(crate::output::Effect::GameEvent {
+        event: crate::game_events::events().hit_ground,
         pos: new_pos,
         context: crate::level::game_event::GameEventContext::with_state(Some(c.id), effect_state),
     });
@@ -998,6 +1022,9 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
     let mut columns = [None; 4];
     let mut count = 0;
     let mut water_visited = false;
+    let mut hazards = Vec::new();
+    let mut stuck = None;
+    let velocity = c.velocity();
     {
         let view = c.level.view();
         let facts = c.env.facts;
@@ -1011,6 +1038,28 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
             if cell.in_fluid && facts.is_water(cell.state.fluid_state()) {
                 water_visited = true;
             }
+            if cell.in_fluid && facts.is_lava(cell.state.fluid_state()) {
+                hazards.push((c.env.types.lava, 4.0));
+            }
+            if cell.in_block
+                && let Some(damage) = facts.fire_damage(cell.state)
+            {
+                hazards.push((c.env.types.in_fire, damage));
+            }
+            if cell.in_block
+                && let Some(scale) = crate::block::falling::stuck_multiplier(cell.state.block())
+            {
+                stuck = Some(scale);
+                if cell.state.is(block_ids::POWDER_SNOW) && (velocity.x != 0.0 || velocity.z != 0.0)
+                {
+                    crate::block::contact::snowflakes(
+                        c.env.random,
+                        &mut c.cx.actions,
+                        pos,
+                        cell.pos.y,
+                    );
+                }
+            }
             let column = cell.precise && cell.state.is(block_ids::BUBBLE_COLUMN);
             if cell.in_block
                 && (column || cell.state.is(block_ids::HONEY_BLOCK))
@@ -1021,6 +1070,11 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
             }
             true
         });
+    }
+    if let Some(scale) = stuck {
+        let data = c.data_mut();
+        data.stuck = scale;
+        data.fall_distance = 0.0;
     }
     for (pos, state) in columns.into_iter().flatten() {
         if state.is(block_ids::HONEY_BLOCK) {
@@ -1038,6 +1092,14 @@ pub(super) fn apply_effects_along(c: &mut Cart<'_, '_>, movements: &[Movement]) 
             c.cx.actions.push(WorldAction::BubbleColumnParticles(pos));
         } else {
             c.data_mut().fall_distance = 0.0;
+        }
+    }
+    // Lava and fire hurt once per visited cell, independently of AbstractMinecart.tick.
+    for (kind, amount) in hazards {
+        let source = super::DamageSource::of(kind);
+        super::hurt(c.ents, c.env, c.cx, id, source, amount);
+        if c.cx.discarded.contains(&id) {
+            return water_visited;
         }
     }
     let y = movements.iter().map(|m| m.to.y - m.from.y).sum();

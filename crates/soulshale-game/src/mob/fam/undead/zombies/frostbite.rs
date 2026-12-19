@@ -14,7 +14,7 @@ use crate::mob::common::{self, CommonGoal, RangedIntervals};
 use crate::mob::goals::{self, MeleeKind};
 use crate::mob::missile::{MissileData, MissileKind};
 use crate::mob::{EntityId, MobData, Tick, nav};
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::item::ids as items;
@@ -161,10 +161,11 @@ pub fn frostbite_throw(t: &mut Tick<'_, '_>, target: EntityId) {
     let zd = o.pos.z - p.z;
     let dist = (xd * xd + zd * zd).sqrt();
     // `getTrajectoryCorrectionFactor`: the gravity 0.03 times 4.
-    let correction = crate::paper_extra::default_gravity(MissileKind::IceBall.type_id()) * 4.0;
+    let correction =
+        crate::state::plugin_state::default_gravity(MissileKind::IceBall.type_id()) * 4.0;
     // `RangedAttackMob.rangedAttackUncertainty`.
     let uncertainty = (14 - t.env.difficulty as i32 * 4) as f32;
-    let mut own = crate::mob::missile::new_projectile_random();
+    let mut own = crate::mob::missile::new_projectile_random(&t.level.seeds);
     let (velocity, rot) = crate::mob::projectile::shoot(
         &mut own,
         Vec3::new(xd, yd + dist * correction, zd),
@@ -185,6 +186,7 @@ pub(super) fn freeze_target(t: &mut Tick<'_, '_>, target: EntityId) {
     if t.ents.mob(target).is_some() || t.ents.player(target).is_some() {
         let me = t.id;
         super::super::add_effect(
+            t.level.game_data(),
             t.ents,
             target,
             EffectInstance::new(MobEffect::FREEZING, 60, 0),

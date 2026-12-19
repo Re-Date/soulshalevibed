@@ -6,7 +6,6 @@
 
 use soulshale_game::item::ItemStack;
 use soulshale_game::level::Level;
-use soulshale_game::menu::container::SharedItems;
 use soulshale_plugin_host::api::{Error, Result};
 use soulshale_world::entity::EntityId;
 
@@ -81,6 +80,87 @@ fn two_slots(
     Ok((id, a, b))
 }
 
+/// The source stays intact while the spawn event runs. After it returns, both
+/// the slot and the new entity must still hold the stacks we checked.
+pub(super) struct SlotDrop {
+    source: ItemStack,
+    item: ItemStack,
+}
+
+impl SlotDrop {
+    pub(super) fn prepare(
+        source: ItemStack,
+        expected: &ItemStack,
+        count: u32,
+        nbt: &soulshale_nbt::Compound,
+    ) -> Result<Self> {
+        let n = i32::try_from(count).map_err(|_| refused())?;
+        if n <= 0
+            || n > source.count
+            || source.count != expected.count
+            || !source.same_item_same_components(expected)
+        {
+            return Err(refused());
+        }
+        let Some(soulshale_nbt::Tag::Compound(stack)) = nbt.get("Item") else {
+            return Err(refused());
+        };
+        let item = soulshale_game::inventory::stack_from_nbt(stack);
+        if item.count != n || !source.same_item_same_components(&item) {
+            return Err(refused());
+        }
+        Ok(Self { source, item })
+    }
+
+    pub(super) fn commit(
+        self,
+        level: &mut Level,
+        uuid: u128,
+        replace: impl FnOnce(&mut Level, &ItemStack, ItemStack) -> bool,
+    ) -> Result<u128> {
+        let drop = entity(&level.entities, uuid)?;
+        let rest = self.source.with_count(self.source.count - self.item.count);
+        if level
+            .entities
+            .item(drop)
+            .is_none_or(|d| d.stack != self.item)
+            || !replace(level, &self.source, rest)
+        {
+            level.entities.despawn_unspawned(drop);
+            return Err(refused());
+        }
+        Ok(uuid)
+    }
+}
+
+pub(super) fn drop_slot(
+    w: &mut PluginWorld<'_>,
+    player: u128,
+    slot: u32,
+    expected: &ItemStack,
+    count: u32,
+    pos: [f64; 3],
+    nbt: &soulshale_nbt::Compound,
+) -> Result<u128> {
+    let entities = w.0.entities();
+    let id = entity(entities, player)?;
+    if slot > 42 || entities.player(id).is_none() {
+        return Err(refused());
+    }
+    let slot = EntitySlot::Inventory(slot as usize);
+    let source = items::slot_get(entities, id, slot);
+    let drop = SlotDrop::prepare(source, expected, count, nbt)?;
+    let uuid =
+        super::entity_ops::spawn_entity(w, "minecraft:item", pos, nbt).map_err(Error::code)?;
+    let level = w.0.level_mut();
+    drop.commit(level, uuid, |level, source, rest| {
+        items::slot_get(&level.entities, id, slot) == *source
+            && items::slot_put(level, id, slot, rest, false)
+    })?;
+    soulshale_game::player::send_inventory(&mut level.entities, id);
+    Ok(uuid)
+}
+
 /// `move_slot`: moves up to `count` items between two slots of an entity.
 pub(super) fn move_slot(
     w: &mut PluginWorld<'_>,
@@ -129,12 +209,10 @@ pub(super) fn take_into(
     let id = entity(entities, holder)?;
     let a = entity_slot(entities, id, slot)?;
     let mut guard = shared.lock();
-    let SharedItems {
-        items: slots,
-        version,
-    } = &mut *guard;
-    let cell = slots
-        .get_mut(container_slot as usize)
+    let owner = entities.player_row(id).map(|_| holder);
+    let cell = guard
+        .items
+        .get(container_slot as usize)
         .ok_or_else(|| Error::invalid("the container has no such slot"))?;
     let level = w.0.level_mut();
     let source = items::slot_get(&level.entities, id, a);
@@ -147,8 +225,7 @@ pub(super) fn take_into(
     let Some(equipped) = items::slot_write(level, id, a, rest, false) else {
         return Err(refused());
     };
-    *cell = target;
-    *version += 1;
+    guard.deposit(container_slot as usize, target, owner);
     drop(guard);
     equipped.emit(level, id);
     soulshale_game::player::send_inventory(&mut level.entities, id);

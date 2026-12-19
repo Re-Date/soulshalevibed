@@ -1,13 +1,15 @@
 //! The on-death effects of a dead player (`triggerOnDeathMobEffects`).
 
+use crate::actions::{Game, MobActions, MobUndead, Spawn};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_world::entity::EntityId;
 
 use super::{WIND_CHARGED_KNOCKBACK, WIND_CHARGED_SOUND, wind_burst};
-use crate::effect::MobEffect;
-use crate::level::Level;
+use crate::state::Level;
+use soulshale_item::effect::MobEffect;
 
 /// `LivingEntity.remove(KILLED)` → `triggerOnDeathMobEffects` of a dead player (at death time
 /// 20, or when it respawns before): Oozing spawns slimes (the player's slime count against
@@ -52,16 +54,16 @@ pub fn player_death_effects(level: &mut Level, id: EntityId, cramming: i32) {
                 };
                 let network_ids = std::sync::Arc::clone(level.network_ids_arc());
                 for _ in 0..count {
-                    let seed = crate::mob::new_entity_seed();
-                    let mut slime = crate::mob::MobData::new(crate::mob::Kind::Slime, seed);
-                    crate::mob::fam::undead::cubes::set_size(&mut slime, 2, true);
-                    let seed_yaw = crate::mob::constructor_y_rot(seed);
+                    let seed = crate::seeds::new_entity_seed(&level.seeds);
+                    let mut slime = crate::state::MobData::new(crate::mob_kind::Kind::Slime, seed);
+                    Game::set_size(&mut slime, 2, true);
+                    let seed_yaw = Game::constructor_y_rot(seed);
                     slime.y_body_rot = seed_yaw;
                     let y_rot = level.random().next_float() * 360.0;
-                    let slime_id = crate::mob::spawn(
+                    let slime_id = Game::spawn_mob(
                         &mut level.entities,
                         &network_ids,
-                        crate::mob::new_uuid(),
+                        crate::seeds::new_uuid(&level.seeds),
                         Vec3::new(pos.x, pos.y + 0.5, pos.z),
                         soulshale_world::entity::Rotation {
                             y_rot,
@@ -93,8 +95,8 @@ pub fn player_death_effects(level: &mut Level, id: EntityId, cramming: i32) {
                     );
                     let below = BlockPos::new(at.x, at.y - 1, at.z);
                     if !chosen.contains(&at)
-                        && crate::block::can_be_replaced(level.block(at))
-                        && crate::block::is_face_sturdy(
+                        && crate::block_types::can_be_replaced(level.block(at))
+                        && crate::block_types::is_face_sturdy(
                             level.block(below),
                             soulshale_base::Direction::Up,
                         )

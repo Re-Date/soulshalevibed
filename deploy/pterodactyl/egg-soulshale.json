@@ -14,7 +14,6 @@
   "docker_images": {
     "Latest Minecraft": "thoenehannes/soulshale:latest",
     "Minecraft 26.4 - Beta": "thoenehannes/soulshale:mc26.4-beta",
-    "Minecraft 26.3 - Beta": "thoenehannes/soulshale:mc26.3-beta",
     "Latest Minecraft - Beta": "thoenehannes/soulshale:beta"
   },
   "file_denylist": [],
@@ -755,7 +754,7 @@
     },
     {
       "name": "Performance: Sleep › After",
-      "description": "Seconds without players after which the server sleeps (default 30 minutes); disabled never. Only a server that is paused (`pause-when-empty-seconds` of `server.properties` above 0) sleeps, at the earliest when it pauses, so no game time is lost: a paused server runs no ticks either. It stays awake while RCON, Query or the Bedrock frontend are on, and while plugins are loaded unless `with-plugins` is set (plugins whose `plugin.toml` says `sleep-safe = true`, such as the voice chat, do not count). The startup log says whether and when it sleeps. Range: 1 to 86400. Also accepts disabled. Empty: soulshale.toml decides, else the profile (balanced profile: 1800). soulshale.toml: performance.sleep.after.",
+      "description": "Seconds without players after which the server sleeps (default 30 minutes); disabled never. Only a server that is paused (`pause-when-empty-seconds` of `server.properties` above 0) sleeps, at the earliest when it pauses, so no game time is lost: a paused server runs no ticks either. It stays awake while RCON, Query or the Bedrock frontend are on, and while plugins are loaded unless `with-plugins` is set (plugins whose `plugin.toml` says `sleep-safe = true`, such as the bundled trim, voice chat, tab-list and distant-terrain plugins, do not count; Paper/Spigot plugins always do). A running backup, pregeneration or a plugin's running job (a trim) holds the sleep back until it ended. The startup log says whether and when it sleeps. Range: 1 to 86400. Also accepts disabled. Empty: soulshale.toml decides, else the profile (balanced profile: 1800). soulshale.toml: performance.sleep.after.",
       "env_variable": "SOULSHALE_PERFORMANCE__SLEEP__AFTER",
       "default_value": "",
       "user_viewable": true,
@@ -1075,7 +1074,7 @@
     },
     {
       "name": "Performance: Chunks › Packet Recompression",
-      "description": "Compresses a chunk packet again at this libdeflate level (1 to 12) once a second player loads the chunk, in the background: the first players get it at the fast network level, later ones about a tenth fewer bytes. 0 = off. Applies to every world. Range: 0 to 12. Empty: soulshale.toml decides, else the profile (balanced profile: 11). soulshale.toml: performance.chunks.packet-recompression.",
+      "description": "Compresses a chunk packet again at this libdeflate level (1 to 12) once a second player loads the chunk, in the background and only while no other background work waits for the CPU: the first players get it at the fast network level, later ones fewer bytes: at 9 about 7 % fewer, at 11 about 15 % fewer for eight times the CPU time of 9 (generated terrain). 0 = off. Applies to every world. Range: 0 to 12. Empty: soulshale.toml decides, else the profile (balanced profile: 9). soulshale.toml: performance.chunks.packet-recompression.",
       "env_variable": "SOULSHALE_PERFORMANCE__CHUNKS__PACKET_RECOMPRESSION",
       "default_value": "",
       "user_viewable": true,
@@ -2185,7 +2184,7 @@
     },
     {
       "name": "Security: Max Pending Connections",
-      "description": "Connections that have not finished logging in, in total (Vanilla: no limit). More are closed at once, so connections that never finish their login cannot take the room of players. At most 8 of them per IP address (IPv6: per /64). Range: 16 to 100000. Empty: soulshale.toml decides, else the profile (balanced profile: 256). soulshale.toml: security.max-pending-connections.",
+      "description": "Connections that have not finished logging in, in total (Vanilla: no limit), so connections that never finish their login cannot take the room of players. At most 8 of them per IP address (IPv6: per /64). More wait unread for room (as many as this limit, 8 per IP address) for up to 10 seconds; the rest are closed at once. Range: 16 to 100000. Empty: soulshale.toml decides, else the profile (balanced profile: 256). soulshale.toml: security.max-pending-connections.",
       "env_variable": "SOULSHALE_SECURITY__MAX_PENDING_CONNECTIONS",
       "default_value": "",
       "user_viewable": true,
@@ -2491,6 +2490,16 @@
       "user_viewable": true,
       "user_editable": true,
       "rules": "nullable|string|in:default,true,false",
+      "field_type": "text"
+    },
+    {
+      "name": "Movement: Too Fast Exempt",
+      "description": "Players (names or UUIDs) the \"moved too quickly\" and \"vehicle moved too quickly\" checks skip, like Vanilla skips them for the owner of a singleplayer world: a player on a slow computer hosting a server for themselves is not teleported back. Names match regardless of case; the environment variable takes a comma-separated list. Example: `too-fast-exempt = [\"Alex\", \"0f6d4b52-3b1e-4c7a-9a52-3d8c1e5f7a21\"]`. Empty checks every player. Applies to every world. Empty: soulshale.toml decides, else the profile (balanced profile: []). soulshale.toml: movement.too-fast-exempt.",
+      "env_variable": "SOULSHALE_MOVEMENT__TOO_FAST_EXEMPT",
+      "default_value": "",
+      "user_viewable": true,
+      "user_editable": true,
+      "rules": "nullable|string",
       "field_type": "text"
     },
     {

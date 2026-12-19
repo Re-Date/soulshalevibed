@@ -1,7 +1,7 @@
 //! `cargo xtask loadtest`: scaling benchmark with `tools/loadbot`.
 //!
-//! The server under test runs alone on the benchmark server soulshale-bench (#186;
-//! `soulshale@30901`, or the Paper reference `paper-loadtest` on 30900), only during the run.
+//! The server under test runs alone on the benchmark server during the run.
+//! It uses `soulshale@30901` or the Paper reference `paper-loadtest` on 30900.
 //! The bots run there too, on the CPUs the server's hardware profile leaves free
 //! (`soulshale-bench bots`), so the network between here and there plays no part. Per step of
 //! the player ramp the run records server MSPT, RSS, CPU and network throughput (from
@@ -46,6 +46,7 @@ mod charts;
 mod chunk_work;
 mod load;
 mod lock;
+mod monitor;
 mod mspt;
 mod target_run;
 mod validity;
@@ -55,8 +56,6 @@ mod validity;
 )]
 pub use charts::*;
 
-/// SSH host of the benchmark server; override with `SOULSHALE_BENCH_HOST`.
-const BENCH_HOST: &str = "soulshale-bench";
 const RESULTS: &str = "/opt/soulshale/bench/results";
 /// Where `soulshale@30901` saves its players (`--fresh-players`).
 const PLAYERS: &str = "/opt/soulshale/30901/world/players";
@@ -129,6 +128,8 @@ pub(crate) struct Options {
     pub(crate) movements: Vec<String>,
     /// Join rate and concurrent logins per step (`None`: the run's join rate).
     pub(crate) rates: Vec<Option<(f64, usize)>>,
+    /// Keep the individual ticks and cgroup counters of each hold window.
+    pub(crate) tick_samples: bool,
     pub(crate) hold: Duration,
     /// Wait between reaching a step and its measurement window.
     pub(crate) settle: Duration,
@@ -176,6 +177,7 @@ fn parse(args: &[&str]) -> Result<Options> {
         steps: DEFAULT_STEPS.to_vec(),
         movements: Vec::new(),
         rates: Vec::new(),
+        tick_samples: false,
         hold: Duration::from_secs(60),
         settle: Duration::ZERO,
         join_rate: 20.0,
@@ -283,7 +285,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         return report(files);
     }
     let o = parse(args)?;
-    let host = bench_host();
+    let host = bench_host()?;
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     let mut build = vec!["build", "--locked", "--profile", o.profile, "-p", "loadbot"];
     if o.deploy && o.binary.is_none() && o.targets.contains(&Target::Soulshale) {
@@ -405,6 +407,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<()> {
         // Runs with rules, plugins or another binary stay out of the history the gate
         // compares with, and so do runs whose bots did not join.
         if !dirty
+            && std::env::var_os("SOULSHALE_DIAGNOSE").is_none()
             && !with_rules
             && !with_plugins
             && o.binary.is_none()
@@ -464,6 +467,8 @@ pub(crate) enum Sample {
     /// RSS KiB, CPU ticks, net rx bytes, net tx bytes, then from `/proc/<pid>/io` read
     /// syscalls, bytes read from storage and bytes written to storage (0 from older monitors).
     Stats(f64, [u64; 7]),
+    /// Cumulative cgroup `nr_periods`, `nr_throttled` and `throttled_usec`.
+    CpuStat(f64, [u64; 3]),
     /// A tick in nanoseconds (Soulshale).
     Tick(f64, u64),
     /// `/tick query` P50, P95, P99 and mean in milliseconds (Paper and Vanilla,
@@ -674,6 +679,7 @@ pub(crate) struct Session {
     host: String,
     start: Instant,
     pub(crate) data: Arc<Mutex<Collected>>,
+    pub(crate) phases: Vec<Value>,
     monitor: Child,
     bot: Child,
     bot_in: ChildStdin,
@@ -692,13 +698,14 @@ impl Session {
         }));
         let mut monitor = Command::new("ssh")
             .args([host, "soulshale-loadtest-monitor", &target.unit()])
+            .args(o.tick_samples.then_some("cpu-stat"))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("ssh: {e}"))?;
         let monitor_out = monitor.stdout.take().ok_or("no monitor output")?;
         let d = Arc::clone(&data);
-        std::thread::spawn(move || read_monitor(monitor_out, start, &d));
+        std::thread::spawn(move || monitor::read_monitor(monitor_out, start, &d));
 
         // `soulshale-bench bots` runs the installed loadbot against 127.0.0.1 on the CPUs the
         // server does not use; stdin and stdout go through SSH.
@@ -737,6 +744,7 @@ impl Session {
             host: host.to_owned(),
             start,
             data,
+            phases: Vec::new(),
             monitor,
             bot,
             bot_in,
@@ -793,7 +801,7 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         }
         session.bot(&format!("target {n}"))?;
         let ramp_start = session.now();
-        session.wait_online(n)?;
+        let ramp_complete = session.wait_online(n)?;
         let ramp_end = session.now();
         std::thread::sleep(o.settle);
         let hold_start = session.now();
@@ -801,12 +809,22 @@ pub(crate) fn ramp(o: &Options, session: &mut Session) -> Result<Vec<Value>> {
         std::thread::sleep(o.hold);
         let hold_end = session.now();
         let work_end = chunk_work::now(&session.host, session.target);
-        let mut step = session.window(n, ramp_start, hold_start, hold_end)?;
+        let mut step = {
+            let d = session.data.lock().map_err(|_| "poisoned")?;
+            let step = aggregate(&d, session.target, n, ramp_start, hold_start, hold_end);
+            if o.tick_samples {
+                session
+                    .phases
+                    .push(mspt::phase(&d, hold_start, hold_end, spec, &step["mspt"]));
+            }
+            step
+        };
         if let (Some(a), Some(b)) = (work_start, work_end) {
             step["server"]["chunk_work"] = chunk_work::step(&a, &b);
         }
         step["command"] = command_latency(&session.host, session.target);
         step["movement"] = json!(spec);
+        step["ramp_complete"] = json!(ramp_complete);
         step["ramp_s"] = round(Some(ramp_end - ramp_start));
         // The most bots online at any time of the step: what a step that broke off reached
         // (its hold window may have none left).
@@ -916,84 +934,6 @@ fn slow_commands(run: &Value) -> Vec<String> {
             ))
         })
         .collect()
-}
-
-fn read_monitor(out: impl std::io::Read, start: Instant, data: &Mutex<Collected>) {
-    for line in BufReader::new(out).lines().map_while(std::io::Result::ok) {
-        let t = start.elapsed().as_secs_f64();
-        let mut words = line.split_whitespace();
-        let kind = words.next();
-        let Ok(mut d) = data.lock() else { return };
-        match kind {
-            Some("H") => d.clock_ticks = words.next().and_then(|w| w.parse().ok()).unwrap_or(100),
-            Some("S") => {
-                let v: Vec<u64> = words.filter_map(|w| w.parse().ok()).collect();
-                match v[..] {
-                    [rss, cpu, rx, tx] => {
-                        d.server.push(Sample::Stats(t, [rss, cpu, rx, tx, 0, 0, 0]));
-                    }
-                    [rss, cpu, rx, tx, syscr, read, write] => d
-                        .server
-                        .push(Sample::Stats(t, [rss, cpu, rx, tx, syscr, read, write])),
-                    _ => {}
-                }
-            }
-            Some("T") => {
-                if let Some(ns) = words.next().and_then(|w| w.parse().ok()) {
-                    d.server.push(Sample::Tick(t, ns));
-                }
-            }
-            Some("Q") => {
-                // "... Percentiles: P50: 1.2ms P95: 3.4ms P99: 5.6ms. Sample: 100"
-                let p = |key: &str| {
-                    line.split(key)
-                        .nth(1)
-                        .and_then(|r| r.split("ms").next())
-                        .and_then(|v| v.trim().parse::<f64>().ok())
-                };
-                if let (Some(a), Some(b), Some(c)) = (p("P50:"), p("P95:"), p("P99:")) {
-                    let mean = p("Average time per tick:").unwrap_or(f64::NAN);
-                    d.server.push(Sample::Query(t, [a, b, c, mean]));
-                }
-            }
-            Some("F") => {
-                let after = |key: &str| {
-                    line.split(key)
-                        .nth(1)
-                        .and_then(|r| r.split_whitespace().next())
-                        .and_then(|v| v.trim_end_matches('%').replace(',', "").parse::<f64>().ok())
-                };
-                let parts: Vec<&str> = line.split(" MSPT").collect();
-                let worst = parts.split_last().and_then(|(_, before)| {
-                    before
-                        .iter()
-                        .filter_map(|part| {
-                            part.rsplit(' ')
-                                .next()?
-                                .replace(',', "")
-                                .parse::<f64>()
-                                .ok()
-                        })
-                        .reduce(f64::max)
-                });
-                if let (Some(low), Some(median)) =
-                    (after("Lowest Region TPS:"), after("Median Region TPS:"))
-                {
-                    d.server.push(Sample::Regions(
-                        t,
-                        [
-                            low,
-                            median,
-                            worst.unwrap_or(0.0),
-                            after("Utilisation:").unwrap_or(f64::NAN),
-                            after("Total regions:").unwrap_or(f64::NAN),
-                        ],
-                    ));
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// The metrics of one step: server values over the hold window, join latencies over the
@@ -1375,9 +1315,9 @@ fn wait_for_port(host: &str, port: u16, timeout: Duration) -> Result<()> {
     .map_err(|_| format!("{host}:{port} did not open within {secs} s"))
 }
 
-/// SSH host of the benchmark server: `SOULSHALE_BENCH_HOST`, else soulshale-bench.
-pub(crate) fn bench_host() -> String {
-    std::env::var("SOULSHALE_BENCH_HOST").unwrap_or_else(|_| BENCH_HOST.to_owned())
+pub(crate) fn bench_host() -> Result<String> {
+    std::env::var("SOULSHALE_BENCH_HOST")
+        .map_err(|_| "set SOULSHALE_BENCH_HOST to the benchmark SSH host".into())
 }
 
 /// Installs a binary from here as /opt/soulshale/bench/bin/<name> on the benchmark server.

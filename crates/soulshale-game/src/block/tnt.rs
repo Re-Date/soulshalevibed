@@ -10,21 +10,22 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use std::cell::RefCell;
+use crate::actions::{ExperienceOrbActions, Game, MobLiving, PlayerUse};
 
 use crate::hooks::codes::tnt_cause;
 use soulshale_base::math::{floor, lerp};
-use soulshale_base::random::{LegacyRandom, RandomSource};
+use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
+use soulshale_block::{Class, StateExt, class_of_block};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::{EntityFlags, EntityId, NewEntity};
-use soulshale_worldgen::behaviour::{Class, StateExt, class_of_block};
 
 use super::{BlockBehaviour, falling, sound_id};
-use crate::entities::PrimedTntData;
-use crate::level::explosion::BlockInteraction;
-use crate::level::{Level, SOUND_BLOCKS};
+use crate::output::SOUND_BLOCKS;
+use crate::state::entities::PrimedTntData;
+use crate::state::level::Level;
+use soulshale_gamedata::explosion::BlockInteraction;
 
 /// `PrimedTnt.DEFAULT_FUSE_TIME`.
 pub const DEFAULT_FUSE: i32 = 80;
@@ -58,9 +59,9 @@ fn use_item_on(
         return ItemInteraction::TryWithEmptyHand;
     }
     let allowed = ctx.may_build
-        || crate::player::play::game_data().is_some_and(|data| {
-            crate::player::play::adventure_allows(
-                &data,
+        || level.game_data().is_some_and(|data| {
+            Game::adventure_allows(
+                data,
                 Some(level),
                 stack.component(soulshale_protocol::components::ids::CAN_BREAK),
                 pos,
@@ -84,15 +85,15 @@ fn use_item_on(
     let allowed = allowed && may_prime(level, pos, tnt_cause::PLAYER, Some(ctx.player), None);
     if allowed {
         prime(level, pos, Some(ctx.player));
-        level.set_block(pos, BlockState::AIR, crate::level::update::ALL_IMMEDIATE);
+        level.set_block(pos, BlockState::AIR, crate::update::ALL_IMMEDIATE);
         // 26.4: the item's own use sound after the block is gone.
         if id == items::FLINT_AND_STEEL {
             let pitch =
                 soulshale_base::random::RandomSource::next_float(level.random()) * 0.4 + 0.8;
             let sound = super::sound_id("item.flintandsteel.use");
-            level.play_block_sound(None, pos, sound, crate::level::SOUND_PLAYERS, 1.0, pitch);
+            level.play_block_sound(None, pos, sound, crate::output::SOUND_PLAYERS, 1.0, pitch);
         } else {
-            crate::player::play::item_use::play_fire_charge_sound(level, pos);
+            Game::play_fire_charge_sound(level, pos);
         }
         if id == items::FLINT_AND_STEEL {
             if !ctx.infinite {
@@ -182,7 +183,7 @@ pub fn prime(level: &mut Level, pos: BlockPos, source: Option<EntityId>) -> bool
         1.0,
         1.0,
     );
-    level.game_event_at(source, crate::level::game_event::events().prime_fuse, pos);
+    level.game_event_at(source, crate::game_events::events().prime_fuse, pos);
     true
 }
 
@@ -223,7 +224,7 @@ pub(crate) fn spawn_primed(
     );
     let fuse = fuse.map_or(DEFAULT_FUSE, |f| f(level));
     let network_id = level.network_ids().next();
-    let mut new = NewEntity::new(entity_ids::TNT, network_id, insecure_uuid(), at);
+    let mut new = NewEntity::new(entity_ids::TNT, network_id, insecure_uuid(&level.seeds), at);
     new.velocity = velocity;
     let id = level.entities.spawn_primed_tnt(
         new,
@@ -247,38 +248,9 @@ pub(crate) fn spawn_primed(
 }
 
 /// `Mth.createInsecureUUID(entity.random)`: entities draw their UUID from their own random,
-/// not the level's, so spawning one does not shift the level random.
-pub fn insecure_uuid() -> u128 {
-    if let Some(uuid) = crate::mob::parity_uuid() {
-        return uuid;
-    }
-    thread_local! {
-        static RANDOM: RefCell<LegacyRandom> = RefCell::new(LegacyRandom::new(seed()));
-    }
-    /// `RandomSupport.generateUniqueSeed`: a process-wide uniquifier mixed with the time, so
-    /// two threads never share a sequence.
-    fn seed() -> i64 {
-        static UNIQUIFIER: std::sync::atomic::AtomicI64 =
-            std::sync::atomic::AtomicI64::new(8_682_522_807_148_012);
-        let unique = UNIQUIFIER
-            .update(
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-                |u| u.wrapping_mul(1_181_783_497_276_652_981),
-            )
-            .wrapping_mul(1_181_783_497_276_652_981);
-        let nanos = soulshale_platform::time::wall()
-            .duration_since(soulshale_platform::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        unique ^ nanos as i64 ^ 0x5DEE_CE66
-    }
-    RANDOM.with_borrow_mut(|random| {
-        let most = random.next_long() as u64;
-        let least = random.next_long() as u64;
-        let most = (most & !0xF000) | 0x4000;
-        let least = (least & !0xC000_0000_0000_0000) | 0x8000_0000_0000_0000;
-        (u128::from(most) << 64) | u128::from(least)
-    })
+/// not the level's, so spawning one does not shift the level random ([`crate::seeds::Seeds::uuid`]).
+pub fn insecure_uuid(seeds: &crate::seeds::Seeds) -> u128 {
+    seeds.uuid()
 }
 
 /// The state a piston moves for a pushed block (`PistonBaseBlock.moveBlocks` puts the state it
@@ -312,22 +284,21 @@ fn inside_way(
     level: &mut Level,
     id: EntityId,
     dims: soulshale_world::entity::Dimensions,
-    way: crate::survival::inside::Movement,
+    way: crate::contact_inside::Movement,
 ) -> bool {
     // `makeStuckInBlock` of cobweb and powder snow on the way; the honey blocks touched.
     let mut stuck = None;
     let mut honey = [None; 4];
     let mut water_visited = false;
-    crate::survival::inside::Walker {
+    crate::contact_inside::Walker {
         blocks: &level.view(),
-        facts: Some(crate::survival::blocks::fluid_facts()),
+        facts: Some(crate::contact_blocks::fluid_facts()),
         dims,
         fast_fall: false,
     }
     .walk(&[way], |cell| {
         // `visitedFluidDuringMovement`.
-        if cell.in_fluid
-            && crate::survival::blocks::fluid_facts().is_water(cell.state.fluid_state())
+        if cell.in_fluid && crate::contact_blocks::fluid_facts().is_water(cell.state.fluid_state())
         {
             water_visited = true;
         }
@@ -408,9 +379,9 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
         velocity = velocity + Vec3::new(0.0, -gravity, 0.0);
     }
     // The fluids of the last `updateFluidInteraction`: their fall distance multiplier.
-    let contact = crate::survival::blocks::fluid_contact(
+    let contact = crate::contact_blocks::fluid_contact(
         &level.view(),
-        crate::survival::blocks::fluid_facts(),
+        crate::contact_blocks::fluid_facts(),
         aabb,
         pos,
     );
@@ -446,9 +417,9 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
     }
     // `applyEffectsFromBlocks`: the blocks on the way of the move react.
     let way = if new_pos == pos {
-        crate::survival::inside::Movement::still(pos)
+        crate::contact_inside::Movement::still(pos)
     } else {
-        crate::survival::inside::Movement {
+        crate::contact_inside::Movement {
             from: pos,
             to: new_pos,
             original: Some(delta),
@@ -478,7 +449,7 @@ pub fn tick_entity(level: &mut Level, id: EntityId) {
             id,
             new_pos,
             on_state,
-            crate::level::SOUND_NEUTRAL,
+            crate::output::SOUND_NEUTRAL,
         );
     }
     let Some(entity) = level.entities.store.get(id) else {
@@ -529,9 +500,9 @@ fn push_by_fluids(level: &mut Level, id: EntityId, velocity: Vec3) -> Vec3 {
     };
     let aabb = entity.aabb();
     let eye = entity.pos() + Vec3::new(0.0, f64::from(0.15_f32), 0.0);
-    let (contact, currents) = crate::mob::living::fluid_currents(
+    let (contact, currents) = Game::fluid_currents(
         level,
-        crate::survival::blocks::BlockFacts::fluids_only(),
+        crate::contact_blocks::BlockFacts::fluids_only(),
         aabb,
         eye,
     );
@@ -543,7 +514,7 @@ fn push_by_fluids(level: &mut Level, id: EntityId, velocity: Vec3) -> Vec3 {
         was_tracked = d.fluid_tracked;
         d.fluid_tracked = contact.tracked();
     }
-    let scale = crate::experience_orb::lava_current_scale(level);
+    let scale = Game::lava_current_scale(level);
     let fluids = (contact.in_water(), contact.in_lava());
     currents.apply(velocity, fluids, was_tracked, scale)
 }
@@ -568,12 +539,12 @@ fn explode(level: &mut Level, id: EntityId, pos: Vec3, data: PrimedTntData, fire
         return;
     };
     // `USED_PORTAL_DAMAGE_CALCULATOR` after a portal.
-    let style = crate::level::explosion::ExplosionStyle {
+    let style = soulshale_gamedata::explosion::ExplosionStyle {
         fire,
         resistance: if data.used_portal {
-            crate::level::explosion::BlockResistance::UsedPortal
+            soulshale_gamedata::explosion::BlockResistance::UsedPortal
         } else {
-            crate::level::explosion::BlockResistance::Default
+            soulshale_gamedata::explosion::BlockResistance::Default
         },
         ..Default::default()
     };
@@ -675,9 +646,9 @@ fn move_self(
     }
     if bounced {
         level.game_event(
-            crate::level::game_event::events().bounce,
+            crate::game_events::events().bounce,
             new_pos,
-            crate::level::game_event::GameEventContext::of(Some(id)),
+            crate::output::GameEventContext::of(Some(id)),
         );
     }
     Moved {

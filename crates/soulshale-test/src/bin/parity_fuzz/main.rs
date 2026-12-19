@@ -585,26 +585,32 @@ fn evaluate(
 
 /// Where a replayed player of the scenario `text` stops following its recorded moves in
 /// Vanilla's trace `expected`.
-fn stray(text: &str, expected: &Trace) -> Option<soulshale_test::follow::Stray> {
+fn stray(text: &str, expected: &Trace) -> Option<(u32, String)> {
     let scenario: Value = serde_json::from_str(text).ok()?;
-    soulshale_test::follow::stray(&scenario, expected)
+    let moves = soulshale_test::follow::stray(&scenario, expected).map(|s| (s.tick, s.to_string()));
+    moves
+        .into_iter()
+        .chain(soulshale_test::follow::encounter_mismatch(
+            &scenario, expected,
+        ))
+        .min_by_key(|s| s.0)
 }
 
 /// `outcome` for a replay whose player strays: a divergence or a Soulshale failure before the
 /// stray stays, anything after it compares a session that did not happen.
-fn with_stray(outcome: Outcome, stray: Option<soulshale_test::follow::Stray>) -> Outcome {
+fn with_stray(outcome: Outcome, stray: Option<(u32, String)>) -> Outcome {
     let Some(stray) = stray else {
         return outcome;
     };
     let before = match &outcome {
-        Outcome::Diverges(t, ..) => *t < stray.tick,
+        Outcome::Diverges(t, ..) => *t < stray.0,
         Outcome::SoulshaleError(_) => true,
         _ => false,
     };
     if before {
         outcome
     } else {
-        Outcome::Strays(stray.to_string())
+        Outcome::Strays(stray.1)
     }
 }
 
@@ -863,20 +869,36 @@ fn shrink(
             Outcome::Diverges(t, ..) => *t,
             _ => best["ticks"].as_u64().unwrap_or(0) as u32,
         };
-        let candidates = fuzz::shrink_candidates(&best, first, granularity);
-        if candidates.is_empty() {
+        // A session can have dozens of inventory variants with the same long action list.
+        let limit = if args.progress.is_some() {
+            args.jobs.max(1)
+        } else {
+            usize::MAX
+        };
+        let mut batch = Vec::new();
+        let mut hit = None;
+        let mut check = |batch: &mut Vec<(String, Value)>| {
+            let outcomes = evaluate(args, recorders, dir, batch);
+            let found = batch
+                .drain(..)
+                .zip(outcomes)
+                .find(|(_, o)| o.signature().as_deref() == Some(signature.as_str()));
+            hit = hit.take().or(found);
+        };
+        let mut count = 0;
+        fuzz::visit_shrink_candidates(&best, first, granularity, |candidate| {
+            batch.push((format!("{name}_r{round}_{count}"), candidate));
+            count += 1;
+            if batch.len() == limit {
+                check(&mut batch);
+            }
+        });
+        if count == 0 {
             break;
         }
-        let batch: Vec<(String, Value)> = candidates
-            .into_iter()
-            .enumerate()
-            .map(|(i, c)| (format!("{name}_r{round}_{i}"), c))
-            .collect();
-        let outcomes = evaluate(args, recorders, dir, &batch);
-        let hit = batch
-            .into_iter()
-            .zip(outcomes)
-            .find(|(_, o)| o.signature().as_deref() == Some(signature.as_str()));
+        if !batch.is_empty() {
+            check(&mut batch);
+        }
         match hit {
             Some(((_, s), o)) if size(&s) < size(&best) => {
                 best = s;

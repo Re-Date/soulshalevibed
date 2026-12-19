@@ -14,6 +14,8 @@
 pub mod ai;
 pub mod anger;
 
+use crate::actions::{Game, LightningActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_data::entity::ids as entity_ids;
@@ -24,16 +26,16 @@ use self::anger::{AngerLevel, AngerManagement, SuspectState};
 use super::data;
 use crate::block::sculk_vibration::{self, Listenable, Vibration, VibrationData};
 use crate::effect::{EffectInstance, MobEffect};
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::level::game_event::{EntityListener, GameEventContext, Listener, containing};
 use crate::mob::brain::{Brain, MemValue, MemoryType as M, Tracker};
+use crate::state::Entities;
+use crate::state::Level;
 
 /// The warden's memories: its brain.
 type Memories = Brain;
 use crate::mob::{Kind, MobContext, MobData, Tick, WorldAction};
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
 /// `Warden.VibrationUser.GAME_EVENT_LISTENER_RANGE`.
 const LISTENER_RANGE: i32 = 16;
@@ -59,20 +61,7 @@ pub const DIGGING_COOLDOWN: i64 = 1200;
 /// `WardenAi.DISTURBANCE_LOCATION_EXPIRY_TIME`.
 const DISTURBANCE_EXPIRY: i64 = 100;
 
-/// The kind state.
-#[derive(Debug, Default)]
-pub struct State {
-    /// `angerManagement`.
-    pub anger: AngerManagement,
-    /// `vibrationData`.
-    pub vibration: VibrationData,
-    /// The source and projectile owner UUIDs of its vibrations (`VibrationInfo`).
-    pub vibration_uuids: Option<Box<crate::block::sculk_vibration::LoadedUuids>>,
-    /// The registered game event listener.
-    pub listener: Option<Listener>,
-    /// `CLIENT_ANGER_LEVEL`.
-    pub client_anger: i32,
-}
+pub use crate::state::mob::boss::warden::{LevelAction, State};
 
 impl Clone for State {
     /// Kind states are cloned only for copies of a whole mob (tests).
@@ -85,28 +74,6 @@ impl Clone for State {
             client_anger: self.client_anger,
         }
     }
-}
-
-/// Level changes of the warden and sculk machinery, applied right after the mob tick that
-/// queued them (the tick only reads the level).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum LevelAction {
-    /// `gameEvent(event, pos, context)`.
-    GameEvent {
-        event: u16,
-        pos: Vec3,
-        context: GameEventContext,
-    },
-    /// Moves a game event listener between sections.
-    Listener {
-        remove: Option<Listener>,
-        add: Option<Listener>,
-    },
-    /// A mob died next to a sculk catalyst: the catalyst takes its experience.
-    SculkDeath { pos: Vec3, experience: i32 },
-    /// A lightning bolt at `pos` (`summon_entity` of Channeling); `cause` is the player who
-    /// owns the enchanted item (`setCause`).
-    Lightning { pos: Vec3, cause: Option<EntityId> },
 }
 
 impl LevelAction {
@@ -131,7 +98,7 @@ impl LevelAction {
                 crate::block::sculk_catalyst::on_mob_death(level, pos, experience);
             }
             LevelAction::Lightning { pos, cause } => {
-                let bolt = crate::lightning::spawn(level, pos, false);
+                let bolt = Game::lightning_spawn(level, pos, false);
                 if let Some(b) = level.entities.bolt_mut(bolt) {
                     b.cause = cause;
                 }
@@ -207,7 +174,7 @@ pub fn can_target_entity(
 /// inside the world border.
 fn can_target_untagged(
     ents: &Entities,
-    border: Option<&crate::level::border::WorldBorder>,
+    border: Option<&crate::state::level::border::WorldBorder>,
     entity: Option<EntityId>,
 ) -> bool {
     let Some(entity) = entity else {
@@ -282,9 +249,9 @@ fn play_sound(
     if m.silent {
         return;
     }
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     let source = m.sound_source();
-    crate::survival::play_sound(env.out, None, pos, sound, source, volume, pitch, seed);
+    crate::output::play_sound(env.out, None, pos, sound, source, volume, pitch, seed);
 }
 
 /// Broadcasts an entity event of the warden.
@@ -292,7 +259,7 @@ fn entity_event(ents: &Entities, env: &mut Env<'_>, id: EntityId, event: i8) {
     let Some(e) = ents.store.get(id) else {
         return;
     };
-    env.out.push(crate::survival::Effect::Tracking {
+    env.out.push(crate::output::Effect::Tracking {
         entity: id,
         with_self: false,
         packet: soulshale_protocol::SharedPacket::of(
@@ -412,6 +379,7 @@ pub fn set_disturbance_location(
 /// `Warden.applyDarknessAround` (`MobEffectUtil.addEffectToPlayersAround` with darkness for
 /// 260 ticks, refreshed when less than 200 are left).
 pub fn apply_darkness_around(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
     env: Option<&Env<'_>>,
     position: Vec3,
@@ -452,6 +420,7 @@ pub fn apply_darkness_around(
     }
     for id in targets {
         crate::effect::living::add_detached_by(
+            data,
             ents,
             id,
             darkness.clone(),
@@ -705,7 +674,14 @@ pub fn custom_server_ai_step(t: &mut Tick<'_, '_>) {
     let network_id = t.core().network_id().0;
     if (tick_count.wrapping_add(network_id)) % 120 == 0 {
         let pos = t.pos();
-        apply_darkness_around(t.ents, Some(t.env), pos, Some(id), DARKNESS_RADIUS);
+        apply_darkness_around(
+            t.level.game_data(),
+            t.ents,
+            Some(t.env),
+            pos,
+            Some(id),
+            DARKNESS_RADIUS,
+        );
     }
     if tick_count % 20 == 0 {
         tick_anger(t.ents, t.env, id);
@@ -952,7 +928,7 @@ fn possible_spawn_position(level: &Level, search: BlockPos, range_y: i32) -> Opt
 /// building and no block collision in its box. An obstructed warden is discarded after its
 /// draws and sound.
 fn spawn_emerging(level: &mut Level, pos: BlockPos) -> bool {
-    let mut m = MobData::new(Kind::Warden, crate::mob::new_entity_seed());
+    let mut m = MobData::new(Kind::Warden, crate::seeds::new_entity_seed(&level.seeds));
     let yaw = soulshale_base::math::wrap_degrees_f(level.random().next_float() * 360.0);
     // `snapTo` with the yaw: the body faces it too.
     m.y_body_rot = yaw;
@@ -977,7 +953,7 @@ fn spawn_emerging(level: &mut Level, pos: BlockPos) -> bool {
         at.y,
         at.z,
         crate::block::sound_id("entity.warden.agitated"),
-        crate::level::SOUND_HOSTILE,
+        crate::output::SOUND_HOSTILE,
         5.0,
         1.0,
     );
@@ -1006,7 +982,7 @@ fn spawn_emerging(level: &mut Level, pos: BlockPos) -> bool {
     {
         return false;
     }
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     let network_ids = std::sync::Arc::clone(level.network_ids_arc());
     let id = crate::mob::spawn(
         &mut level.entities,

@@ -4,7 +4,9 @@
 
 use soulshale_abi::inventories::MerchantMenuInfo;
 use soulshale_abi::{BlockPos as AbiPos, Key, Uuid};
-use soulshale_game::menu::container::{self, MenuKind};
+use soulshale_game::hooks::LentMenu;
+use soulshale_game::menu;
+use soulshale_gamedata::trading::MerchantOffers;
 use soulshale_nbt::Tag;
 use soulshale_plugin_host::api::{Error, Result, keys};
 
@@ -24,7 +26,7 @@ fn player(w: &impl ReadWorld, uuid: Uuid) -> Result<soulshale_world::entity::Ent
 /// The recipe of the result of the player's open crafting table, smithing table or stonecutter.
 pub(super) fn menu_recipe(w: &impl ReadWorld, uuid: Uuid) -> Result<Key> {
     let id = player(w, uuid)?;
-    let recipe = container::data::menu_recipe(w.level()?, id)
+    let recipe = menu::menu_recipe(w.level()?, id)
         .ok_or_else(|| Error::not_found("the open menu shows no recipe's result"))?;
     keys::intern(&recipe)
 }
@@ -33,7 +35,7 @@ pub(super) fn menu_recipe(w: &impl ReadWorld, uuid: Uuid) -> Result<Key> {
 pub(super) fn merchant(w: &impl ReadWorld, uuid: Uuid) -> Result<MerchantMenuInfo> {
     let id = player(w, uuid)?;
     let level = w.level()?;
-    let (entity, selected) = container::data::merchant_menu(level, id)
+    let (entity, selected) = menu::merchant_menu(level, id)
         .ok_or_else(|| Error::not_found("the player has no open merchant menu"))?;
     let entity = entity
         .and_then(|e| level.entities.store.get(e))
@@ -48,19 +50,26 @@ pub(super) fn merchant(w: &impl ReadWorld, uuid: Uuid) -> Result<MerchantMenuInf
 /// The offers of the player's open plugin merchant as an SNBT list.
 pub(super) fn menu_offers(w: &impl ReadWorld, uuid: Uuid) -> Result<String> {
     let id = player(w, uuid)?;
-    let offers = container::plugin::own_offers(w.level()?, id)
+    let offers = menu::own_offers(w.level()?, id)
         .ok_or_else(|| Error::not_found("the player has no open plugin merchant"))?;
+    Ok(offers_text(&offers))
+}
+
+pub(super) fn lent_offers(menu: &dyn LentMenu) -> Result<&MerchantOffers> {
+    menu.own_offers()
+        .ok_or_else(|| Error::not_found("the player has no open plugin merchant"))
+}
+
+pub(super) fn offers_text(offers: &MerchantOffers) -> String {
     let list: Vec<Tag> = offers
         .0
         .iter()
-        .map(|o| Tag::Compound(soulshale_game::trading::nbt::offer_to_nbt(o)))
+        .map(|o| Tag::Compound(soulshale_gamedata::trading::nbt::offer_to_nbt(o)))
         .collect();
-    Ok(soulshale_nbt::snbt::to_string(&Tag::List(
-        soulshale_nbt::List(list),
-    )))
+    soulshale_nbt::snbt::to_string(&Tag::List(soulshale_nbt::List(list)))
 }
 
-/// Opens a workstation menu bound to the block at `pos` of the player's world.
+/// Opens a menu bound to live storage or a workstation at `pos` of the player's world.
 pub(super) fn open_bound(
     w: &mut PluginWorld<'_>,
     uuid: u128,
@@ -68,22 +77,16 @@ pub(super) fn open_bound(
     title: soulshale_protocol::text::Component,
     pos: AbiPos,
 ) -> Result<u32> {
-    let kind = match menu_type {
-        "minecraft:enchantment" => Some(MenuKind::Enchantment),
-        name => container::plugin_kind(name),
-    }
-    .filter(|k| k.is_workstation() || *k == MenuKind::Crafting)
-    .ok_or_else(|| Error::invalid(format!("{menu_type} is no workstation")))?;
     let at = soulshale_base::BlockPos::new(pos.x, pos.y, pos.z);
     let level = w.0.level_mut();
-    if level.loaded_block(at).is_none() {
-        return Err(Error::invalid("the workstation's block is not loaded"));
+    if menu_type != "minecraft:ender_chest" && level.loaded_block(at).is_none() {
+        return Err(Error::invalid("the menu's block is not loaded"));
     }
     let id = level
         .entities
         .player_by_uuid(uuid)
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
-    let container = container::plugin::open_bound(level, id, kind, title, at)
+    let container = menu::open_bound(level, id, menu_type, title, at)
         .ok_or_else(|| Error::not_found("the menu did not open"))?;
     u32::try_from(container).map_err(|_| Error::invalid("no container id"))
 }
@@ -104,11 +107,11 @@ pub(super) fn open_merchant(
     if list.0.len() > MAX_OFFERS {
         return Err(Error::invalid("too many offers"));
     }
-    let mut parsed = soulshale_game::trading::MerchantOffers::default();
+    let mut parsed = soulshale_gamedata::trading::MerchantOffers::default();
     for tag in &list.0 {
         let offer = tag
             .as_compound()
-            .and_then(soulshale_game::trading::nbt::offer_from_nbt)
+            .and_then(soulshale_gamedata::trading::nbt::offer_from_nbt)
             .ok_or_else(|| Error::invalid("an offer is no merchant offer"))?;
         parsed.0.push(offer);
     }
@@ -117,7 +120,7 @@ pub(super) fn open_merchant(
         .entities
         .player_by_uuid(uuid)
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
-    let container = container::plugin::open_merchant(level, id, title, parsed)
+    let container = menu::open_merchant(level, id, title, parsed)
         .ok_or_else(|| Error::not_found("the player cannot open a menu now"))?;
     u32::try_from(container).map_err(|_| Error::invalid("no container id"))
 }

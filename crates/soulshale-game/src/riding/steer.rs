@@ -1,15 +1,17 @@
 //! Steering a vehicle from the client (`handleMoveVehicle`, `handlePaddleBoat`).
 
+use crate::actions::{Game, MinecartActions, PlayerActions};
+
 use soulshale_base::Vec3;
 use soulshale_protocol::packets::play::clientbound::MoveVehicleBack;
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::controls;
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::{MobContext, physics};
-use crate::player::floating;
-use crate::survival::player::Env;
+
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
 /// `ClientboundMoveVehiclePacket.fromEntity` of a refused move: the vehicle's old position with
 /// the rotation it has now.
@@ -32,19 +34,18 @@ fn send_back(ents: &Entities, player: EntityId, vehicle: EntityId, old: Vec3) {
 /// `handleMoveVehicle`: the vehicle the player steers moves to where its client put it, unless
 /// that is too far or into blocks; then the client gets the server's position back. The
 /// target comes clamped ([`crate::player::movement::Movement::vehicle_target`]), which also
-/// notes whether floating is allowed.
-#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
+/// notes whether floating is allowed. `target`: position, yaw, pitch, on ground and whether
+/// the "vehicle moved too quickly" check applies (not for `movement.too-fast-exempt`, Vanilla's
+/// `isSingleplayerOwner`).
 pub fn move_vehicle(
     level: &Level,
     ents: &mut Entities,
     env: &mut Env<'_>,
     cx: &mut MobContext,
     player: EntityId,
-    target: Vec3,
-    y_rot: f32,
-    x_rot: f32,
-    on_ground: bool,
+    target: (Vec3, f32, f32, bool, bool),
 ) {
+    let (target, y_rot, x_rot, on_ground, too_fast_check) = target;
     let Some(vehicle) = ents.vehicle_of(player) else {
         return;
     };
@@ -60,7 +61,7 @@ pub fn move_vehicle(
     let velocity = v.velocity();
     let x_rot = x_rot.clamp(-90.0, 90.0);
     let delta = target - old;
-    if delta.length_sqr() - velocity.length_sqr() > 100.0 {
+    if delta.length_sqr() - velocity.length_sqr() > 100.0 && too_fast_check {
         send_back(ents, player, vehicle, old);
         return;
     }
@@ -88,15 +89,7 @@ pub fn move_vehicle(
         && (ents.boat(vehicle).is_some() || ents.minecart(vehicle).is_some())
         && let Some(hooks) = ents.hooks_for(crate::hooks::EventKind::VehicleBlockCollision)
     {
-        crate::minecart::hooks::block_collision(
-            &*hooks,
-            level,
-            ents,
-            vehicle,
-            old + moved,
-            delta,
-            moved,
-        );
+        Game::block_collision(&*hooks, level, ents, vehicle, old + moved, delta, moved);
     }
     // `vehicle.move`: a steered mob's step and swim sounds and game events, also when the
     // move is sent back afterwards.
@@ -146,9 +139,9 @@ pub fn move_vehicle(
     let floating = delta_y >= -0.03125
         && !rests_on_something
         && !flight_allowed
-        && !floating::is_flying_vehicle(ents, vehicle)
+        && !Game::is_flying_vehicle(ents, vehicle)
         && !no_gravity
-        && floating::no_blocks_around(&blocks, target_box);
+        && Game::no_blocks_around(&blocks, target_box);
     if let Some(p) = ents.player_mut(player) {
         let f = &mut p.connection.movement.floating;
         f.vehicle = floating;

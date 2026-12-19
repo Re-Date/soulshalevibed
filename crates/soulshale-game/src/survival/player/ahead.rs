@@ -11,12 +11,14 @@
 //! same blocks ([`BlockAccess::stamp`]) and asks the blocks itself otherwise, so the outcome
 //! is the same with any number of threads.
 
+use crate::actions::{ElytraActions, Game};
+
 use soulshale_base::{Aabb, Vec3};
 use soulshale_world::entity::{Dimensions, EntityFlags, EntityRef};
 
-use super::blocks::{self, BlockAccess, BlockFacts, FluidContact, InsideAhead};
+use super::blocks::{self, BlockAccess, BlockFacts, FluidContact};
 use super::client_travel::{StepQuestion, edge_fall, server_collide, server_step_delta, step_way};
-use crate::player::PlayerData;
+use crate::state::PlayerData;
 
 /// The bits of a box: answers are kept for exactly the same box.
 fn box_bits(b: &Aabb) -> [u64; 6] {
@@ -41,40 +43,14 @@ pub(super) fn pose_box(pos: Vec3, dims: Dimensions) -> Aabb {
     dims.bounding_box(pos).inflate(-1.0e-7, -1.0e-7, -1.0e-7)
 }
 
-/// The question of the server's own step ([`super::client_travel::server_step`]).
-#[derive(Debug, Default)]
-struct StepKey {
-    aabb: [u64; 6],
-    delta: [u64; 3],
-    on_ground: bool,
-    edge_fall: Option<u64>,
-    solid: Vec<[u64; 6]>,
-}
-
-/// One player's answers, kept by its row in the players' table.
-#[derive(Debug, Default)]
-pub struct PlayerAhead {
-    /// The walk through the blocks (`applyEffectsFromBlocks`).
-    pub inside: InsideAhead,
-    /// The blocks the answers below hold for; `None` = no answers.
-    stamp: Option<u64>,
-    /// `updateFluidHeightAndDoFluidPushing`'s contact: the box and eye it is for.
-    fluids: Option<([u64; 6], [u64; 3], FluidContact)>,
-    /// The collision of the server's step and its result: the motion after backing off from
-    /// edges and the collided movement.
-    step: Option<(StepKey, (Vec3, Vec3))>,
-    /// `noCollision` of the desired pose's box.
-    fits: Option<([u64; 6], bool)>,
-    /// The walk's movements (kept for its capacity).
-    way: Vec<crate::survival::inside::Movement>,
-}
+pub use crate::state::survival::player::ahead::PlayerAhead;
 
 /// What [`PlayerAhead::work_out`] reads of the world besides the player.
 #[derive(Clone, Copy)]
 pub struct AheadWorld<'a> {
     pub blocks: &'a (dyn BlockAccess + Sync),
     pub facts: &'a BlockFacts,
-    pub border: Option<&'a crate::level::border::WorldBorder>,
+    pub border: Option<&'a crate::state::level::border::WorldBorder>,
 }
 
 impl std::fmt::Debug for AheadWorld<'_> {
@@ -106,7 +82,8 @@ impl PlayerAhead {
         let asked = server_step_delta(entity.velocity(), stuck);
         let on_ground = flags.contains(EntityFlags::ON_GROUND);
         let edge_fall = edge_fall(flags, player);
-        let step = (aabb, asked, on_ground, edge_fall);
+        let fast_fall = player.survival.fall_distance > 2.5;
+        let step = (aabb, asked, on_ground, edge_fall, fast_fall);
         let (delta, movement) = server_collide(blocks, border, step, solid);
         // The walk of the tick: the packets' moves, then the way of the server's step, to
         // where the step took the player.
@@ -140,18 +117,18 @@ impl PlayerAhead {
         key.aabb = box_bits(&aabb);
         key.delta = vec_bits(asked);
         key.on_ground = on_ground;
+        key.fast_fall = fast_fall;
         key.edge_fall = edge_fall.map(f64::to_bits);
         key.solid.clear();
         key.solid.extend(solid.iter().map(box_bits));
         self.step = Some((key, (delta, movement)));
         let survival = &player.survival;
-        let pose =
-            crate::elytra::desired_pose(flags, survival.spin_attack.is_some(), survival.flying);
-        let scale = crate::effect::attribute_map::scale_of(&survival.effects.modifiers);
+        let pose = Game::desired_pose(flags, survival.spin_attack.is_some(), survival.flying);
+        let scale = crate::player_size::scale_of(&survival.effects.modifiers);
         // Where the server's step took the player (`Player.tick` fits the pose there).
         let stepped = way.map_or(pos, |w| w.to);
-        let pose_box = pose_box(stepped, crate::player::scaled_dimensions(pose, scale));
-        let fits = crate::mob::physics::no_collision_in_context(
+        let pose_box = pose_box(stepped, crate::player_size::scaled_dimensions(pose, scale));
+        let fits = crate::physics::no_collision_in_context(
             &super::MoveBlocks(blocks, border),
             &pose_box,
             stepped.y,
@@ -176,13 +153,14 @@ impl PlayerAhead {
     pub(super) fn step(
         &self,
         blocks: &dyn BlockAccess,
-        (aabb, delta, on_ground, edge_fall): StepQuestion,
+        (aabb, delta, on_ground, edge_fall, fast_fall): StepQuestion,
         solid: &[Aabb],
     ) -> Option<(Vec3, Vec3)> {
         let (key, movement) = self.step.as_ref()?;
         (key.aabb == box_bits(&aabb)
             && key.delta == vec_bits(delta)
             && key.on_ground == on_ground
+            && key.fast_fall == fast_fall
             && key.edge_fall == edge_fall.map(f64::to_bits)
             && key.solid.len() == solid.len()
             && key.solid.iter().zip(solid).all(|(k, b)| *k == box_bits(b))

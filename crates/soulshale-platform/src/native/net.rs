@@ -29,12 +29,12 @@ impl Network for Native {
         blocking::UdpSocket::bind(addr)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     fn limit_unsent(stream: &TcpStream, bytes: u32) -> io::Result<()> {
         socket2::SockRef::from(stream).set_tcp_notsent_lowat(bytes)
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(target_os = "linux"))]
     fn limit_unsent(_stream: &TcpStream, _bytes: u32) -> io::Result<()> {
         Ok(())
     }

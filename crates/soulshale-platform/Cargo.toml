@@ -31,7 +31,7 @@ libloading.workspace = true
 # The HTTP client (`http`).
 ureq.workspace = true
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 # Function names in stack samples (`stack`).
 rustc-demangle.workspace = true
 # `TCP_NOTSENT_LOWAT` of connections.
@@ -61,6 +61,7 @@ windows-sys = { workspace = true, features = [
 ] }
 
 [features]
+embedding = []
 # The browser's host on WASI (the web shell): streams, name lookups and HTTP through its
 # imports. Ignored on other targets.
 browser = []

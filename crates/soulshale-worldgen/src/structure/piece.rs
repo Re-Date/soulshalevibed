@@ -6,6 +6,7 @@
 //! Vanilla's semantics, and implementations override what Vanilla's subclasses override.
 
 use soulshale_base::jcast;
+use soulshale_data::block::property::FACING;
 use std::any::Any;
 use std::fmt;
 
@@ -15,9 +16,8 @@ use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::{BlockState, flags, ids};
 use soulshale_nbt::{Compound, Tag};
 
-use crate::behaviour;
 use crate::feature::kinds::terrain::schedule_fluid_tick;
-use crate::feature::region::{WorldGenRegion, block_entity_type};
+use crate::feature::region::WorldGenRegion;
 use crate::generator::TerrainGenerator;
 use crate::template::transform::{mirror_state, rotate_state};
 use crate::template::{BoundingBox, Mirror, Rotation};
@@ -616,7 +616,7 @@ pub trait StructurePiece: Any + Send + Sync + fmt::Debug {
         let state = with_facing(ids::DISPENSER.default_state(), facing);
         self.place_block(level, state, x, y, z, chunk_bb);
         if matches!(
-            block_entity_type(level.block(pos)),
+            level.block_entity_id(pos),
             Some("minecraft:dispenser" | "minecraft:dropper")
         ) {
             set_loot_table(level, pos, loot_table, random.next_long());
@@ -639,12 +639,7 @@ impl dyn StructurePiece {
 
 /// `state.setValue(FACING, direction)` (the state is returned unchanged without the property).
 pub fn with_facing(state: BlockState, direction: Direction) -> BlockState {
-    state
-        .with(
-            "facing",
-            crate::template::transform::direction_name(direction),
-        )
-        .unwrap_or(state)
+    state.with(FACING, direction).unwrap_or(state)
 }
 
 /// `StructurePiece.makeBoundingBox(x, y, z, direction, width, height, depth)`.
@@ -696,7 +691,7 @@ pub fn reorient(level: &WorldGenRegion<'_>, pos: BlockPos, state: BlockState) ->
         if neighbour.block() == ids::CHEST {
             return state;
         }
-        if behaviour::is_solid_render(neighbour) {
+        if soulshale_block::is_solid_render(neighbour) {
             if solid_neighbor.is_some() {
                 solid_neighbor = None;
                 break;
@@ -707,11 +702,8 @@ pub fn reorient(level: &WorldGenRegion<'_>, pos: BlockPos, state: BlockState) ->
     if let Some(direction) = solid_neighbor {
         return with_facing(state, direction.opposite());
     }
-    let mut lock = state
-        .value("facing")
-        .and_then(crate::template::transform::direction_by_name)
-        .unwrap_or(Direction::North);
-    let solid = |d: Direction| behaviour::is_solid_render(level.block(pos.relative(d)));
+    let mut lock = state.get(FACING).unwrap_or(Direction::North);
+    let solid = |d: Direction| soulshale_block::is_solid_render(level.block(pos.relative(d)));
     if solid(lock) {
         lock = lock.opposite();
     }
@@ -740,7 +732,7 @@ pub fn create_chest_at(
     let state = state.unwrap_or_else(|| reorient(level, pos, ids::CHEST.default_state()));
     level.set_block(pos, state, 2);
     if matches!(
-        block_entity_type(level.block(pos)),
+        level.block_entity_id(pos),
         Some("minecraft:chest" | "minecraft:trapped_chest")
     ) {
         set_loot_table(level, pos, loot_table, random.next_long());

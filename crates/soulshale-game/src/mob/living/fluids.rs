@@ -1,5 +1,7 @@
 //! Fluid state, currents and flying travel of living mobs.
 
+use crate::actions::{Game, VehicleActions};
+
 use super::super::physics::Blocks;
 use super::super::{Tick, kinds};
 use super::{move_relative, move_self, post_game_event};
@@ -21,7 +23,7 @@ pub(super) fn update_fluids(t: &mut Tick<'_, '_>) {
         && !(t.mob_ref().kind == super::super::Kind::Drowned
             && t.core().flags().contains(EntityFlags::SWIMMING));
     let aabb = t.aabb();
-    let (contact, currents) = match crate::vehicle::fluid_interaction_box(t.ents, t.id, aabb) {
+    let (contact, currents) = match Game::fluid_interaction_box(t.ents, t.id, aabb) {
         // A boat keeps all fluids off it.
         None => Default::default(),
         Some(b) if pushed => fluid_currents_in(t.level, t.env.facts, aabb.min_y, b, eye),
@@ -97,7 +99,7 @@ fn water_splash_effect(t: &mut Tick<'_, '_>) {
     };
     kinds::play_sound(t, sound, speed, pitch);
     let pos = t.pos();
-    post_game_event(t, crate::level::game_event::events().splash, pos, None);
+    post_game_event(t, crate::game_events::events().splash, pos, None);
 }
 
 /// `Monster` (and hoglins) with the hostile swim and splash sounds.
@@ -109,24 +111,13 @@ pub(super) fn hostile_swimmer(kind: super::super::Kind) -> bool {
     ) && kind.is_monster()
 }
 
-/// The summed flows of the water and lava an entity touches
-/// (`EntityFluidInteraction.CurrentAccumulator`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Currents {
-    pub water: Current,
-    pub lava: Current,
-}
+pub use crate::state::motion::Currents;
 
-/// One fluid's accumulated current.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Current {
-    pub sum: Vec3,
-    pub count: u32,
-}
+pub use crate::state::motion::Current;
 
 /// `FluidState.getHeight`: full under the same fluid, else its own height.
 pub(crate) fn fluid_height(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     facts: &crate::survival::blocks::BlockFacts,
     pos: BlockPos,
     fluid: soulshale_data::fluid::FluidState,
@@ -143,7 +134,7 @@ pub(crate) fn fluid_height(
 /// [`crate::survival::blocks::fluid_contact`], and per fluid the flow of every block the box touches (scaled by the
 /// height while it is below 0.4).
 pub fn fluid_currents(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     facts: &crate::survival::blocks::BlockFacts,
     aabb: Aabb,
     eye: Vec3,
@@ -155,7 +146,7 @@ pub fn fluid_currents(
 /// [`fluid_currents`] in the fluid interaction box `b` of an entity whose bounding box starts
 /// at `min_y`.
 pub fn fluid_currents_in(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     facts: &crate::survival::blocks::BlockFacts,
     min_y: f64,
     b: Aabb,

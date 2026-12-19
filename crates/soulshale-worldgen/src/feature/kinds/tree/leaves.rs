@@ -6,8 +6,8 @@ use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction};
 
 use super::{JavaHashSet, TREE_UPDATE_FLAGS, TreeBlocks};
-use crate::behaviour::{self, IntProperty};
 use crate::feature::region::WorldGenRegion;
+use soulshale_data::block::property::DISTANCE;
 
 /// `LeavesBlock.DECAY_DISTANCE`: the largest leaves distance.
 const MAX_DISTANCE: usize = 7;
@@ -156,8 +156,8 @@ fn optional_distance(
     if blocks.prevents_nearby_leaf_decay.contains(state) {
         return Some(0);
     }
-    IntProperty::distance()
-        .get(state)
+    state
+        .get(DISTANCE)
         .and_then(|distance| usize::try_from(distance).ok())
 }
 
@@ -205,7 +205,7 @@ pub fn update_leaves(
             if optional_distance(blocks, state).is_some_and(|d| d >= neighbour_distance) {
                 level.set_block(
                     neighbour,
-                    IntProperty::distance().set(state, jcast::len(neighbour_distance)),
+                    state.set(DISTANCE, jcast::len(neighbour_distance)),
                     TREE_UPDATE_FLAGS,
                 );
                 shape.fill(nx, ny, nz);
@@ -233,11 +233,11 @@ pub fn update_shape_at_edge(
         let state = level.block(pos);
         let neighbour = level.block(neighbour_pos);
         let new_state =
-            behaviour::update_shape(level, state, pos, direction, neighbour_pos, neighbour);
+            soulshale_block::update_shape(level, state, pos, direction, neighbour_pos, neighbour);
         if state != new_state {
             level.set_block(pos, new_state, flags);
         }
-        let new_neighbour = behaviour::update_shape(
+        let new_neighbour = soulshale_block::update_shape(
             level,
             neighbour,
             neighbour_pos,

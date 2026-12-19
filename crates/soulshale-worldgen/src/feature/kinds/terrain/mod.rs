@@ -42,9 +42,10 @@ use soulshale_data::registry::Registry;
 
 use crate::Error;
 use crate::biome::BiomeData;
-use crate::blocks::{parse_block_state, qualify};
+use crate::blocks::parse_block_state;
 use crate::feature::FeatureParser;
 use crate::feature::region::{WorldGenRegion, flags};
+use soulshale_data::registry::qualify;
 
 /// `Direction.Plane.HORIZONTAL` in Vanilla's iteration order.
 pub(crate) const HORIZONTAL: [Direction; 4] = [
@@ -112,24 +113,7 @@ pub(crate) fn parse_fluid_state(json: &Value) -> Result<FluidState, Error> {
         .ok_or_else(|| Error::new(format!("no fluid state for {json}")))
 }
 
-/// The `minecraft:fluid` registry id of `name` (0, the empty fluid, if it is unknown).
-fn fluid_id(name: &str) -> u16 {
-    Registry::by_name("minecraft:fluid")
-        .and_then(|r| r.id(name))
-        .unwrap_or(0)
-}
-
-/// `Fluids.WATER`'s registry id.
-pub(crate) fn fluid_water() -> u16 {
-    static ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *ID.get_or_init(|| fluid_id("minecraft:water"))
-}
-
-/// `Fluids.LAVA`'s registry id.
-pub(crate) fn fluid_lava() -> u16 {
-    static ID: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
-    *ID.get_or_init(|| fluid_id("minecraft:lava"))
-}
+pub(crate) use soulshale_block::{fluid_lava, fluid_water};
 
 /// `fluidState.is(FluidTags.WATER)`.
 #[inline]
@@ -222,19 +206,6 @@ pub(crate) fn shuffled_directions<R: RandomSource>(random: &mut R) -> [Direction
     let mut directions = Direction::ALL;
     shuffle(&mut directions, random);
     directions
-}
-
-/// The serialized name of a direction (`Direction.getSerializedName`).
-#[inline]
-pub(crate) const fn direction_name(direction: Direction) -> &'static str {
-    match direction {
-        Direction::Down => "down",
-        Direction::Up => "up",
-        Direction::North => "north",
-        Direction::South => "south",
-        Direction::West => "west",
-        Direction::East => "east",
-    }
 }
 
 /// Axis index of a direction (x = 0, y = 1, z = 2).
@@ -413,7 +384,7 @@ impl Climates {
         }
         let state = level.block(pos);
         (state.is_air() || is(state, ids::SNOW))
-            && crate::behaviour::can_survive(level, ids::SNOW.default_state(), pos)
+            && soulshale_block::can_survive(level, ids::SNOW.default_state(), pos)
     }
 }
 

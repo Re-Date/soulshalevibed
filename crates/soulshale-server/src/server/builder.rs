@@ -5,7 +5,7 @@ use super::*;
 use soulshale_datapack::LoadedPacks;
 
 mod setup;
-use setup::{MemoryHooks, load_config, start_compute};
+use setup::{MemoryHooks, load_config, log_slot, start_compute};
 
 /// Configures and starts a server. Slots are filled here before startup; whatever is not
 /// filled gets the built-in implementation.
@@ -23,11 +23,14 @@ pub struct ServerBuilder {
     version: String,
     /// The parity harness drives the server (`test-support`).
     pub(super) harness: bool,
+    /// The seed streams the parity harness shares with every level (`test-support`).
+    pub(super) parity_seeds: Option<Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>>>,
     /// Wraps whatever fills the `chunk-generator` slot (`test-support`).
     pub(super) wrap_generator: Option<GeneratorWrap>,
     memory_release: Option<fn()>,
     thread_memory_release: Option<fn()>,
     allocator_memory: Option<fn() -> crate::budget::AllocatorMemory>,
+    worker_heap: Option<fn()>,
     /// [`ServerBuilder::sleep`].
     sleep: bool,
     /// Overrides `plugins.enabled` ([`ServerBuilder::plugins`]).
@@ -71,10 +74,12 @@ impl ServerBuilder {
             vanilla_pack: VanillaPack::default(),
             network: true,
             harness: false,
+            parity_seeds: None,
             wrap_generator: None,
             memory_release: None,
             thread_memory_release: None,
             allocator_memory: None,
+            worker_heap: None,
             sleep: false,
             plugins: None,
             inherited: None,
@@ -103,6 +108,25 @@ impl ServerBuilder {
     /// long-lived thread then runs it at its next idle point after every memory release.
     pub fn thread_memory_release(&mut self, release: fn()) -> &mut Self {
         self.thread_memory_release = Some(release);
+        self
+    }
+
+    /// The allocator hooks given to the builder.
+    fn memory_hooks(&self) -> MemoryHooks {
+        MemoryHooks {
+            release: self.memory_release,
+            thread_release: self.thread_memory_release,
+            allocator: self.allocator_memory,
+            worker_heap: self.worker_heap,
+        }
+    }
+
+    /// The allocator's way to give the calling thread a heap of its own that no other thread
+    /// allocates from (jemalloc: an arena of its own). Compute workers at the idle scheduling
+    /// class run it when they start: a worker preempted while it holds its heap's lock then
+    /// never holds up a tick thread's allocations ([`crate::budget::Budget::worker_started`]).
+    pub fn worker_heap(&mut self, heap: fn()) -> &mut Self {
+        self.worker_heap = Some(heap);
         self
     }
 
@@ -249,8 +273,9 @@ impl ServerBuilder {
 
     /// Loads the configuration, starts the threads and creates the worlds.
     pub fn start(self) -> Result<Server, StartError> {
-        crash::install_hook();
+        setup::install_hook();
         let started = soulshale_platform::time::now();
+        let memory = self.memory_hooks();
         let events = self.events;
         let mut phases = crate::startup::StartupPhases::new(events.clone());
         crate::startup::log_starting(&self.version);
@@ -258,7 +283,7 @@ impl ServerBuilder {
         fs::create_dir_all(&dir).map_err(|e| StartError::io(&dir, &e))?;
         let (config, budget, hardware) =
             load_config(&dir, self.plugins, self.network, self.configure)?;
-        crate::open_files::raise(config.properties.max_players);
+        setup::raise_limit(&config);
         phases.lap("config");
 
         // Plugins load first: they register commands, events and slot providers. The Vanilla
@@ -269,12 +294,8 @@ impl ServerBuilder {
                 crate::net::VanillaRoot::start(&self.vanilla_pack, &dir)
             });
         phases.lap("plugins");
-        let memory = MemoryHooks {
-            release: self.memory_release,
-            thread_release: self.thread_memory_release,
-            allocator: self.allocator_memory,
-        };
         let (compute, workers) = start_compute(self.scheduler, memory, &config, &budget, &dir)?;
+        let mut starting = setup::Starting(Some(compute.clone()));
         phases.lap("pools");
         let tracker_provider = entity_tracker(self.entity_tracker);
 
@@ -324,14 +345,13 @@ impl ServerBuilder {
             light: self.light_engine,
             wrap: self.wrap_generator,
         };
-        let world_gen_settings = prepared.world_gen;
         let (io, templates, slots) = fill_slots(
             env,
             builder_slots,
             world_format,
             &plugins,
             packs.as_ref(),
-            world_gen_settings,
+            prepared.world_gen,
             &mut phases,
         )?;
 
@@ -371,6 +391,7 @@ impl ServerBuilder {
             tracker: tracker_provider,
             slots,
             harness: self.harness,
+            parity_seeds: self.parity_seeds,
             behaviours,
             random_sequences,
             spawn_table,
@@ -408,7 +429,9 @@ impl ServerBuilder {
             events,
             configure: self.configure,
         };
-        Server::assemble(parts, &mut phases, started)
+        let server = Server::assemble(parts, &mut phases, started)?;
+        starting.0 = None;
+        Ok(server)
     }
 }
 
@@ -424,16 +447,6 @@ struct StartEnv<'a> {
     writer: &'a FileWriter,
     layout: WorldLayout,
     compute: &'a Compute,
-}
-
-/// Logs what fills the slot `name`: the built-in implementation only at debug level.
-fn log_slot(name: &str, origin: &Origin) {
-    let level = if *origin == Origin::BuiltIn {
-        log::Level::Debug
-    } else {
-        log::Level::Info
-    };
-    log::log!(level, "Slot {name}: {origin}");
 }
 
 /// Fills the `entity-tracker` slot: embedded or the built-in one.
@@ -551,7 +564,7 @@ fn level_setup(
 fn init_behaviour_tags(packs: Option<&LoadedPacks>, phases: &mut crate::startup::StartupPhases) {
     // Block behaviour reads its tags in every world, also without the noise generator.
     if let Some(packs) = packs {
-        soulshale_worldgen::behaviour::init(packs);
+        soulshale_block::init(packs);
     }
     phases.lap("behaviour tags");
 }
@@ -564,19 +577,19 @@ fn behaviours_and_spawns(
     phases: &mut crate::startup::StartupPhases,
 ) -> (
     Arc<soulshale_game::block::Behaviours>,
-    Option<Arc<soulshale_game::mob::spawn::SpawnTable>>,
+    Option<Arc<soulshale_game::mob::SpawnTable>>,
 ) {
     let mut behaviours = soulshale_game::block::Behaviours::vanilla();
     if config.server.redstone.implementation
         == soulshale_config::RedstoneImplementation::AlternateCurrent
     {
-        soulshale_game::block::redstone::alternate_current::install(&mut behaviours);
+        soulshale_game::block::alternate_current_install(&mut behaviours);
     }
     let behaviours = Arc::new(behaviours);
     phases.lap("block behaviours");
     let spawn_table = crate::world_setup::spawn_table(packs).map(Arc::new);
     if let Some(t) = &spawn_table {
-        soulshale_game::mob::spawn::install_table(Arc::clone(t));
+        soulshale_game::mob::install_table(Arc::clone(t));
     }
     phases.lap("spawn table");
     (behaviours, spawn_table)
@@ -888,7 +901,7 @@ fn fill_slots(
 
 /// What [`Global`] is made of besides the configuration.
 struct GlobalParts<'a> {
-    chat: soulshale_game::player::chat::ChatSettings,
+    chat: soulshale_game::player::ChatSettings,
     chat_types: crate::global::ChatTypes,
     registries: &'a std::collections::BTreeMap<String, Vec<String>>,
     language: soulshale_protocol::text::Language,
@@ -905,7 +918,7 @@ struct GlobalParts<'a> {
     version: &'a str,
     host: &'a crate::Host,
     level_setup: &'a crate::level::LevelSetup,
-    spawn_table: Option<&'a Arc<soulshale_game::mob::spawn::SpawnTable>>,
+    spawn_table: Option<&'a Arc<soulshale_game::mob::SpawnTable>>,
 }
 
 /// The shared random sequences of the worlds and `/random`.
@@ -935,11 +948,11 @@ fn new_global(
     crate::plugins::command_tree::register(
         &mut commands,
         &parts.plugins.command_trees(),
-        soulshale_game::commands::CommandId::Plugin,
+        soulshale_command_exec::syntax::CommandId::Plugin,
     );
     phases.lap("commands");
     let game = Arc::new(crate::packs::checked_game_data(packs, parts.opened_packs)?);
-    let game_slot = crate::global::GameSlot::new(Arc::clone(&game), parts.harness);
+    let game_slot = crate::global::GameSlot::new(Arc::clone(&game));
     phases.lap("game data");
     let recipes_packet = soulshale_protocol::SharedPacket::of(&game.recipes.update_packet());
     phases.lap("recipe packet");
@@ -1021,13 +1034,11 @@ fn new_global(
             ),
             own_interventions: std::sync::atomic::AtomicU64::new(0),
         },
-        plugin: crate::global::PluginParts {
-            plugins: parts.plugins,
-            packet_tap: parts.packet_tap,
-            item_stacks: Arc::default(),
-            client_views: crate::client_views::ClientViews::default(),
-            plugin_chunk_work: std::sync::atomic::AtomicBool::new(false),
-        },
+        plugin: crate::global::PluginParts::new(
+            config.server.proxy.bungeecord || !config.server.proxy.velocity_secret.is_empty(),
+            parts.plugins,
+            parts.packet_tap,
+        ),
         edge: crate::global::Edge {
             bedrock: std::sync::OnceLock::new(),
             connections: std::sync::OnceLock::new(),
@@ -1040,7 +1051,7 @@ fn new_global(
             server_icon,
             language: {
                 let language = Arc::new(parts.language);
-                soulshale_game::player::language::install_language(Arc::clone(&language));
+                soulshale_game::player::install_language(Arc::clone(&language));
                 language
             },
             broadcast_console_to_ops: config.properties.broadcast_console_to_ops,
@@ -1161,9 +1172,10 @@ struct FactoryParts<'a> {
     tracker: Box<dyn EntityTrackerProvider>,
     slots: Slots,
     harness: bool,
+    parity_seeds: Option<Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>>>,
     behaviours: Arc<soulshale_game::block::Behaviours>,
     random_sequences: RandomSequences,
-    spawn_table: Option<Arc<soulshale_game::mob::spawn::SpawnTable>>,
+    spawn_table: Option<Arc<soulshale_game::mob::SpawnTable>>,
     seed: i64,
     format: WorldFormat,
     dimensions: &'a crate::dimensions::Dimensions,
@@ -1192,6 +1204,9 @@ fn create_worlds(
         trees: {
             let trees =
                 crate::world_setup::tree_features(packs.as_deref(), biomes.as_deref(), seed);
+            if let Some(trees) = &trees {
+                let _ = global.plugin.trees.set(Arc::clone(trees));
+            }
             phases.lap("tree features");
             trees
         },
@@ -1211,6 +1226,7 @@ fn create_worlds(
         memory_limit: budget.limits().memory,
         memory_plan: *budget.memory_plan(),
         harness: parts.harness,
+        parity_seeds: parts.parity_seeds,
         behaviours: parts.behaviours,
         terrains: slots.terrains,
         extra_gens: slots.extra_gens,
@@ -1219,7 +1235,6 @@ fn create_worlds(
         fluid_shapes: Arc::default(),
         spawn_table: parts.spawn_table,
         seed,
-        format: world_format,
     };
     let (dimensions, mut world_players) = (parts.dimensions, parts.world_players);
     let (world_gen, spawn_known) = (parts.world_gen, parts.spawn_known);
@@ -1375,7 +1390,10 @@ impl Server {
         )
         .map_err(|e| StartError::io(&parts.dir, &e))?;
 
+        let (clicks, menu_clicks) = soulshale_platform::thread::mailbox::channel();
+        let _ = global.plugin.item_stacks.containers.clicks.set(clicks);
         let mut server = Server {
+            menu_clicks,
             dir: parts.dir,
             config: parts.config,
             hardware: parts.hardware,
@@ -1388,6 +1406,7 @@ impl Server {
             sender,
             receiver: parts.receiver,
             global_queue: VecDeque::new(),
+            remote_menus: Vec::new(),
             tick_count: 0,
             next_tick: 0,
             empty_ticks: 0,

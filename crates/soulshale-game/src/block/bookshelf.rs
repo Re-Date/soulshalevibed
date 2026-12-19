@@ -3,34 +3,34 @@
 
 use soulshale_base::jcast;
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_data::block::Property;
+use soulshale_data::block::property::{
+    FACING, SLOT_0_OCCUPIED, SLOT_1_OCCUPIED, SLOT_2_OCCUPIED, SLOT_3_OCCUPIED, SLOT_4_OCCUPIED,
+    SLOT_5_OCCUPIED,
+};
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::item::ids as items;
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
+use crate::game_events::events;
 use crate::item::{self, ItemStack};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, SOUND_BLOCKS};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `SLOT_OCCUPIED_PROPERTIES`.
-const SLOT_PROPERTIES: [&str; 6] = [
-    "slot_0_occupied",
-    "slot_1_occupied",
-    "slot_2_occupied",
-    "slot_3_occupied",
-    "slot_4_occupied",
-    "slot_5_occupied",
+const SLOT_PROPERTIES: [Property<bool>; 6] = [
+    SLOT_0_OCCUPIED,
+    SLOT_1_OCCUPIED,
+    SLOT_2_OCCUPIED,
+    SLOT_3_OCCUPIED,
+    SLOT_4_OCCUPIED,
+    SLOT_5_OCCUPIED,
 ];
 
-/// The data of a `ChiseledBookShelfBlockEntity`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Bookshelf {
-    /// The six slots (one book each).
-    pub items: Box<[ItemStack]>,
-    /// `last_interacted_slot` (-1: none).
-    pub last_interacted_slot: i32,
-}
+pub use crate::state::block::bookshelf::Bookshelf;
 
 impl Default for Bookshelf {
     fn default() -> Self {
@@ -60,9 +60,11 @@ impl Bookshelf {
 }
 
 /// `acceptsItemType`: `#bookshelf_books`.
-pub fn accepts(stack: &ItemStack) -> bool {
-    crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:bookshelf_books"))
+pub fn accepts(data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
+    data.is_some_and(|d| {
+        d.tags
+            .item(stack.item, soulshale_data::tags::item::BOOKSHELF_BOOKS)
+    })
 }
 
 /// Fills the chiseled bookshelf behaviours.
@@ -118,7 +120,7 @@ pub fn selectable_hit_slot(
 }
 
 fn facing(state: BlockState) -> Direction {
-    state.direction("facing").unwrap_or(Direction::North)
+    state.get(FACING).unwrap_or(Direction::North)
 }
 
 /// `useItemOn`: a book goes into the hit slot.
@@ -135,13 +137,13 @@ fn use_item_on(
     ) {
         return ItemInteraction::Pass;
     }
-    if !accepts(stack) {
+    if !accepts(level.game_data(), stack) {
         return ItemInteraction::TryWithEmptyHand;
     }
     let Some(slot) = hit_slot(ctx.face, facing(state), pos, ctx.hit) else {
         return ItemInteraction::Pass;
     };
-    if SLOT_PROPERTIES.get(slot).is_some_and(|p| state.flag(p)) {
+    if SLOT_PROPERTIES.get(slot).is_some_and(|&p| state.flag(p)) {
         return ItemInteraction::TryWithEmptyHand;
     }
     let sound = if item::item_id(stack) == items::ENCHANTED_BOOK {
@@ -174,7 +176,7 @@ fn use_without_item(
     let Some(slot) = hit_slot(ctx.face, facing(state), pos, ctx.hit) else {
         return Interaction::Pass;
     };
-    if !SLOT_PROPERTIES.get(slot).is_some_and(|p| state.flag(p)) {
+    if !SLOT_PROPERTIES.get(slot).is_some_and(|&p| state.flag(p)) {
         return Interaction::Consume;
     }
     let book = remove_item(level, pos, slot);
@@ -195,7 +197,7 @@ fn use_without_item(
 
 /// `setItem`: accepted books go in (and update the state); an empty stack removes.
 pub fn set_item(level: &mut Level, pos: BlockPos, slot: usize, stack: ItemStack) {
-    if accepts(&stack) {
+    if accepts(level.game_data(), &stack) {
         if let Some(BlockEntity::ChiseledBookshelf(b)) = level.block_entity_mut(pos)
             && let Some(target) = b.items.get_mut(slot)
         {
@@ -232,7 +234,7 @@ fn update_state(level: &mut Level, pos: BlockPos, slot: usize) {
     let filled: Vec<bool> = b.items.iter().map(|s| !s.is_empty()).collect();
     let mut state = level.block(pos);
     for (property, filled) in SLOT_PROPERTIES.iter().zip(filled) {
-        state = state.set_flag(property, filled);
+        state = state.set(*property, filled);
     }
     level.set_block_and_update(pos, state);
     level.game_event_block(

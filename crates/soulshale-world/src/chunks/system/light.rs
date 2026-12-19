@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos, jcast};
-use soulshale_chunk::light::ChunkLight;
+use soulshale_chunk::light::{ChunkLight, LightNibbles};
 use soulshale_chunk::slots::Neighbours;
 use soulshale_chunk::{ChunkStatus, ProtoChunk};
 
@@ -48,6 +48,50 @@ impl ChunkSystem {
                         .is_some_and(|c| c.status >= ChunkStatus::InitializeLight)
             }
             None => port.full(pos).is_some(),
+        }
+    }
+
+    /// Marks the chunks of the 3 × 3 area around `center` whose blocks a light step or light
+    /// update reads ([`super::ProtoHolder::light_read`]).
+    pub(super) fn mark_light_read(&mut self, center: ChunkPos) {
+        for pos in around(center) {
+            if let Some(holder) = self.protos.get_mut(&pos) {
+                holder.light_read = true;
+            }
+        }
+    }
+
+    /// Whether the light step of the chunk at `pos` ran: lit below full here, or full.
+    fn light_done(&self, pos: ChunkPos, port: &impl LivePort) -> bool {
+        match self.protos.get(&pos) {
+            Some(holder) => holder.chunk.as_ref().is_some_and(|c| c.light_on),
+            None => port.full(pos).is_some(),
+        }
+    }
+
+    /// Gives back the sky light sources the chunks around `center`, whose light step was just
+    /// applied, keep for the light steps around them ([`soulshale_chunk::Chunk::sky_sources`]):
+    /// those whose neighbours are all lit need them no more.
+    pub(super) fn forget_kept_sources(&mut self, center: ChunkPos, port: &mut impl LivePort) {
+        for pos in around(center) {
+            let keeps = match self.protos.get(&pos) {
+                Some(holder) => holder
+                    .chunk
+                    .as_ref()
+                    .is_some_and(|c| c.chunk.sky_sources().get().is_some()),
+                None => true,
+            };
+            if !keeps || !around(pos).all(|at| self.light_done(at, port)) {
+                continue;
+            }
+            match self.protos.get_mut(&pos) {
+                Some(holder) => {
+                    if let Some(chunk) = holder.chunk.as_mut().and_then(Arc::get_mut) {
+                        chunk.chunk.forget_sky_sources();
+                    }
+                }
+                None => port.forget_sky_sources(pos),
+            }
         }
     }
 
@@ -102,6 +146,7 @@ impl ChunkSystem {
             }
             if let Some(blocks) = port.relight_queue().remove(&center) {
                 changes.push((center, blocks));
+                self.mark_light_read(center);
             }
         }
         if changes.is_empty() {
@@ -196,7 +241,7 @@ impl ChunkSystem {
         light.retain(|(pos, _)| !discarded(&mut groups, *pos));
         // The sections next to changed borders in the chunks around (`aroundAndAtBlockPos`).
         let mut around: FxHashMap<ChunkPos, LightChange> = FxHashMap::default();
-        for (pos, light) in light {
+        for (pos, mut light) in light {
             let current = match self.protos.get(&pos) {
                 Some(holder) => holder.chunk.clone(),
                 None => port.snapshot(pos),
@@ -204,6 +249,16 @@ impl ChunkSystem {
             let Some(current) = current else {
                 continue;
             };
+            if !current.light_on {
+                // Sky layers an unlit chunk does not have yet start as copies of the light
+                // above, whatever its blocks there: its light step computes them, with the
+                // sources of the lit chunks around.
+                for (layer, now) in light.sky_mut().iter_mut().zip(current.chunk.light().sky()) {
+                    if *now == LightNibbles::Absent {
+                        *layer = LightNibbles::Absent;
+                    }
+                }
+            }
             let mut change = LightChange::between(current.chunk.light(), &light);
             let mut own = LightChange::default();
             change.affected(current.chunk.light(), &light, |dx, dz, sky, index| {
