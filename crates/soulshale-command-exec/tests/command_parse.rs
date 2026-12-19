@@ -580,3 +580,48 @@ fn auth_and_skin_commands_are_in_the_tree() {
     }
     assert!(roots.iter().any(|r| r == "skin"));
 }
+
+/// `build_dispatcher` puts the AuthMe commands into the server's tree only when
+/// `online-mode` is off, and the skin commands always.
+#[test]
+fn server_dispatcher_auth_commands_follow_online_mode() {
+    let build = |online_mode: bool| {
+        let mut properties = soulshale_config::ServerProperties::default();
+        properties.online_mode = online_mode;
+        let config = soulshale_config::Config::from_parts(
+            properties,
+            soulshale_config::toml::Table::new(),
+            &soulshale_config::EnvOverrides::default(),
+        )
+        .expect("default configuration");
+        soulshale_command_exec::build_dispatcher(
+            soulshale_command::limits::Limits::default(),
+            &config,
+        )
+    };
+    let roots = |d: &Dispatcher<CommandId>| -> Vec<String> {
+        d.suggest("/", &Level(4))
+            .list
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    };
+    let offline = roots(&build(false));
+    for name in [
+        "login",
+        "register",
+        "changepassword",
+        "authme",
+        "skin",
+        "skins",
+    ] {
+        assert!(offline.iter().any(|r| r == name), "/{name} missing in offline mode");
+    }
+    let online = roots(&build(true));
+    for name in ["login", "register", "changepassword", "authme"] {
+        assert!(!online.iter().any(|r| r == name), "/{name} in online mode");
+    }
+    for name in ["skin", "skins"] {
+        assert!(online.iter().any(|r| r == name), "/{name} missing in online mode");
+    }
+}
