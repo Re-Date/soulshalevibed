@@ -331,6 +331,7 @@ impl soulshale_command::Source for CommandSource {
                 .filter(|p| access.op_level(p.uuid.0).is_none())
                 .map(|p| p.name)
                 .collect(),
+            suggest::ONLINE_PLAYERS => online.into_iter().map(|p| p.name).collect(),
             suggest::OPS => access.ops().into_iter().map(|o| o.name).collect(),
             suggest::WHITELIST_CANDIDATES => {
                 let listed = access.whitelisted_names();

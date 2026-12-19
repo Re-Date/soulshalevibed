@@ -435,3 +435,148 @@ fn trailing_whitespace_is_rejected_like_vanilla() {
         assert!(command(input).is_some(), "{input:?} should parse");
     }
 }
+
+/// The AuthMe-like and skin commands are in the server's tree (offline mode for the AuthMe
+/// ones) with the same permissions and subcommands as their chat handlers.
+#[test]
+fn auth_and_skin_commands_are_in_the_tree() {
+    use soulshale_command::{Args, SuggestionsBuilder};
+    use soulshale_command_exec::syntax::{
+        AuthMeOp, ServerCommands, SkinOp, register_server, suggest,
+    };
+
+    /// A source that suggests the online players for the server's player-name provider.
+    struct Players;
+
+    impl Source for Players {
+        fn permission_level(&self) -> u8 {
+            2
+        }
+
+        fn online_player_names(&self) -> Vec<String> {
+            vec!["Alice".into(), "Bob".into()]
+        }
+
+        fn suggest_custom(
+            &self,
+            provider: &str,
+            _args: &Args,
+            builder: &mut SuggestionsBuilder<'_>,
+        ) {
+            if provider == suggest::ONLINE_PLAYERS {
+                builder.suggest_matching(["Alice", "Bob"]);
+            }
+        }
+    }
+
+    fn offline() -> Dispatcher<CommandId> {
+        let mut d = Dispatcher::new();
+        register_server(
+            &mut d,
+            ServerCommands {
+                auth: true,
+                ..ServerCommands::default()
+            },
+        );
+        d
+    }
+
+    fn texts(d: &Dispatcher<CommandId>, input: &str, source: &dyn Source) -> Vec<String> {
+        d.suggest(input, source)
+            .list
+            .into_iter()
+            .map(|s| s.text)
+            .collect()
+    }
+
+    let d = offline();
+    // Root completion: all six custom commands are there for every player; the admin
+    // subcommands are only completed for those who may use them.
+    let op = Level(2);
+    let player = Level(0);
+    for source in [&op as &dyn Source, &player as &dyn Source] {
+        let roots = texts(&d, "/", source);
+        for name in [
+            "login",
+            "register",
+            "changepassword",
+            "authme",
+            "skin",
+            "skins",
+        ] {
+            assert!(roots.iter().any(|r| r == name), "/{name} missing from {roots:?}");
+        }
+    }
+    assert!(texts(&d, "/log", &player).contains(&"login".to_owned()));
+    assert!(texts(&d, "/reg", &player).contains(&"register".to_owned()));
+    assert!(texts(&d, "/cha", &player).contains(&"changepassword".to_owned()));
+    assert!(texts(&d, "/ski", &player).contains(&"skin".to_owned()));
+    assert!(texts(&d, "/sk", &player).contains(&"skins".to_owned()));
+
+    // Subcommands and their permissions.
+    assert_eq!(
+        texts(&d, "/skin ", &player),
+        ["clear", "help", "info", "set"]
+    );
+    assert_eq!(
+        texts(&d, "/skin ", &op),
+        ["clear", "help", "info", "list", "set"]
+    );
+    assert_eq!(texts(&d, "/skins ", &op), ["clear", "info", "list", "set"]);
+    assert_eq!(texts(&d, "/authme ", &op), ["forcelogin", "unregister"]);
+    assert!(texts(&d, "/authme ", &player).is_empty());
+    assert_eq!(
+        texts(&d, "/authme unregister ", &Players),
+        ["Alice", "Bob"]
+    );
+    assert_eq!(texts(&d, "/skin set ", &Players), ["Alice", "Bob"]);
+    assert_eq!(texts(&d, "/skin clear ", &op), [] as [String; 0]);
+    assert_eq!(texts(&d, "/skins clear ", &Players), ["Alice", "Bob"]);
+
+    // Parsing: the tree reaches the same operations as the chat handlers.
+    let parse = |input: &str, source: &dyn Source| d.parse_command(input, source);
+    let p = parse("register hunter2 hunter2", &player).expect("register");
+    assert_eq!(p.command, CommandId::Register);
+    assert_eq!(p.args.string("password").map(String::as_str), Some("hunter2"));
+    assert_eq!(p.args.string("confirm").map(String::as_str), Some("hunter2"));
+    assert_eq!(
+        parse("login hunter2", &player).map(|p| p.command),
+        Ok(CommandId::Login)
+    );
+    assert_eq!(
+        parse("changepassword old new", &player).map(|p| p.command),
+        Ok(CommandId::ChangePassword)
+    );
+    assert_eq!(
+        parse("authme forcelogin Alice", &op).map(|p| p.command),
+        Ok(CommandId::AuthMe(AuthMeOp::Forcelogin))
+    );
+    assert!(parse("authme unregister Alice", &player).is_err());
+    assert_eq!(
+        parse("skin set Notch", &player).map(|p| p.command),
+        Ok(CommandId::Skin(SkinOp::SetSelf))
+    );
+    assert!(parse("skin set Alice Notch", &player).is_err());
+    assert_eq!(
+        parse("skin set Alice Notch", &op).map(|p| p.command),
+        Ok(CommandId::Skin(SkinOp::SetOther))
+    );
+    assert_eq!(
+        parse("skins clear Alice", &op).map(|p| p.command),
+        Ok(CommandId::Skin(SkinOp::ClearOther))
+    );
+    assert!(parse("skins list", &player).is_err());
+    assert_eq!(
+        parse("skin clear", &player).map(|p| p.command),
+        Ok(CommandId::Skin(SkinOp::ClearSelf))
+    );
+
+    // In online mode the AuthMe commands are not in the tree at all.
+    let mut online = Dispatcher::new();
+    register_server(&mut online, ServerCommands::default());
+    let roots = texts(&online, "/", &Level(4));
+    for name in ["login", "register", "changepassword", "authme"] {
+        assert!(!roots.iter().any(|r| r == name), "/{name} in online mode");
+    }
+    assert!(roots.iter().any(|r| r == "skin"));
+}

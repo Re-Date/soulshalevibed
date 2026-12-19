@@ -133,6 +133,7 @@ pub fn build_dispatcher(
     let options = crate::syntax::ServerCommands {
         bukkit: server.commands.bukkit_commands,
         session: server.debug.session_recording,
+        auth: !config.properties.online_mode,
     };
     crate::syntax::register_server(&mut dispatcher, options);
     blocked::block(&mut dispatcher, &server.commands.blocked);

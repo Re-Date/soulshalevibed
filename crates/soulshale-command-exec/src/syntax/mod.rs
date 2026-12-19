@@ -11,6 +11,7 @@
 )]
 
 mod admin;
+mod authme;
 mod blocks;
 mod chat;
 mod data;
@@ -19,12 +20,15 @@ mod execute;
 mod items;
 mod players;
 mod server;
+mod skins;
 mod soulshale_op;
 mod sound;
 mod system;
 mod world;
 mod world_state;
 
+pub use authme::AuthMeOp;
+pub use skins::SkinOp;
 pub use soulshale_op::SoulshaleOp;
 pub use sound::SOUND_SOURCES;
 pub use system::ScheduleOp;
@@ -50,6 +54,8 @@ pub mod level {
 pub mod suggest {
     /// Online players that are not operators (`/op`).
     pub const OP_CANDIDATES: &str = "op.candidates";
+    /// Names of all online players (`/skin`, `/authme`).
+    pub const ONLINE_PLAYERS: &str = "players.online";
     /// Names of operators (`/deop`).
     pub const OPS: &str = "ops";
     /// Online players that are not whitelisted (`/whitelist add`).
@@ -927,6 +933,16 @@ pub enum CommandId {
     BukkitVersion,
     /// Soulshale's own `soulshale ...` (`soul`), also `tps` and `mspt`.
     Soulshale(SoulshaleOp),
+    /// `register [<password> [<confirm>]]` (AuthMe-like, offline mode).
+    Register,
+    /// `login <password>` (AuthMe-like, offline mode).
+    Login,
+    /// `changepassword <old> <new>` (AuthMe-like, offline mode).
+    ChangePassword,
+    /// `authme <unregister|forcelogin> <target>` (AuthMe-like, offline mode).
+    AuthMe(AuthMeOp),
+    /// `skin ...` and the operator alias `skins ...` (SkinsRestorer-like).
+    Skin(SkinOp),
     /// `spectate [<target> [<player>]]`.
     Spectate,
     /// `stopwatch ...`.
@@ -1017,6 +1033,8 @@ pub struct ServerCommands {
     pub bukkit: bool,
     /// `soulshale session` (setting `debug.session-recording`).
     pub session: bool,
+    /// AuthMe-like commands (`register`, `login`, `changepassword`, `authme`; offline mode).
+    pub auth: bool,
 }
 
 /// Registers the commands of a server: Vanilla's, Paper's `plugins` (`pl`) and Soulshale's
@@ -1057,6 +1075,10 @@ pub fn register_server(d: &mut Dispatcher<CommandId>, options: ServerCommands) {
         }
     }
     system::register_soulshale(d, options);
+    if options.auth {
+        authme::register_authme(d);
+    }
+    skins::register_skins(d);
 }
 
 fn register_vanilla(d: &mut Dispatcher<CommandId>, version: &str) {

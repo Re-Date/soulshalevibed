@@ -7,7 +7,7 @@ use std::sync::Arc;
 use soulshale_base::Vec3;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Args, Parsed, SuggestionsBuilder};
-use soulshale_command_exec::syntax::{CommandId, suggest};
+use soulshale_command_exec::syntax::{AuthMeOp, CommandId, SkinOp, suggest};
 use soulshale_command_exec::{
     CommandFrame, CommandSource, Env, Parts, SourceKind, SurvivalAction, UnknownCommand,
     WorldPorts, WorldTask,
@@ -240,6 +240,11 @@ impl CommandFrame for Frame {
                 source,
                 &self.global,
             )),
+            CommandId::Register
+            | CommandId::Login
+            | CommandId::ChangePassword
+            | CommandId::AuthMe(_) => run_auth_command(self, parsed, source, env),
+            CommandId::Skin(_) => run_skin_command(self, parsed, source, env),
             _ => Err(CommandError::new("command.unknown.command", vec![])),
         }
     }
@@ -335,6 +340,138 @@ impl CommandFrame for Frame {
 
     fn loot_access(&self) -> Arc<dyn soulshale_game::loot::LootAccess> {
         Arc::new(crate::progress::ServerLootAccess::new(&self.global))
+    }
+}
+
+/// A string argument of a parsed command.
+fn word<'a>(args: &'a Args, name: &str) -> Option<&'a str> {
+    args.string(name).map(String::as_str)
+}
+
+/// The command line of an AuthMe-like command parsed through the command tree, rebuilt for
+/// the chat handler (`auth::handle_player_command`).
+fn auth_command_line(parsed: &Parsed<CommandId>) -> Option<String> {
+    let args = &parsed.args;
+    Some(match parsed.command {
+        CommandId::Register => match word(args, "confirm") {
+            Some(confirm) => format!("register {} {confirm}", word(args, "password")?),
+            None => format!("register {}", word(args, "password")?),
+        },
+        CommandId::Login => format!("login {}", word(args, "password")?),
+        CommandId::ChangePassword => {
+            format!("changepassword {} {}", word(args, "old")?, word(args, "new")?)
+        }
+        CommandId::AuthMe(op) => {
+            let sub = match op {
+                AuthMeOp::Unregister => "unregister",
+                AuthMeOp::Forcelogin => "forcelogin",
+            };
+            format!("authme {sub} {}", word(args, "target")?)
+        }
+        _ => return None,
+    })
+}
+
+/// `/register`, `/login`, `/changepassword` and `/authme` reaching the command tree
+/// (console, command blocks, functions, `/execute`): a player's command goes through the
+/// same handler as a chat command; other sources are told that a player is needed.
+fn run_auth_command(
+    frame: &Frame,
+    parsed: &Parsed<CommandId>,
+    source: &CommandSource,
+    env: &mut Env<'_>,
+) -> Result<i32, CommandError> {
+    let Some(uuid) = source.uuid() else {
+        source.send_failure(
+            env.global,
+            Component::text("Команда доступна только игрокам"),
+        );
+        return Ok(0);
+    };
+    let Some(id) = env.level.entities.player_by_uuid(uuid) else {
+        source.send_failure(env.global, Component::text("Игрок не найден в этом мире"));
+        return Ok(0);
+    };
+    let Some(line) = auth_command_line(parsed) else {
+        return Err(CommandError::new("command.unknown.command", vec![]));
+    };
+    let frame = frame.shared();
+    let handled = crate::auth::handle_player_command(
+        env.level,
+        &frame.global,
+        &frame,
+        id,
+        env.world,
+        uuid,
+        &line,
+    );
+    if handled.is_some() {
+        Ok(1)
+    } else {
+        Err(CommandError::new("command.unknown.command", vec![]))
+    }
+}
+
+/// The command line of a skin command parsed through the command tree, rebuilt for the
+/// chat and console handlers (`skins::handle_player_command`, `skins::run_console_command`).
+fn skin_command_line(parsed: &Parsed<CommandId>) -> Option<String> {
+    let args = &parsed.args;
+    let CommandId::Skin(op) = parsed.command else {
+        return None;
+    };
+    // The first argument of `skin set <target> <source>` is `skin` on `/skin` and `target`
+    // on `/skins`.
+    let first = word(args, "target").or_else(|| word(args, "skin"));
+    Some(match op {
+        SkinOp::Help => "skin".to_owned(),
+        SkinOp::SetSelf => format!("skin set {}", word(args, "skin")?),
+        SkinOp::SetOther => format!("skins set {} {}", first?, word(args, "source")?),
+        SkinOp::ClearSelf => "skin clear".to_owned(),
+        SkinOp::ClearOther => format!("skins clear {}", first?),
+        SkinOp::InfoSelf => "skin info".to_owned(),
+        SkinOp::InfoOther => format!("skins info {}", first?),
+        SkinOp::List => "skins list".to_owned(),
+    })
+}
+
+/// `skin ...` and `skins ...` reaching the command tree (command blocks, functions,
+/// `/execute`): players go through the same handler as chat commands, other sources get the
+/// console reply (the console, RCON and the control socket handle these before the tree).
+fn run_skin_command(
+    frame: &Frame,
+    parsed: &Parsed<CommandId>,
+    source: &CommandSource,
+    env: &mut Env<'_>,
+) -> Result<i32, CommandError> {
+    let Some(line) = skin_command_line(parsed) else {
+        return Err(CommandError::new("command.unknown.command", vec![]));
+    };
+    let Some(uuid) = source.uuid() else {
+        if let Some(message) = crate::skins::run_console_command(&frame.shared(), &frame.global, &line)
+        {
+            source.send_success(env.global, Component::text(message), false);
+            return Ok(1);
+        }
+        return Err(CommandError::new("command.unknown.command", vec![]));
+    };
+    let Some(id) = env.level.entities.player_by_uuid(uuid) else {
+        source.send_failure(env.global, Component::text("Игрок не найден в этом мире"));
+        return Ok(0);
+    };
+    let frame = frame.shared();
+    let handled = crate::skins::handle_player_command(
+        env.level,
+        &frame.global,
+        &frame,
+        id,
+        env.world,
+        uuid,
+        &line,
+    );
+    if handled.is_some() {
+        Ok(1)
+    } else {
+        Err(CommandError::new("command.unknown.command", vec![]))
     }
 }
 

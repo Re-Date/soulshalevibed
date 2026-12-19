@@ -490,6 +490,11 @@ fn execute_other(
             }
             env.frame.run_server_command(parsed, source, env)
         }
+        CommandId::Register
+        | CommandId::Login
+        | CommandId::ChangePassword
+        | CommandId::AuthMe(_)
+        | CommandId::Skin(_) => env.frame.run_server_command(parsed, source, env),
         CommandId::SetBlock(mode) => super::blocks_cmd::set_block(mode, &parsed.args, source, env),
         CommandId::Fill(mode) => super::blocks_cmd::fill(mode, &parsed.args, source, env),
         CommandId::Clone {
