@@ -7,7 +7,7 @@
 //!   `PoiManager.checkConsistencyWithBlocks`: a missing section is scanned when its palette
 //!   may hold a POI state, an invalid one is rebuilt keeping the tickets of the records that
 //!   stay. Before a save or unload the level writes the chunk's sections back.
-//! - Block changes reach the manager through [`crate::level::Level`]
+//! - Block changes reach the manager through [`crate::state::Level`]
 //!   (`updatePOIOnBlockStateChange`).
 //! - Queries visit the records in Vanilla's order (`getInSquare`: chunks x first, then z;
 //!   sections bottom up; per section the types, then each type's `HashSet` in Java's hash
@@ -29,6 +29,8 @@ use soulshale_base::hash::{FxHashMap, FxHashSet};
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, ChunkPos, SectionPos};
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::PART;
+use soulshale_data::block::values::BedPart;
 use soulshale_nbt::{Compound, List, Tag};
 
 mod sections;
@@ -173,7 +175,7 @@ fn by_state() -> &'static [u8] {
             };
             for s in info.first_state..info.first_state + info.state_count {
                 let state = BlockState(s);
-                if ty == PoiType::Home && state.value("part") != Some("head") {
+                if ty == PoiType::Home && state.get(PART) != Some(BedPart::Head) {
                     continue;
                 }
                 table[usize::from(s)] = ty as u8;
@@ -845,7 +847,10 @@ impl PoiManager {
                 .map(|r| {
                     // `optionalFieldOf(.., 0)`: no `free_tickets` when 0.
                     let mut c = Compound::new()
-                        .with("type", format!("minecraft:{}", r.ty.name()))
+                        .with(
+                            "type",
+                            soulshale_data::registry::qualify(r.ty.name()).into_owned(),
+                        )
                         .with("pos", Tag::IntArray(vec![r.pos.x, r.pos.y, r.pos.z]));
                     if r.free_tickets != 0 {
                         c.insert("free_tickets", r.free_tickets);
@@ -904,7 +909,7 @@ fn scan(
 
 fn unpack_section(chunk: ChunkPos, y: i32, data: &Compound) -> PoiSection {
     let mut s = PoiSection {
-        valid: matches!(data.get("Valid"), Some(Tag::Byte(b)) if *b != 0),
+        valid: data.get_bool_or("Valid", false),
         ..PoiSection::default()
     };
     if let Some(Tag::List(list)) = data.get("Records") {
@@ -976,8 +981,8 @@ mod tests {
         assert_eq!(PoiType::of_state(state("composter")), Some(PoiType::Farmer));
         assert_eq!(PoiType::of_state(state("bell")), Some(PoiType::Meeting));
         let bed = state("red_bed");
-        let head = bed.with("part", "head").expect("head");
-        let foot = bed.with("part", "foot").expect("foot");
+        let head = bed.with(PART, BedPart::Head).expect("head");
+        let foot = bed.with(PART, BedPart::Foot).expect("foot");
         assert_eq!(PoiType::of_state(head), Some(PoiType::Home));
         assert_eq!(PoiType::of_state(foot), None);
         assert_eq!(PoiType::of_state(state("stone")), None);

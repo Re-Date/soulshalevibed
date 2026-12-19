@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use crate::syntax::CommandId;
 use soulshale_base::Vec3;
 use soulshale_command::Args;
 use soulshale_command::coords::Coordinates;
@@ -16,11 +17,9 @@ use soulshale_command::error::{Arg as ErrArg, CommandError};
 use soulshale_command::game_values::{GameValue, ResourceOrTag};
 use soulshale_command::selector::EntitySelector;
 use soulshale_command::values::Anchor;
-use soulshale_game::commands::CommandId;
-use soulshale_game::effect::MobEffect;
-use soulshale_game::effect::living::{add_queued, add_queued_from, remove_queued};
+use soulshale_game::effect::{MobEffect, add_queued, add_queued_from, remove_queued};
 use soulshale_game::entities::Entities;
-use soulshale_game::survival::damage::DamageSource;
+use soulshale_game::survival::DamageSource;
 use soulshale_nbt::Compound;
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{
@@ -149,7 +148,10 @@ pub fn run(
 
 /// The `effect` argument (`ResourceOrTagArgument` of `minecraft:mob_effect`, 26.4): the effect
 /// or the effects of the tag.
-fn effect_arg(args: &Args) -> Result<Vec<MobEffect>, CommandError> {
+fn effect_arg(
+    data: Option<&soulshale_gamedata::GameData>,
+    args: &Args,
+) -> Result<Vec<MobEffect>, CommandError> {
     let by_name = |name: &str| {
         soulshale_data::registry::MOB_EFFECT
             .id(name)
@@ -167,20 +169,18 @@ fn effect_arg(args: &Args) -> Result<Vec<MobEffect>, CommandError> {
                 )
             })
         }
-        Some(GameValue::ResourceOrTag(ResourceOrTag::Tag(tag))) => {
-            Ok(soulshale_game::player::play::game_data()
-                .and_then(|d| {
-                    d.registry_tags
-                        .get("minecraft:mob_effect")
-                        .and_then(|t| t.get(tag.as_str()))
-                        .map(|ids| {
-                            ids.iter()
-                                .filter_map(|&id| MobEffect::from_id(i32::try_from(id).ok()?))
-                                .collect()
-                        })
-                })
-                .unwrap_or_default())
-        }
+        Some(GameValue::ResourceOrTag(ResourceOrTag::Tag(tag))) => Ok(data
+            .and_then(|d| {
+                d.registry_tags
+                    .get("minecraft:mob_effect")
+                    .and_then(|t| t.get(tag.as_str()))
+                    .map(|ids| {
+                        ids.iter()
+                            .filter_map(|&id| MobEffect::from_id(i32::try_from(id).ok()?))
+                            .collect()
+                    })
+            })
+            .unwrap_or_default()),
         _ => Err(missing("effect")),
     }
 }
@@ -231,8 +231,9 @@ fn effect_give(
     source: &CommandSource,
     env: &mut Env<'_>,
 ) -> Result<i32, CommandError> {
+    let level_data = env.level.game_data_arc().cloned();
     let targets = select::many(env, source, selector(args, "targets")?)?;
-    let effects = effect_arg(args)?;
+    let effects = effect_arg(level_data.as_deref(), args)?;
     if effects.is_empty() {
         return Err(CommandError::new("commands.effect.no_effects", vec![]));
     }
@@ -267,17 +268,27 @@ fn effect_give(
             let by = by.filter(|_| target.world == home);
             for instance in &instances {
                 let changed = if let Some((level, id)) = env.target_level(target) {
-                    add_queued_from(&mut level.entities, id, instance.clone(), by)
+                    add_queued_from(
+                        level_data.as_deref(),
+                        &mut level.entities,
+                        id,
+                        instance.clone(),
+                        by,
+                    )
                 } else {
                     // An entity of another world: applied on its world's thread; counted as
                     // added when its kind can be affected.
                     let instance = instance.clone();
                     let effect = instance.effect;
+                    let job_data = level_data.clone();
                     on_entity(env, target, move |entities, id, _, _| {
-                        add_queued(entities, id, instance);
+                        add_queued(job_data.as_deref(), entities, id, instance);
                     });
-                    soulshale_game::effect::can_be_affected(target.kind, effect)
-                        && !soulshale_game::effect::refuses_all_effects(target.kind)
+                    soulshale_game::effect::can_be_affected(
+                        level_data.as_deref(),
+                        target.kind,
+                        effect,
+                    ) && !soulshale_game::effect::refuses_all_effects(target.kind)
                 };
                 added += i32::from(changed);
             }
@@ -370,7 +381,7 @@ fn effect_clear(
             },
         );
     }
-    let effects = effect_arg(args)?;
+    let effects = effect_arg(env.level.game_data(), args)?;
     if effects.is_empty() {
         return Err(CommandError::new("commands.effect.no_effects", vec![]));
     }
@@ -585,9 +596,35 @@ pub fn hurt_any(
     source: DamageSource,
     amount: f32,
 ) -> bool {
+    if level.entities.mob(id).is_some()
+        && let Some(hooks) = level.hooks_for(soulshale_game::hooks::EventKind::EntityDamage)
+        && let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid())
+    {
+        let mut hit = frame.with_entities(level, dimension, |level, ents, env, cx| {
+            soulshale_game::mob::MobHurt::start(level, ents, env, cx, id, source, amount)
+        });
+        let data = level.game_data_arc().cloned();
+        hit.ask(
+            soulshale_game::hooks::DamageWorld::Level(level),
+            &*hooks,
+            data.as_deref(),
+            &frame.parts().world.level.damage_types,
+        );
+        if level
+            .entities
+            .store
+            .get(id)
+            .is_none_or(|e| e.uuid() != uuid)
+        {
+            return false;
+        }
+        return frame.with_entities(level, dimension, |level, ents, env, cx| {
+            hit.finish(level, ents, env, cx)
+        });
+    }
     if level.entities.player(id).is_none() {
         return frame.with_entities(level, dimension, |level, ents, e, cx| {
-            soulshale_game::mob::combat::hurt(level, ents, e, cx, id, source, amount)
+            soulshale_game::mob::combat_hurt(level, ents, e, cx, id, source, amount)
         });
     }
     // `resolvePlayerResponsibleForDamage`: a causing player.
@@ -613,13 +650,13 @@ pub fn kill_any(
         .is_some_and(|m| m.kind == soulshale_game::mob::Kind::EnderDragon)
     {
         frame.with_entities(level, dimension, |_, ents, _, cx| {
-            soulshale_game::mob::boss::dragon::kill(ents, cx, id)
+            soulshale_game::mob::dragon_kill(ents, cx, id)
         });
     } else if level.entities.mob(id).is_some() {
         let source = DamageSource::of(global.world.level.damage_types.generic_kill);
         hurt_any(level, frame, dimension, id, source, f32::MAX);
     } else if !frame.with_entities(level, dimension, |_, ents, e, cx| {
-        soulshale_game::mob::boss::dragon::crystal::kill_crystal(ents, e, cx, id)
+        soulshale_game::mob::kill_crystal(ents, e, cx, id)
     }) {
         level.entities.despawn(id);
     }

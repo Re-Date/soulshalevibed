@@ -7,11 +7,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use crate::syntax::CommandId;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Args, FunctionRef, GameValue};
+use soulshale_data::registry::HolderSetRef;
 use soulshale_datapack::OpenedPack;
 use soulshale_datapack::resource::java_trim;
-use soulshale_game::commands::CommandId;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::text::{Arg, Component};
 
@@ -288,7 +289,7 @@ pub fn load(
     global: &Parts<'_>,
     frame: &dyn crate::CommandFrame,
     packs: &[OpenedPack],
-    game: Option<Arc<soulshale_game::player::play::GameData>>,
+    game: Option<Arc<soulshale_gamedata::GameData>>,
     tags: Option<Arc<crate::systems::RegistryTags>>,
     advancements: Option<Arc<soulshale_game::advancements::Advancements>>,
 ) -> FunctionLibrary {
@@ -525,13 +526,13 @@ fn load_tags(
                     ),
                     _ => continue,
                 };
-                entry.push(match text.strip_prefix('#') {
-                    Some(t) => TagValue::Tag {
-                        id: normalize(t),
+                entry.push(match HolderSetRef::parse(&text) {
+                    HolderSetRef::Tag(t) => TagValue::Tag {
+                        id: t.into_owned(),
                         required,
                     },
-                    None => TagValue::Id {
-                        id: normalize(&text),
+                    HolderSetRef::Id(id) => TagValue::Id {
+                        id: id.into_owned(),
                         required,
                     },
                 });
@@ -547,14 +548,6 @@ fn load_tags(
         .into_iter()
         .filter_map(|(k, v)| v.map(|v| (k, v)))
         .collect()
-}
-
-fn normalize(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
 }
 
 fn resolve_tag(
@@ -691,7 +684,7 @@ pub fn arguments(
 pub fn function_sender(source: &CommandSource) -> CommandSource {
     let mut out = source.clone();
     out.silent = true;
-    out.level = out.level.max(soulshale_game::commands::level::GAMEMASTERS);
+    out.level = out.level.max(crate::syntax::level::GAMEMASTERS);
     out
 }
 
@@ -703,7 +696,7 @@ pub fn game_loop_sender(
     let mut source = CommandSource::new(
         frame.arc(),
         SourceKind::Server,
-        soulshale_game::commands::level::GAMEMASTERS,
+        crate::syntax::level::GAMEMASTERS,
         WorldId(0),
         global.systems.game.spawn(),
         (0.0, 0.0),
@@ -747,7 +740,7 @@ pub fn run_function(function: &Function, sender: &CommandSource, env: &mut Env<'
 /// An execution with the limits of the game rules (`Commands.executeCommandInContext`): at
 /// least one command runs even with `max_command_sequence_length` 0.
 pub fn new_engine(global: &Parts<'_>) -> Engine {
-    use soulshale_game::survival::rules::Rule;
+    use soulshale_game::survival::Rule;
     let rules = global.world.level.rules();
     let get = |name: &str| Rule::by_name(name).map_or(65536, |r| rules.get(r));
     Engine::new(

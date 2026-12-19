@@ -16,6 +16,8 @@ use soulshale_abi::{self as abi, Items, ItemsMut, status};
 
 use crate::{Inner, Plugin, PluginHost, Shared};
 
+type Population<'a> = (&'a [slots::GenBlockEntity], &'a mut dyn FnMut(&[u8]));
+
 /// The world a generator or populator works for.
 #[derive(Clone, Copy, Debug)]
 pub struct GeneratorWorld<'a> {
@@ -297,15 +299,34 @@ impl GeneratorInstance {
     /// Calls the plugin's `run_step` on `records`; `false` when it fails or failed before (the
     /// world then generates nothing more).
     pub fn run(&self, step: u32, records: &[GenChunk]) -> bool {
-        if self.broken.load(Ordering::Acquire) {
+        self.step(step, records, None)
+    }
+
+    fn step(&self, step: u32, records: &[GenChunk], population: Option<Population<'_>>) -> bool {
+        if self.failed() {
             return false;
         }
         // What it generates is not Vanilla's: a change for session recordings.
         self.plugin.writes.fetch_add(1, Ordering::Relaxed);
         let s = self.plugin.call_provider(|| {
-            // SAFETY: the instance comes from `create`; the records and arrays are valid for
-            // the call.
-            unsafe { (self.spec.run_step)(self.instance.0, step, Items::new(records)) }
+            let records = Items::new(records);
+            // SAFETY: the instance comes from `create`, the arrays and the optional
+            // synchronous sink stay valid until the callback returns.
+            unsafe {
+                match (population, self.spec.populate_with_data, self.spec.populate) {
+                    (Some((tiles, add)), Some(populate), _) => {
+                        crate::sink::with_byte_sink(add, |sink| {
+                            populate(self.instance.0, records, Items::new(tiles), sink)
+                        })
+                    }
+                    (Some((_, add)), None, Some(populate)) => {
+                        crate::sink::with_byte_sink(add, |sink| {
+                            populate(self.instance.0, records, sink)
+                        })
+                    }
+                    _ => (self.spec.run_step)(self.instance.0, step, records),
+                }
+            }
         });
         if s != status::OK {
             let what = match step {
@@ -317,6 +338,47 @@ impl GeneratorInstance {
             return false;
         }
         true
+    }
+
+    /// Whether this generator opted into tagged block entity records in its population sink.
+    pub fn population_blocks(&self) -> bool {
+        self.spec.flags & slots::generator_flag::BLOCK_ENTITIES != 0
+    }
+
+    /// Only the extended callback consumes block entity inputs.
+    pub fn reads_population_blocks(&self) -> bool {
+        self.spec.populate_with_data.is_some()
+    }
+
+    /// Runs population once, forwarding generated entities to the batch's owner. An
+    /// invalid entity fails generation just like a failed block callback.
+    pub fn populate(
+        &self,
+        records: &[GenChunk],
+        tiles: &[slots::GenBlockEntity],
+        mut add: impl FnMut(&[u8]) -> bool,
+    ) -> bool {
+        if self.spec.populate.is_none() && !self.reads_population_blocks() {
+            return self.run(gen_step::POPULATE, records);
+        }
+        let mut valid = true;
+        let ok = self.step(
+            gen_step::POPULATE,
+            records,
+            Some((tiles, &mut |bytes| valid &= add(bytes))),
+        );
+        if ok && !valid {
+            self.fail_population();
+        }
+        ok && valid
+    }
+
+    /// Refuse a batch whose entities could not be stored with their chunks.
+    pub fn fail_population(&self) {
+        self.fail(
+            "invalid population entity or destination",
+            status::INVALID_ARGUMENT,
+        );
     }
 
     /// Whether the plugin answers biomes at single cells ([`Self::biomes_at`]).

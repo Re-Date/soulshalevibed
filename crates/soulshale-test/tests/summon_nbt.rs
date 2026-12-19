@@ -9,8 +9,8 @@
 )]
 
 use soulshale_data::entity::{EntityTypeId, ids};
-use soulshale_game::effect::living::mob_pairing_attributes;
-use soulshale_game::player::encode::all_entity_data;
+use soulshale_game::effect::mob_pairing_attributes;
+use soulshale_game::player::all_entity_data;
 use soulshale_nbt::{Compound, Tag};
 use soulshale_test::game_world::GameWorld;
 use soulshale_test::scenario::Scenario;
@@ -95,7 +95,7 @@ fn no_ai_sheep_with_a_name_stays() {
         let id = summon(&mut world, ids::SHEEP, nbt);
         let m = world.level().entities.mob(id).unwrap();
         assert!(m.no_ai);
-        let expected = soulshale_game::mob::nbt::tag_component(&Tag::String(name.into())).unwrap();
+        let expected = soulshale_game::mob::tag_component(&Tag::String(name.into())).unwrap();
         assert_eq!(m.custom_name.as_deref(), Some(&*expected));
         let start = world.level().entities.store.get(id).unwrap().pos();
         let rot = world.level().entities.store.get(id).unwrap().rot();
@@ -352,7 +352,7 @@ fn enderman_carries_its_block() {
     let id = reload(&mut world, id);
     let carried = |world: &mut GameWorld| {
         let m = world.level().entities.mob(id).unwrap();
-        soulshale_game::mob::fam::classic::enderman(m).carried
+        soulshale_game::mob::enderman(m).carried
     };
     assert_eq!(
         carried(&mut world),
@@ -505,8 +505,9 @@ fn data_merge_reaches_the_kind_data_of_objects() {
         let id = summon(&mut world, kind, "{NoGravity:1b}");
         let target = format!("@e[type={},limit=1]", kind.name());
         run(&mut world, &format!("data merge entity {target} {merge}"));
-        let ents = &world.level().entities;
-        let live = soulshale_game::mob::entity_nbt::save_full(ents, id).unwrap();
+        let level = world.level();
+        let ents = &level.entities;
+        let live = soulshale_game::mob::nbt_save_full(level.game_data(), ents, id).unwrap();
         for (key, value) in shown {
             assert_eq!(live.get(key), Some(value), "{} {key}", kind.name());
         }

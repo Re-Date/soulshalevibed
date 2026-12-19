@@ -11,6 +11,9 @@ publish = false
 homepage.workspace = true
 
 [dependencies]
+soulshale-gamedata.workspace = true
+soulshale-item.workspace = true
+soulshale-block.workspace = true
 soulshale-abi.workspace = true
 soulshale-base.workspace = true
 soulshale-chunk.workspace = true
@@ -19,7 +22,7 @@ soulshale-config.workspace = true
 soulshale-data.workspace = true
 soulshale-datapack.workspace = true
 soulshale-game.workspace = true
-soulshale-nbt.workspace = true
+soulshale-nbt = { workspace = true, features = ["json"] }
 soulshale-net.workspace = true
 soulshale-platform.workspace = true
 soulshale-plugin-host.workspace = true

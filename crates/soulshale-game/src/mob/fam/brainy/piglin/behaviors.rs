@@ -1,5 +1,7 @@
 //! Piglin behaviours: requirements, checks, start, tick, stop and triggers.
 
+use crate::actions::{CrossbowActions, Game, SpearActions};
+
 use super::super::hoglin::with_other;
 use super::super::{state, state_mut};
 use super::{
@@ -13,7 +15,7 @@ use crate::mob::brain::{
     self, MemValue, MemoryStatus, MemoryType as M, Tracker, brain_ref, sensing,
 };
 use crate::mob::{Kind, MobData, Tick, nav, randompos};
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
 use soulshale_base::BlockPos;
 use soulshale_base::random::RandomSource;
 
@@ -186,7 +188,7 @@ pub fn start(b: &mut Behavior, t: &mut Tick<'_, '_>, _now: i64) {
         Behavior::SpearAttack { .. } => {
             super::super::set_aggressive(t, true);
             // `KineticWeapon.computeDamageUseDuration` of the spear.
-            let duration = crate::spear::mob_use_duration(t.mob_ref());
+            let duration = Game::mob_use_duration(t.mob_ref());
             let b = brain::brain(t);
             b.set(M::SpearEngageTime, MemValue::Int(duration));
             b.erase(M::SpearChargePosition);
@@ -218,12 +220,11 @@ pub fn tick(b: &mut Behavior, t: &mut Tick<'_, '_>, _now: i64) {
                         *state = 0;
                     }
                     let pull = t.mob_ref().using_item;
-                    let weapon = t
-                        .mob_ref()
-                        .equipment
-                        .get(crate::crossbow::mob_hand(t.mob_ref()));
+                    let weapon = t.mob_ref().equipment.get(Game::mob_hand(t.mob_ref()));
                     let weapon = weapon.clone();
-                    if pull >= crate::crossbow::charge_duration(&weapon, &mut t.mob().random) {
+                    if pull
+                        >= Game::charge_duration(t.level.game_data(), &weapon, &mut t.mob().random)
+                    {
                         // `releaseUsingItem`: one more use tick (the load), then it stops.
                         crossbow_use_tick(t, pull);
                         crate::mob::projectile::stop_using_item(t);
@@ -363,7 +364,7 @@ pub fn trigger(b: &mut Behavior, t: &mut Tick<'_, '_>, _now: i64) -> bool {
             if !t
                 .ents
                 .item(item)
-                .is_some_and(|d| loved_by(t.mob_ref(), &d.stack))
+                .is_some_and(|d| loved_by(t.level.game_data(), t.mob_ref(), &d.stack))
             {
                 return false;
             }

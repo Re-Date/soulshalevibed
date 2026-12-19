@@ -4,9 +4,8 @@
 use std::sync::Arc;
 
 use soulshale_base::Vec3;
-use soulshale_game::player::PacketSink;
-use soulshale_game::player::join::display_name;
-use soulshale_game::survival::rules::Rule;
+use soulshale_game::player::{PacketSink, display_name};
+use soulshale_game::survival::Rule;
 use soulshale_protocol::packets::play::clientbound::SystemChat;
 use soulshale_protocol::text::{Color, Component, NamedColor};
 
@@ -218,6 +217,8 @@ pub struct CommandSource {
     /// The server's handle and operator tools, for the suggestions of the operator commands.
     pub frame: Arc<dyn crate::CommandFrame>,
     pub kind: SourceKind,
+    /// The sender at creation, independent of changes by execute as, at or positioned.
+    sender_location: Option<(u128, soulshale_plugin_host::Location)>,
     /// Permission level 0..=4.
     pub level: u8,
     /// The world the command runs in.
@@ -239,7 +240,7 @@ pub struct CommandSource {
     pub feedback: Option<Arc<std::sync::Mutex<Vec<String>>>>,
     /// The game data of the packs a reload compiles functions for (their loot tables and
     /// predicates), before the server takes it; `None`: the server's current data.
-    pub game: Option<Arc<soulshale_game::player::play::GameData>>,
+    pub game: Option<Arc<soulshale_gamedata::GameData>>,
     /// The registry tags of the packs a reload compiles functions for; `None`: the server's.
     pub tags: Option<Arc<crate::systems::RegistryTags>>,
     /// The advancements of the packs a reload compiles functions for (a reloadable registry
@@ -248,6 +249,12 @@ pub struct CommandSource {
 }
 
 impl CommandSource {
+    fn player_location(&self, player: u128) -> Option<soulshale_plugin_host::Location> {
+        self.sender_location
+            .filter(|(uuid, _)| *uuid == player)
+            .map(|(_, at)| at)
+    }
+
     /// The parts of the server state this source's commands use.
     pub fn global(&self) -> crate::Parts<'_> {
         self.frame.parts()
@@ -281,7 +288,8 @@ impl soulshale_command::Source for CommandSource {
         match &self.kind {
             SourceKind::Player { uuid, .. } => {
                 let operator = self.global().roster.access.op_level(*uuid).is_some();
-                self.frame.has_permission(*uuid, node, operator)
+                self.frame
+                    .has_permission(*uuid, node, operator, self.player_location(*uuid))
             }
             SourceKind::Console
             | SourceKind::Rcon(_)
@@ -294,7 +302,8 @@ impl soulshale_command::Source for CommandSource {
         match &self.kind {
             SourceKind::Player { uuid, .. } => {
                 let operator = self.global().roster.access.op_level(*uuid).is_some();
-                self.frame.permission_answer(*uuid, node, operator)
+                self.frame
+                    .permission_answer(*uuid, node, operator, self.player_location(*uuid))
             }
             SourceKind::Console
             | SourceKind::Rcon(_)
@@ -309,7 +318,7 @@ impl soulshale_command::Source for CommandSource {
         args: &soulshale_command::Args,
         builder: &mut soulshale_command::SuggestionsBuilder<'_>,
     ) {
-        use soulshale_game::commands::suggest;
+        use crate::syntax::suggest;
         // The plugins' providers and those of the server's own commands.
         if self.frame.suggest_server(provider, self, args, builder) {
             return;
@@ -512,8 +521,8 @@ impl CommandSource {
         args: &soulshale_command::Args,
         builder: &mut soulshale_command::SuggestionsBuilder<'_>,
     ) -> Option<Vec<String>> {
+        use crate::syntax::suggest;
         use soulshale_command::Source as _;
-        use soulshale_game::commands::suggest;
         let access = &self.global().roster.access;
         let names: Vec<String> = match provider {
             suggest::TRIGGERS => {
@@ -640,8 +649,21 @@ impl CommandSource {
         rot: (f32, f32),
         entity: Option<SourceEntity>,
     ) -> CommandSource {
+        let sender_location = match &kind {
+            SourceKind::Player { uuid, .. } => Some((
+                *uuid,
+                soulshale_plugin_host::Location {
+                    world: u32::from(world.0),
+                    pos: [pos.x, pos.y, pos.z],
+                    yaw: rot.0,
+                    pitch: rot.1,
+                },
+            )),
+            _ => None,
+        };
         CommandSource {
             frame,
+            sender_location,
             kind,
             level,
             world,

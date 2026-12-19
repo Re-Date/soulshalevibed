@@ -368,6 +368,16 @@ pub(crate) fn stage(
     sha256: &str,
 ) -> Result<PathBuf, String> {
     debug_assert!(valid_id(id) && !file.contains(['/', '\\']));
+    // Android apps may not load code from their writable folders: the app ships the plugin
+    // libraries in its APK's native library directory (`SOULSHALE_NATIVE_LIB_DIR`) and loads
+    // them from there, after checking they are the hashed ones.
+    #[cfg(target_os = "android")]
+    if let Some(dir) = soulshale_platform::env::var_os("SOULSHALE_NATIVE_LIB_DIR") {
+        let library = PathBuf::from(dir).join(file);
+        if sha256_file(&library).ok().as_deref() == Some(sha256) {
+            return Ok(library);
+        }
+    }
     let cache = private_dir(dir, ".cache")?;
     let name = format!("{id}-{sha256}-{file}");
     let library = cache.join(&name);

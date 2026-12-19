@@ -67,7 +67,6 @@ pub(super) fn spawn_world_thread(
     let global = Arc::clone(global);
     let budget = Arc::clone(budget);
     let body = move || {
-        soulshale_game::player::play::set_thread_game_data(Arc::clone(global.world.game_cell()));
         let result = panic::catch_unwind(AssertUnwindSafe(|| {
             world_loop(
                 &mut world,
@@ -102,7 +101,7 @@ pub(super) fn spawn_world_thread(
 }
 
 /// The loop of a world thread: ticks on command and runs the world's tasks in between. Ends
-/// when the world does not come back from a lend (it always does: see [`lent::lend`]).
+/// when the world does not come back from a lend (the server unloaded it).
 #[allow(
     clippy::too_many_arguments,
     reason = "shared state and frame are separate parameters"
@@ -122,6 +121,8 @@ fn world_loop(
         let Some(world) = slot.as_deref_mut() else {
             return;
         };
+        // The level works with the server's current game data (a reload replaces it).
+        world.level_mut().set_game_data(Some(global.world.game()));
         match msg {
             WorldMsg::Tick {
                 tick,
@@ -148,6 +149,9 @@ fn world_loop(
             WorldMsg::Lend(reply) => {
                 if let Some(lent) = slot.take() {
                     *slot = lent::lend(lent, reply, || heartbeat.leave());
+                    if slot.is_none() {
+                        return;
+                    }
                 }
             }
             WorldMsg::Stop { save } => {

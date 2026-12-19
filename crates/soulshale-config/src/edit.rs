@@ -84,11 +84,7 @@ impl KeyPath {
             Some(rest) => {
                 let (dimension, key) = split_dimension(rest)
                     .ok_or_else(|| format!("{text}: expected worlds.<dimension>.<key>"))?;
-                let dimension = if dimension.contains(':') {
-                    dimension.to_owned()
-                } else {
-                    format!("minecraft:{dimension}")
-                };
+                let dimension = soulshale_data::ident::qualify(dimension).into_owned();
                 (Some(dimension), key)
             }
             None => (None, text),
@@ -202,7 +198,7 @@ pub fn env_override(path: &KeyPath) -> Option<(String, String)> {
             info.value.ty == ValueType::Bool || !info.value.choices.is_empty(),
         ),
     };
-    let value = soulshale_platform::env::var(&name).ok()?;
+    let value = crate::variable(&name)?;
     // Like `EnvOverrides`: empty is ignored, so is `default` for a fixed set of values.
     (!(value.is_empty() || fixed && value == "default")).then_some((name, value))
 }

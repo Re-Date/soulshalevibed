@@ -76,7 +76,7 @@ pub(crate) fn dimension_key(name: &str) -> Result<String, String> {
             "invalid world name {name:?}: use letters, digits, _, - and . (at most 64)"
         ));
     }
-    Ok(format!("minecraft:{}", name.to_ascii_lowercase()))
+    Ok(soulshale_data::registry::qualify(&name.to_ascii_lowercase()).into_owned())
 }
 
 /// What a new extra world is made of (Bukkit's `WorldCreator`).
@@ -290,6 +290,8 @@ pub(crate) struct WorldFactory {
     /// What the memory limit allows ([`crate::budget::MemoryPlan`]).
     pub(crate) memory_plan: crate::budget::MemoryPlan,
     pub(crate) harness: bool,
+    /// The seed streams every new level shares ([`soulshale_game::seeds::Seeds::share_parity`]).
+    pub(crate) parity_seeds: Option<Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>>>,
     pub(crate) behaviours: Arc<soulshale_game::block::Behaviours>,
     pub(crate) terrains: crate::world_setup::GeneratorsByDimension,
     pub(crate) extra_gens: crate::world_setup::ExtraWorldGens,
@@ -297,14 +299,12 @@ pub(crate) struct WorldFactory {
     pub(crate) random_sequences:
         Arc<std::sync::Mutex<soulshale_game::random_sequences::RandomSequences>>,
     /// The server's fluid shapes for clips, shared by its worlds when they tick one after
-    /// another ([`soulshale_game::level::fluid_shapes`]).
-    pub(crate) fluid_shapes: Arc<soulshale_game::level::fluid_shapes::FluidShapes>,
-    pub(crate) spawn_table: Option<Arc<soulshale_game::mob::spawn::SpawnTable>>,
+    /// another (`soulshale_game::level::fluid_shapes`).
+    pub(crate) fluid_shapes: Arc<soulshale_game::level::FluidShapes>,
+    pub(crate) spawn_table: Option<Arc<soulshale_game::mob::SpawnTable>>,
     /// The tree features of the default world's seed.
-    pub(crate) trees: Option<Arc<soulshale_game::block::tree::TreeFeatures>>,
+    pub(crate) trees: Option<Arc<soulshale_game::block::TreeFeatures>>,
     pub(crate) seed: i64,
-    /// The format of the default world.
-    pub(crate) format: WorldFormat,
 }
 
 impl WorldFactory {
@@ -340,19 +340,38 @@ impl WorldFactory {
         let info = crate::world_setup::world_info(packs, place.dir.clone(), dimension, kind, seed)?;
         global.world.dimensions.set_dir(id, &place.dir);
         let index = id.0;
-        let store = match &self.built_in_storage {
-            Some((pool, settings)) if place.format != self.format => RegionStoreProvider {
+        let (store, codec) = if let Some((pool, settings)) = &self.built_in_storage {
+            RegionStoreProvider {
                 format: place.format,
                 pool: pool.clone(),
                 settings: *settings,
             }
-            .create(&info, DimensionId(index)),
-            _ => self.storage.create(&info, DimensionId(index)),
+            .paired(
+                &info,
+                self.compression,
+                self.own_level,
+                Arc::clone(&place.upgrades),
+            )
+            .map_err(|e| StartError::io(&info.dir, &e))?
+        } else {
+            let store = self
+                .storage
+                .create(&info, DimensionId(index))
+                .map_err(|e| StartError::io(&info.dir, &e))?;
+            let codec: Arc<dyn soulshale_chunk::store::ChunkCodec> = match place.format {
+                WorldFormat::Anvil => Arc::new(KeepUnreadable::new(
+                    AnvilCodec::new(&info, self.compression),
+                    info.dir.join("unreadable"),
+                )),
+                WorldFormat::Soulshale => Arc::new(KeepUnreadable::new(
+                    OwnCodec::new(&info, self.own_level).with_upgrades(Arc::clone(&place.upgrades)),
+                    info.dir.join("unreadable"),
+                )),
+            };
+            (store, codec)
         };
         // Trims (#715) watch what the world writes while they work.
-        let (store, watch) = soulshale_storage::trim::WatchedStore::wrap(
-            store.map_err(|e| StartError::io(&info.dir, &e))?,
-        );
+        let (store, watch) = soulshale_storage::trim::WatchedStore::wrap(store);
         frame.operator.trim.register(id, watch);
         let generator = crate::generator_choice::create(
             &global.plugin.plugins,
@@ -369,18 +388,7 @@ impl WorldFactory {
         )));
         let slots = ChunkSlots {
             store,
-            // Records that fail to decode are copied aside before the chunk is generated
-            // again and saved over them (#142).
-            codec: match place.format {
-                WorldFormat::Anvil => Arc::new(KeepUnreadable::new(
-                    AnvilCodec::new(&info, self.compression),
-                    info.dir.join("unreadable"),
-                )),
-                WorldFormat::Soulshale => Arc::new(KeepUnreadable::new(
-                    OwnCodec::new(&info, self.own_level).with_upgrades(Arc::clone(&place.upgrades)),
-                    info.dir.join("unreadable"),
-                )),
-            },
+            codec,
             executor: Arc::clone(if generator.runs_plugin_code() {
                 &self.plugin_executor
             } else {
@@ -403,6 +411,10 @@ impl WorldFactory {
             Arc::clone(&global.roster.network_ids),
             seed,
         );
+        level.set_game_data(Some(global.world.game()));
+        if let Some(parity) = &self.parity_seeds {
+            level.seeds.share_parity(Arc::clone(parity));
+        }
         self.restore_level(&mut level, global, config, &data, dimension, seed);
         let lent_levels = self.attach_level(&mut level, global, frame, id);
         let survival = crate::survival::WorldSurvival::new(
@@ -419,14 +431,14 @@ impl WorldFactory {
             climate,
         );
         let saved_tickets = crate::chunk_tickets::load(&data, &mut level);
-        match data.read(soulshale_game::level::structure_refs::SAVED_DATA) {
-            Ok(Some(tag)) => level.set_structure_refs(
-                soulshale_game::level::structure_refs::StructureReferences::load(&tag),
-            ),
+        match data.read(soulshale_game::level::STRUCTURE_REFS_SAVED_DATA) {
+            Ok(Some(tag)) => {
+                level.set_structure_refs(soulshale_game::level::StructureReferences::load(&tag));
+            }
             Ok(None) => {}
             Err(e) => log::error!(
                 "Cannot read {}: {e}",
-                soulshale_game::level::structure_refs::SAVED_DATA
+                soulshale_game::level::STRUCTURE_REFS_SAVED_DATA
             ),
         }
         let mut mobs = crate::mobs::WorldMobs::new(self.spawn_table.clone(), seed, &rules);
@@ -447,9 +459,11 @@ impl WorldFactory {
                 .is_some_and(|t| t.has_ender_dragon_fight),
             Arc::clone(frame),
         );
-        if dimension != "minecraft:overworld" {
-            world.players.own_spawn =
-                crate::plugins::block_spawn::own_spawn(&world.data, global.world.extra_data);
+        if dimension != "minecraft:overworld" && global.world.dimensions.folder(id).is_none() {
+            world.level_mut().own_spawn =
+                crate::plugins::block_spawn::own_spawn(&world.data, global.world.extra_data)
+                    .as_ref()
+                    .map(soulshale_server_state::level::spawn_place);
         }
         world.set_lent_levels(lent_levels);
         world.set_memory_limit(self.memory_limit, &self.memory_plan);
@@ -499,6 +513,12 @@ impl WorldFactory {
             },
             cold_after: u64::from(rules.chunks.cold_after) * 20,
             player_area: crate::world::player_area(&rules.chunks),
+            // Sharing neighbours saves CPU, but large jobs reduce parallel throughput.
+            pregen_group_side: if self.executor.parallelism() == 1 {
+                soulshale_world::chunks::PREGEN_GROUP_SIDE
+            } else {
+                1
+            },
         }
     }
 
@@ -590,16 +610,15 @@ pub(crate) struct SavedWorld {
 pub(crate) struct WorldFolder {
     /// The world folder: Paper's dimension folder, or an older world's own `<name>/`.
     pub(crate) path: PathBuf,
-    /// A dimension folder of the default world, `<level>/dimensions/minecraft/<name>/`, as
-    /// Paper 26 keeps the worlds it creates (and Soulshale every new one): its chunks
-    /// (`region/`, `entities/`, `poi/`) and its own `data/` directly in it.
-    pub(crate) in_default: bool,
+    /// The folder itself holds the dimension. A complete save can also live inside
+    /// the default world's dimensions tree, with its own dimensions below it.
+    pub(crate) direct: bool,
 }
 
 impl WorldFolder {
     /// The folder of the world's chunks; `files` is [`SavedWorld::files`].
     pub(crate) fn dimension_dir(&self, files: &str) -> PathBuf {
-        if self.in_default {
+        if self.direct {
             self.path.clone()
         } else {
             soulshale_storage::dimension_dir(&self.path, files)
@@ -635,24 +654,62 @@ pub(crate) fn world_folder(
     level_name: &str,
     name: &str,
     key: &str,
-) -> WorldFolder {
-    if let Some(path) = plugin_key_dir(&server_dir.join(level_name), key) {
-        return WorldFolder {
-            path,
-            in_default: true,
-        };
-    }
+) -> Result<WorldFolder, StartError> {
+    let dimension = soulshale_storage::dimension_dir(&server_dir.join(level_name), key);
     let own = server_dir.join(name);
-    if own.join("level.dat").is_file() || holds_world_settings(&own) {
-        return WorldFolder {
-            path: own,
-            in_default: false,
+    let separate = key.starts_with("minecraft:")
+        && (own.join("level.dat").is_file() || holds_world_settings(&own));
+    if separate && hidden_folders::holds_world(&dimension) {
+        return Err(conflicting_worlds(&own, &dimension));
+    }
+    let path = if separate { own } else { dimension };
+    // Check before file fixes can move old regions, then use the upgraded layout.
+    if has_regions(&path)? {
+        for files in std::iter::once(key).chain(crate::server::VANILLA_DIMENSIONS) {
+            let nested = soulshale_storage::dimension_dir(&path, files);
+            if has_regions(&nested)? {
+                return Err(conflicting_worlds(&path, &nested));
+            }
+        }
+    }
+    let fixed = soulshale_storage::world_fix::fix_world_dir(&path);
+    log_world_fix(&path.display().to_string(), fixed)?;
+    let direct = has_regions(&path)?
+        || (!separate
+            && !path
+                .join("dimensions")
+                .try_exists()
+                .map_err(|e| StartError::io(&path, &e))?);
+    Ok(WorldFolder { path, direct })
+}
+
+fn conflicting_worlds(first: &Path, second: &Path) -> StartError {
+    StartError::Io(format!(
+        "world data in both {} and {}. Back up both and move one aside before loading",
+        first.display(),
+        second.display()
+    ))
+}
+
+/// Empty folders are harmless. Never split terrain, entities and POI across saves.
+fn has_regions(dir: &Path) -> Result<bool, StartError> {
+    for stream in ["region", "entities", "poi"] {
+        let path = dir.join(stream);
+        let mut entries = match soulshale_platform::fs::read_dir(&path) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(StartError::io(&path, &e)),
         };
+        if entries
+            .next()
+            .transpose()
+            .map_err(|e| StartError::io(&path, &e))?
+            .is_some()
+        {
+            return Ok(true);
+        }
     }
-    WorldFolder {
-        path: soulshale_storage::dimension_dir(&server_dir.join(level_name), key),
-        in_default: true,
-    }
+    Ok(false)
 }
 
 /// Whether `dir` holds saved world settings (`data/minecraft/world_gen_settings.dat`).
@@ -672,7 +729,7 @@ pub(crate) fn read_level_data(
 ) -> std::io::Result<Option<soulshale_storage::level_dat::LevelData>> {
     use soulshale_storage::level_dat::LevelData;
     let level = LevelData::read(&place.path)?;
-    if !place.in_default {
+    if !place.direct {
         return Ok(level);
     }
     let overrides =
@@ -708,6 +765,72 @@ pub(crate) fn level_overrides_defaults(
         .with("difficulty_settings", difficulty)
 }
 
+/// The last spawn handed to the writer, starting with the one loaded or created on open.
+pub(crate) struct ExtraSpawn {
+    pub(crate) folder: WorldFolder,
+    pub(crate) submitted: soulshale_game::hooks::Place,
+}
+
+impl ExtraSpawn {
+    pub(crate) fn save(
+        &mut self,
+        at: soulshale_game::hooks::Place,
+        dimension: &str,
+        data: &SavedDataStore,
+        level: &crate::level::LevelState,
+    ) {
+        let spawn = soulshale_storage::level_dat::Spawn {
+            dimension: dimension.to_owned(),
+            pos: at.pos.map(soulshale_base::math::floor),
+            yaw: at.yaw,
+            pitch: at.pitch,
+        };
+        let folder = self.folder.path.clone();
+        let defaults = self.folder.direct.then(|| level_overrides_defaults(level));
+        // Both files belong to this world's save barrier. A failed write keeps it loaded.
+        data.writes.submit(
+            level.writer(),
+            format!("world spawn {}", folder.display()),
+            move || {
+                use soulshale_storage::files;
+                let path = folder.join("level.dat");
+                let mut root = files::read_gzip_nbt_or_old(&path)?
+                    .ok_or_else(|| std::io::Error::other("missing level.dat for extra world"))?;
+                let Some(soulshale_nbt::Tag::Compound(data)) = root.get_mut("Data") else {
+                    return Err(std::io::Error::other("missing Data in level.dat"));
+                };
+                merge_spawn(data, &spawn, true)?;
+                if let Some(defaults) = &defaults {
+                    write_level_overrides(&folder, defaults, &spawn)?;
+                }
+                files::write_gzip_nbt(&path, &root, true)
+            },
+        );
+        self.submitted = at;
+    }
+}
+
+fn merge_spawn(
+    data: &mut soulshale_nbt::Compound,
+    spawn: &soulshale_storage::level_dat::Spawn,
+    dimension: bool,
+) -> std::io::Result<()> {
+    use soulshale_nbt::{Compound, Tag};
+    let mut tag = match data.remove("spawn") {
+        Some(Tag::Compound(tag)) => tag,
+        None => Compound::new(),
+        _ => return Err(std::io::Error::other("invalid spawn compound")),
+    };
+    if dimension {
+        tag.insert("dimension", spawn.dimension.as_str());
+    }
+    tag.insert("pos", spawn.pos.to_vec());
+    tag.insert("yaw", soulshale_base::math::wrap_degrees_f(spawn.yaw));
+    tag.insert("pitch", spawn.pitch.clamp(-90.0, 90.0));
+    data.insert("spawn", tag);
+    Ok(())
+}
+
 /// Writes the spawn of a world in a dimension folder into Paper's `level_overrides.dat`,
 /// keeping the file's other entries and adding the ones Paper requires from `defaults`.
 pub(crate) fn write_level_overrides(
@@ -715,22 +838,23 @@ pub(crate) fn write_level_overrides(
     defaults: &soulshale_nbt::Compound,
     spawn: &soulshale_storage::level_dat::Spawn,
 ) -> std::io::Result<()> {
-    let mut data = soulshale_storage::read_saved_data(folder, LEVEL_OVERRIDES)?.unwrap_or_default();
+    use soulshale_storage::files;
+    let path = soulshale_storage::saved_data_path(folder, LEVEL_OVERRIDES);
+    let Some(mut root) = files::read_gzip_nbt(&path)? else {
+        let mut data = defaults.clone();
+        merge_spawn(&mut data, spawn, false)?;
+        return soulshale_storage::write_saved_data(folder, LEVEL_OVERRIDES, data);
+    };
+    let Some(soulshale_nbt::Tag::Compound(data)) = root.get_mut("data") else {
+        return Err(std::io::Error::other("missing data in level overrides"));
+    };
     for (key, value) in defaults.iter() {
         if data.get(key).is_none() {
             data.insert(key, value.clone());
         }
     }
-    // Paper's codec takes a yaw of -180 to 180 and a pitch of -90 to 90 only.
-    let yaw = (spawn.yaw + 180.0).rem_euclid(360.0) - 180.0;
-    data.insert(
-        "spawn",
-        soulshale_nbt::Compound::new()
-            .with("pos", spawn.pos.to_vec())
-            .with("yaw", yaw)
-            .with("pitch", spawn.pitch.clamp(-90.0, 90.0)),
-    );
-    soulshale_storage::write_saved_data(folder, LEVEL_OVERRIDES, data)
+    merge_spawn(data, spawn, false)?;
+    files::write_gzip_nbt(&path, &root, false)
 }
 
 /// Region files upgraded at the same time by the upgrade of old worlds: the cores the server
@@ -779,10 +903,16 @@ pub(crate) fn saved_world(
     key: &str,
     environment: Environment,
 ) -> Result<Option<SavedWorld>, StartError> {
-    // An extra world saved before 26.1 gets Vanilla's file fixes first.
-    let fixed = soulshale_storage::world_fix::fix_world_dir(folder);
-    log_world_fix(&folder.display().to_string(), fixed)?;
     let Some(saved) = WorldGen::load(folder)? else {
+        if folder.join("level.dat").is_file()
+            || folder.join("dimensions").is_dir()
+            || has_regions(folder)?
+        {
+            return Err(StartError::Io(format!(
+                "missing world settings in {}",
+                folder.display()
+            )));
+        }
         return Ok(None);
     };
     let files = [key, environment.kind()]
@@ -790,7 +920,10 @@ pub(crate) fn saved_world(
         .chain(crate::server::VANILLA_DIMENSIONS)
         .find(|d| saved.kind_of(d).is_some());
     let Some(files) = files else {
-        return Ok(None);
+        return Err(StartError::Io(format!(
+            "no matching dimension in {}",
+            folder.display()
+        )));
     };
     let kind = saved.kind_of(files).unwrap_or_default().to_owned();
     Ok(Some(SavedWorld {

@@ -36,6 +36,8 @@ pub mod keys;
 pub mod lifecycle;
 pub mod loot;
 pub mod maps;
+pub mod menu_storage;
+pub mod menu_targets;
 pub mod network;
 pub mod persistent;
 pub mod players;
@@ -59,12 +61,14 @@ pub use chunks::{ChunksGlobal, ChunksRead, ChunksWrite};
 pub use client::ClientGlobal;
 pub use commands::{CommandsGlobal, CommandsWrite};
 pub use data::DataGlobal;
-pub use entities::{EntitiesRead, EntitiesWrite};
+pub use entities::{EntitiesGlobal, EntitiesRead, EntitiesWrite};
 pub use hosting::HostingGlobal;
 pub use inventories::{InventoriesGlobal, InventoriesRead, InventoriesWrite};
 pub use items::ItemsGlobal;
 pub use loot::LootRead;
 pub use maps::MapsGlobal;
+pub use menu_storage::{MenuStorageGlobal, MenuStorageWrite};
+pub use menu_targets::{MenuTargetsRead, MenuTargetsWrite};
 pub use network::NetworkGlobal;
 pub use players::{PlayersGlobal, PlayersRead, PlayersWrite};
 pub use raids::{RaidsRead, RaidsWrite};
@@ -263,7 +267,7 @@ macro_rules! super_traits {
 super_traits! {
     /// The `[global]` functions of every interface, answered by the server from any thread.
     Server: Send, Sync, AdvancementsGlobal, BedrockGlobal, BlocksGlobal, BossBarsGlobal,
-        ChunksGlobal, ClientGlobal, CommandsGlobal, DataGlobal, HostingGlobal, InventoriesGlobal, ItemsGlobal,
+        ChunksGlobal, ClientGlobal, CommandsGlobal, DataGlobal, EntitiesGlobal, HostingGlobal, InventoriesGlobal, ItemsGlobal, MenuStorageGlobal,
         MapsGlobal, NetworkGlobal, PlayersGlobal, RecipesGlobal, SchedulerGlobal, ScoreboardGlobal,
         ServerGlobal, StructuresGlobal, TrimGlobal, WorldsGlobal, WorldHandles
 }
@@ -271,13 +275,13 @@ super_traits! {
 super_traits! {
     /// The `[read]` functions of every interface, answered by a world (or a read-only view of
     /// it while it ticks).
-    WorldRead: Owned, AdvancementsRead, AiRead, BlocksRead, BossBarsRead, ChunksRead, EntitiesRead, InventoriesRead,
+    WorldRead: Owned, AdvancementsRead, AiRead, BlocksRead, BossBarsRead, ChunksRead, EntitiesRead, InventoriesRead, MenuTargetsRead,
         LootRead, PlayersRead, RaidsRead, RecipesRead, StructuresRead, WorldsRead
 }
 
 super_traits! {
     /// Every owner-bound function, answered by a world its owner lends for a callback.
-    World: WorldRead, AiWrite, BlocksWrite, BossBarsWrite, ChunksWrite, EntitiesWrite, InventoriesWrite,
+    World: WorldRead, AiWrite, BlocksWrite, BossBarsWrite, ChunksWrite, EntitiesWrite, InventoriesWrite, MenuStorageWrite, MenuTargetsWrite,
         CommandsWrite, PlayersWrite, RaidsWrite, RecipesWrite, StructuresWrite, WorldsWrite
 }
 
@@ -359,17 +363,17 @@ pub(crate) fn host_ctx(
     changes: bool,
     f: impl FnOnce(&HostCall<'_>, &mut CallCtx<'_, '_>) -> Result<()>,
 ) -> Result<()> {
-    // SAFETY: checked against the contexts of this thread's running callbacks.
-    let mut ctx = unsafe { ctx(raw) }.ok_or_else(Error::wrong_phase)?;
-    let (inner, plugin) = resolve(ctx.plugin.abi_id)?;
-    note_change(&plugin, changes);
-    f(
-        &HostCall {
-            inner: &inner,
-            plugin: &plugin,
-        },
-        &mut ctx,
-    )
+    with_context(raw, |ctx| {
+        let (inner, plugin) = resolve(ctx.plugin.abi_id)?;
+        note_change(&plugin, changes);
+        f(
+            &HostCall {
+                inner: &inner,
+                plugin: &plugin,
+            },
+            ctx,
+        )
+    })
 }
 
 /// Runs a `[read]` function on the world that owns `subject`.
@@ -398,28 +402,48 @@ fn on_world(
     write: bool,
     f: impl FnOnce(&mut dyn World) -> Result<()>,
 ) -> Result<()> {
+    with_context(raw, |ctx| {
+        if write {
+            ctx.plugin
+                .writes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        on_owner(ctx, &subject, write, f)
+    })
+}
+
+fn with_context(raw: abi::Ctx, f: impl FnOnce(&mut CallCtx<'_, '_>) -> Result<()>) -> Result<()> {
     // SAFETY: checked against the contexts of this thread's running callbacks.
     let mut ctx = unsafe { ctx(raw) }.ok_or_else(Error::wrong_phase)?;
-    if write {
-        ctx.plugin
-            .writes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-    on_owner(&mut ctx, &subject, f)
+    f(&mut ctx)
 }
 
 /// Runs `f` on the world of a context that owns `subject`.
 pub(crate) fn on_owner<R>(
     ctx: &mut CallCtx<'_, '_>,
     subject: &Subject,
+    write: bool,
     f: impl FnOnce(&mut dyn World) -> Result<R>,
 ) -> Result<R> {
     if let Some(world) = ctx.world.as_deref_mut() {
-        return if world.owns(subject) {
-            f(world)
-        } else {
-            Err(Error::wrong_owner())
-        };
+        if world.owns(subject) {
+            return f(world);
+        }
+        if !matches!(subject, Subject::Entity(_))
+            && (write || !matches!(subject, Subject::World(_)))
+        {
+            return Err(Error::wrong_owner());
+        }
+        let mut call = Some(f);
+        let mut result = Err(Error::wrong_owner());
+        crate::context::visit_peer(subject, &mut |other| {
+            if other.owns(subject)
+                && let Some(call) = call.take()
+            {
+                result = call(other);
+            }
+        });
+        return result;
     }
     let worlds = ctx.worlds.as_deref_mut().ok_or_else(Error::wrong_owner)?;
     let index = match *subject {

@@ -7,8 +7,9 @@ use std::sync::Arc;
 use soulshale_base::Vec3;
 use soulshale_config::{AutoOr, Config};
 use soulshale_datapack::LoadedPacks;
-use soulshale_game::player::join::LevelInfo;
-use soulshale_game::player::{ClientInformation, GameProfile, PacketSink, ProfileProperty};
+use soulshale_game::player::{
+    ClientInformation, GameProfile, LevelInfo, PacketSink, ProfileProperty,
+};
 use soulshale_net::{ConfigurationData, Joined, NetConfig, Network, StatusInfo};
 use soulshale_protocol::chat::RAW_CHAT_TYPE;
 use soulshale_protocol::text::Component;
@@ -152,12 +153,12 @@ pub(crate) enum VanillaRoot {
 impl VanillaRoot {
     /// Starts preparing the Vanilla data pack of the server folder `dir`.
     pub(crate) fn start(pack: &VanillaPack, dir: &Path) -> VanillaRoot {
-        let (owned, cache) = (pack.clone(), dir.join("cache"));
+        let (owned, cache) = (pack.clone(), crate::vanilla_cache(dir));
         let job = soulshale_platform::thread::named("Vanilla data".into())
             .spawn(move || vanilla_root(&owned, &cache));
         match job {
             Ok(job) => VanillaRoot::Running(job),
-            Err(_) => VanillaRoot::Ready(vanilla_root(pack, &dir.join("cache"))),
+            Err(_) => VanillaRoot::Ready(vanilla_root(pack, &crate::vanilla_cache(dir))),
         }
     }
 
@@ -793,7 +794,7 @@ pub(crate) fn arrival(
     };
     let client = ClientInformation::from(&joined.client_info);
     let inbox = Arc::new(std::sync::Mutex::new(
-        soulshale_game::player::chat::ChatInbox::new(client.chat_visibility),
+        soulshale_game::player::ChatInbox::new(client.chat_visibility),
     ));
     let arrival = Arrival {
         uuid: joined.profile.id.0,

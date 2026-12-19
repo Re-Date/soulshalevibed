@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::{RecvTimeoutError, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
@@ -57,39 +57,6 @@ const AUTOSAVE_SECONDS: f32 = 300.0;
 /// Work that runs on the server thread in the global pre-phase, with `&mut` to everything.
 pub type GlobalTask = Box<dyn FnOnce(&mut Server) + Send + 'static>;
 
-/// Work that runs once a save of every world is done.
-pub type AfterSave = Box<dyn FnOnce() + Send + 'static>;
-
-/// Counts the worlds of a save down; the last one runs the follow-up.
-struct SaveDone {
-    remaining: AtomicUsize,
-    /// Waited for before the follow-up when the save flushes.
-    writer: Option<FileWriter>,
-    then: Mutex<Option<AfterSave>>,
-    /// Told when every world saved ([`crate::ServerEvent::Saved`]).
-    events: crate::events::Events,
-}
-
-impl SaveDone {
-    fn world_saved(&self) {
-        if self.remaining.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        if let Some(writer) = &self.writer {
-            writer.flush();
-        }
-        let then = self
-            .then
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(then) = then {
-            then();
-        }
-        self.events.saved(self.writer.is_some());
-    }
-}
-
 enum ServerMsg {
     Console(String),
     Global(GlobalTask),
@@ -105,14 +72,13 @@ enum ServerMsg {
     Arrivals,
 }
 
-#[derive(Clone)]
 enum Route {
     Server,
     World(Sender<WorldMsg>),
 }
 
 /// How tasks reach each world, by world index; `None` for unloaded worlds.
-type Routes = Arc<std::sync::RwLock<Vec<Option<Route>>>>;
+type Routes = Arc<std::sync::RwLock<Vec<Option<Arc<Route>>>>>;
 
 /// Who owns the worlds, by world index; `None` for unloaded extra worlds.
 enum Worlds {
@@ -150,8 +116,20 @@ fn attach_world(
         }
         Worlds::Sequential(worlds) => {
             let wake = sender.clone();
+            let dims = global.world.dimensions.clone();
+            let generation = dims.generation(id);
             world.set_chunk_waker(Arc::new(move || {
-                let _ = wake.send(ServerMsg::WorldTask(id, Box::new(ServerWorld::pump_chunks)));
+                let _ = wake.send(ServerMsg::WorldTask(
+                    id,
+                    Box::new({
+                        let dims = dims.clone();
+                        move |w| {
+                            if dims.generation(id) == generation {
+                                w.pump_chunks();
+                            }
+                        }
+                    }),
+                ));
             }));
             put(worlds, id, world);
             Route::Server
@@ -160,7 +138,7 @@ fn attach_world(
     put(
         &mut routes.write().unwrap_or_else(PoisonError::into_inner),
         id,
-        route,
+        Arc::new(route),
     );
     Ok(())
 }
@@ -208,7 +186,6 @@ impl ServerHandle {
         world: WorldId,
         task: impl FnOnce(&mut ServerWorld) + Send + 'static,
     ) -> bool {
-        let task: WorldTask = Box::new(task);
         let route = self
             .routes
             .read()
@@ -216,10 +193,16 @@ impl ServerHandle {
             .get(world.index())
             .cloned()
             .flatten();
-        match route {
-            Some(Route::Server) => self.sender.send(ServerMsg::WorldTask(world, task)).is_ok(),
-            Some(Route::World(sender)) => sender.send(WorldMsg::Task(task)).is_ok(),
-            None => false,
+        let Some(route) = route else { return false };
+        // A queued task pins this generation until execution or cancellation.
+        let pin = Arc::clone(&route);
+        let task: WorldTask = Box::new(move |w| {
+            let _pin = pin;
+            task(w);
+        });
+        match &*route {
+            Route::Server => self.sender.send(ServerMsg::WorldTask(world, task)).is_ok(),
+            Route::World(sender) => sender.send(WorldMsg::Task(task)).is_ok(),
         }
     }
 }
@@ -240,6 +223,8 @@ pub struct Server {
     receiver: Receiver<ServerMsg>,
     /// Console commands and global tasks waiting for the next global pre-phase.
     global_queue: VecDeque<ServerMsg>,
+    remote_menus: Vec<lent::RemoteMenu>,
+    menu_clicks: Receiver<(u32, u128)>,
     tick_count: u64,
     next_tick: u64,
     empty_ticks: u64,
@@ -545,10 +530,25 @@ impl Server {
                     self.ticks_until_autosave = self.autosave_interval();
                     self.save_everything(false, false, None);
                 }
+                self.global
+                    .plugin
+                    .paused
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 self.sleep_when_paused(threshold);
                 // The console stays responsive while paused, like Vanilla.
                 return self.held_tick(started, true);
             }
+        }
+        if self
+            .global
+            .plugin
+            .paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.global
+                .plugin
+                .paused
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         if self.plugin_reload.is_some() {
             return self.held_tick(started, false);
@@ -654,6 +654,9 @@ impl Server {
 
     /// G1: console commands and global tasks, with `&mut` to everything (no world is ticking).
     fn global_pre_phase(&mut self) {
+        if !self.remote_menus.is_empty() {
+            lent::LentWorlds::new(self).tick_menus();
+        }
         while let Some(msg) = self.global_queue.pop_front() {
             match msg {
                 ServerMsg::Console(line) => self.run_console_command(&line),
@@ -663,10 +666,11 @@ impl Server {
         }
         let global = Arc::clone(&self.global);
         let tick = self.tick_count;
-        global
-            .plugin
-            .plugins
-            .run_global_tasks(tick, &mut lent::LentWorlds::new(self));
+        {
+            let mut worlds = lent::LentWorlds::new(self);
+            worlds.menu_clicks();
+            global.plugin.plugins.run_global_tasks(tick, &mut worlds);
+        }
         crate::plugins::permission_grants::expire(&*self.frame, tick);
         self.plugin_reload_tick();
     }
@@ -683,7 +687,7 @@ impl Server {
         if self.global.ticking.tick_rate().runs_normally() {
             let advance = level
                 .rules()
-                .bool(soulshale_game::survival::rules::Rule::ADVANCE_TIME);
+                .bool(soulshale_game::survival::Rule::ADVANCE_TIME);
             level.clocks().tick(advance);
         }
         let interval = u64::from(self.config.server.survival.time_sync_interval.max(1));
@@ -932,6 +936,9 @@ impl Server {
         };
         let mut outboxes: Vec<Vec<(WorldId, WorldTask)>> =
             std::iter::repeat_with(Vec::new).take(slots).collect();
+        if crate::world::shared_input(&self.global) {
+            lent::LentWorlds::new(self).input(&mut outboxes);
+        }
         match &mut self.worlds {
             Worlds::Sequential(worlds) => {
                 for (index, outbox) in outboxes.iter_mut().enumerate() {
@@ -974,7 +981,11 @@ impl Server {
                     match msg {
                         ServerMsg::WorldTicked(id, outbox) => {
                             if let Some(slot) = outboxes.get_mut(id.index()) {
-                                *slot = outbox;
+                                if slot.is_empty() {
+                                    *slot = outbox;
+                                } else {
+                                    slot.extend(outbox);
+                                }
                             }
                             remaining -= 1;
                         }
@@ -1047,6 +1058,11 @@ impl Server {
         }
         if self.events.on() && self.tick_count.is_multiple_of(20) {
             self.tell_status();
+        }
+        if self.tick_count.is_multiple_of(20)
+            && let Some(tunnel) = self.tunnel()
+        {
+            crate::tunnel::hand_off(tunnel, &self.global.roster.players);
         }
         // Player list maintenance (latency updates, idle kicks) comes with players.
         self.ticks_until_autosave -= 1;
@@ -1203,6 +1219,7 @@ impl Server {
             }
         };
         new.properties = self.config.properties.clone();
+        crate::embedded_config(&mut new);
         self.hardware.adapt(&mut new);
         crate::hardware::fixed_savings(&mut new, self.config.server.hardware.fixed_savings);
         if let Some(configure) = self.configure {
@@ -1348,34 +1365,6 @@ impl Server {
                 .collect(),
         }
     }
-
-    /// Vanilla's `saveEverything`: the players, `level.dat`, the saved data and the chunks of
-    /// every world; after `/save-off` the chunks only when `force`d. Each world saves between
-    /// its ticks; files are written in the background. `then` runs once every world has saved
-    /// (with `flush`: once everything is on disk).
-    pub(crate) fn save_everything(&mut self, flush: bool, force: bool, then: Option<AfterSave>) {
-        let skip_chunks = !force && !self.global.world.level.auto_save.load(Ordering::Relaxed);
-        self.global.systems.game.save(&self.global.world.level.data);
-        self.global.world.level.save();
-        let loaded = self.loaded_worlds();
-        let done = Arc::new(SaveDone {
-            remaining: AtomicUsize::new(loaded.len()),
-            writer: flush.then(|| self.global.world.level.writer().clone()),
-            then: Mutex::new(then),
-            events: self.events.clone(),
-        });
-        for id in loaded {
-            let done = Arc::clone(&done);
-            // `then` (backups) waits until the world's save round is committed.
-            self.run_in_world(
-                id,
-                Box::new(move |w| {
-                    w.save(flush, skip_chunks);
-                    w.when_saved(Box::new(move || done.world_saved()));
-                }),
-            );
-        }
-    }
 }
 
 /// What a config reload changed (`/soulshale reload config`).
@@ -1393,6 +1382,7 @@ mod builder;
 mod console;
 #[path = "server/idle.rs"]
 mod idle;
+mod save;
 mod shutdown;
 mod status;
 #[cfg(feature = "test-support")]

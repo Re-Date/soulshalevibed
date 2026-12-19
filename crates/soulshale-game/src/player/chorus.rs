@@ -7,15 +7,12 @@ use soulshale_data::block::{BlockState, ids};
 use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
 use crate::mob::physics::{self, Blocks as _};
-use crate::survival::player::Env;
-
-/// The default diameter of `teleport_randomly`.
-pub const DIAMETER: f64 = 16.0;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 /// The world's blocks for the collision checks (air where nothing is loaded).
-struct EnvBlocks<'a>(&'a dyn crate::survival::blocks::BlockAccess);
+struct EnvBlocks<'a>(&'a dyn crate::state::survival::blocks::BlockAccess);
 
 impl physics::Blocks for EnvBlocks<'_> {
     fn state(&self, pos: BlockPos) -> BlockState {
@@ -25,16 +22,17 @@ impl physics::Blocks for EnvBlocks<'_> {
 
 /// `#entities_can_teleport_to` (without loaded tags: `blocksMotion`, solid and not cobweb or
 /// bamboo sapling).
-fn can_teleport_onto(state: BlockState) -> bool {
-    const TAG: &str = "minecraft:entities_can_teleport_to";
-    match crate::player::play::game_data() {
-        Some(d) if d.block_tags.contains_key(TAG) => d.block_in_tag(state.block().0, TAG),
-        _ => {
-            state.block() != ids::COBWEB
-                && state.block() != ids::BAMBOO_SAPLING
-                && crate::mob::nav::is_solid(state)
-        }
-    }
+fn can_teleport_onto(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
+    crate::tags::block_known(
+        data,
+        state.block().0,
+        soulshale_data::tags::block::ENTITIES_CAN_TELEPORT_TO,
+    )
+    .unwrap_or_else(|| {
+        state.block() != ids::COBWEB
+            && state.block() != ids::BAMBOO_SAPLING
+            && crate::mob::nav::is_solid(state)
+    })
 }
 
 /// `TeleportRandomlyConsumeEffect.apply` of a player. The tries draw from the player's own
@@ -86,7 +84,7 @@ pub fn teleport_randomly(
         let mut landed = false;
         while !landed && pos.y > env.min_y {
             let below = BlockPos::new(pos.x, pos.y.saturating_sub(1), pos.z);
-            if can_teleport_onto(blocks.state(below)) {
+            if can_teleport_onto(env.data, blocks.state(below)) {
                 landed = true;
             } else {
                 y -= 1.0;
@@ -133,7 +131,7 @@ pub fn teleport_randomly(
     }
     let network_id = ents.store.get(player).map_or(0, |e| e.network_id().0);
     // `broadcastEntityEvent(46)`: the teleport particles.
-    env.out.push(crate::survival::Effect::Tracking {
+    env.out.push(crate::output::Effect::Tracking {
         entity: player,
         with_self: true,
         packet: soulshale_protocol::SharedPacket::of(
@@ -143,13 +141,13 @@ pub fn teleport_randomly(
             },
         ),
     });
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().teleport,
+        crate::game_events::events().teleport,
         old,
         Some(player),
     );
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         None,
         to,
@@ -157,7 +155,7 @@ pub fn teleport_randomly(
         SoundSource::Players,
         1.0,
         1.0,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
     if directional_particles {
         // `levelEvent(2017, origin, clampedPackDifferenceInPosition(origin, target, 127..))`.
@@ -165,7 +163,7 @@ pub fn teleport_randomly(
         let target = BlockPos::containing(to.x, to.y, to.z);
         let d = |a: i32, b: i32| b.saturating_sub(a).clamp(-127, 127).wrapping_add(127) & 0xFF;
         let data = d(origin.x, target.x) << 16 | d(origin.y, target.y) << 8 | d(origin.z, target.z);
-        env.out.push(crate::survival::Effect::Nearby {
+        env.out.push(crate::output::Effect::Nearby {
             pos: Vec3::new(
                 f64::from(origin.x),
                 f64::from(origin.y),
@@ -176,11 +174,7 @@ pub fn teleport_randomly(
             packet: soulshale_protocol::SharedPacket::of(
                 &soulshale_protocol::packets::play::clientbound::LevelEvent {
                     event: 2017,
-                    pos: soulshale_protocol::types::BlockPos {
-                        x: origin.x,
-                        y: origin.y,
-                        z: origin.z,
-                    },
+                    pos: origin,
                     data,
                     global: false,
                 },

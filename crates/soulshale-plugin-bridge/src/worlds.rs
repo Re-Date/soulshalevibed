@@ -15,7 +15,8 @@ use soulshale_abi::worlds::{
 use soulshale_abi::{
     Aabb, BlockPos as AbiPos, Key, Location, Str, Uuid, Value, Vec3, WorldHandle, status,
 };
-use soulshale_game::survival::rules::{Rule, RuleType};
+use soulshale_data::registry::qualify;
+use soulshale_game::survival::{Rule, RuleType};
 use soulshale_plugin_host::WorldCreator;
 use soulshale_plugin_host::api::{
     Caller, Error, Owned, Result, WorldsGlobal, WorldsRead, WorldsWrite, keys,
@@ -122,7 +123,52 @@ fn bounds(global: &dyn PluginFrame, kind: &str) -> (i32, u32) {
     )
 }
 
+fn feature_blocks(
+    placed: Vec<(soulshale_base::BlockPos, soulshale_data::block::BlockState)>,
+    out: &mut dyn FnMut(&FeatureBlock),
+) {
+    for (pos, state) in placed {
+        out(&FeatureBlock {
+            size: soulshale_abi::size_of::<FeatureBlock>(),
+            pos: soulshale_abi::BlockPos {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+            },
+            state: u32::from(state.0),
+        });
+    }
+}
+
 impl WorldsGlobal for Services {
+    fn plan_feature(
+        &self,
+        _caller: &Caller<'_>,
+        spec: &FeatureSpec,
+        min: AbiPos,
+        states: &[u32],
+        out: &mut dyn FnMut(&FeatureBlock),
+    ) -> Result<()> {
+        if (spec.size as usize) < size_of::<FeatureSpec>()
+            || spec.flags != feature_flag::SEEDED | feature_flag::CAPTURE
+        {
+            return Err(Error::invalid("expected a seeded feature capture"));
+        }
+        let name = crate::field_str(spec, spec.feature)?;
+        let global = global(self)?;
+        let trees = global
+            .plugin()
+            .trees
+            .get()
+            .ok_or_else(|| Error::not_found("no configured features"))?;
+        let pos = |p: AbiPos| soulshale_base::BlockPos::new(p.x, p.y, p.z);
+        let placed = trees
+            .plan_feature(name, pos(spec.origin), spec.seed, pos(min), states)
+            .ok_or_else(|| Error::not_found("unknown feature or invalid population area"))?;
+        feature_blocks(placed, out);
+        Ok(())
+    }
+
     fn list(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&WorldHandle)) -> Result<()> {
         let global = global(self)?;
         for index in 0..global.parts().world.dimensions.len() {
@@ -184,7 +230,14 @@ impl WorldsGlobal for Services {
             (folder.is_some()
                 && Path::new(&dimension_dir)
                     .starts_with(Path::new(&self.level_name).join("dimensions")))
-            .then(|| dimension_dir.clone())
+            .then(|| {
+                soulshale_storage::dimension_dir(
+                    Path::new(&self.level_name),
+                    dims.name_or_overworld(id),
+                )
+                .to_string_lossy()
+                .into_owned()
+            })
         });
         out(&WorldInfo {
             size: soulshale_abi::size_of::<WorldInfo>(),
@@ -205,15 +258,11 @@ impl WorldsGlobal for Services {
     fn find(&self, _caller: &Caller<'_>, name: &str) -> Result<WorldHandle> {
         let global = global(self)?;
         let dims = &global.parts().world.dimensions;
-        let qualified = if name.contains(':') {
-            name.to_owned()
-        } else {
-            format!("minecraft:{name}")
-        };
+        let qualified = qualify(name);
         let id = (0..dims.len())
             .filter_map(|i| u16::try_from(i).ok().map(WorldId))
             .find(|&id| {
-                dims.name(id) == Some(qualified.as_str())
+                dims.name(id) == Some(&*qualified)
                     || dims.folder(id).is_some_and(|f| f == name)
                     || (dims.folder(id).is_none()
                         && name == self.level_name
@@ -336,13 +385,14 @@ impl WorldsGlobal for Services {
         let id = current(&*global, world)?;
         let distance = distance_of(distance)?;
         distances(&*global, id)?;
+        if !global.run_in_world(id, move |w| w.set_rule_view_distance(distance)) {
+            return Err(Error::wrong_phase());
+        }
         global
             .parts()
             .world
             .dimensions
             .set_view_distance(id, distance);
-        self.live()?
-            .run_in_world(id, move |w| w.set_rule_view_distance(distance));
         Ok(())
     }
 
@@ -362,13 +412,14 @@ impl WorldsGlobal for Services {
         let id = current(&*global, world)?;
         let distance = distance_of(distance)?;
         distances(&*global, id)?;
+        if !global.run_in_world(id, move |w| w.set_rule_simulation_distance(distance)) {
+            return Err(Error::wrong_phase());
+        }
         global
             .parts()
             .world
             .dimensions
             .set_simulation_distance(id, distance);
-        self.live()?
-            .run_in_world(id, move |w| w.set_rule_simulation_distance(distance));
         Ok(())
     }
 
@@ -526,16 +577,23 @@ fn collide_move(w: &impl ReadWorld, q: &MoveQuery) -> Result<MoveResult> {
     })
 }
 
+fn spawn(
+    w: &(impl ReadWorld + Owned),
+    server: Option<&soulshale_server_state::level::SpawnReader>,
+) -> Result<Location> {
+    let spawn = block_spawn::spawn(w.level()?, server).ok_or_else(Error::wrong_owner)?;
+    let [x, y, z] = spawn.pos;
+    Ok(Location {
+        world: w.handle(),
+        pos: Vec3 { x, y, z },
+        yaw: spawn.yaw,
+        pitch: spawn.pitch,
+    })
+}
+
 impl WorldsRead for PluginWorld<'_> {
     fn spawn(&self, _world: WorldHandle) -> Result<Location> {
-        let spawn = block_spawn::spawn(self);
-        let [x, y, z] = spawn.pos;
-        Ok(Location {
-            world: self.handle(),
-            pos: Vec3 { x, y, z },
-            yaw: spawn.yaw,
-            pitch: spawn.pitch,
-        })
+        spawn(self, Some(self.1.parts().world.level.spawn_reader()))
     }
 
     fn border(&self, _world: WorldHandle) -> Result<BorderInfo> {
@@ -639,9 +697,8 @@ impl WorldsRead for PluginWorld<'_> {
 }
 
 impl WorldsRead for LevelView<'_> {
-    /// The spawn is kept beside the level, which a view while the world ticks does not reach.
     fn spawn(&self, _world: WorldHandle) -> Result<Location> {
-        Err(Error::wrong_owner())
+        spawn(self, self.spawn)
     }
 
     fn border(&self, _world: WorldHandle) -> Result<BorderInfo> {
@@ -764,7 +821,7 @@ impl WorldsWrite for PluginWorld<'_> {
         at: &Location,
         forced: bool,
     ) -> Result<Location> {
-        super::world_props::respawn_position(self, world, at, forced)
+        super::world_props::respawn_position(self.0.level_mut(), world, at, forced)
     }
 
     fn set_spawn(&mut self, _world: WorldHandle, to: &Location) -> Result<()> {
@@ -867,19 +924,9 @@ impl WorldsWrite for PluginWorld<'_> {
         let seed = (spec.flags & feature_flag::SEEDED != 0).then_some(spec.seed);
         let capture = spec.flags & feature_flag::CAPTURE != 0;
         let origin = soulshale_base::BlockPos::new(o.x, o.y, o.z);
-        let placed = soulshale_game::block::tree::place_feature(level, name, origin, seed, capture)
+        let placed = soulshale_game::block::place_feature(level, name, origin, seed, capture)
             .ok_or_else(|| Error::not_found("no such tree-like feature"))?;
-        for (pos, state) in placed {
-            out(&FeatureBlock {
-                size: soulshale_abi::size_of::<FeatureBlock>(),
-                pos: soulshale_abi::BlockPos {
-                    x: pos.x,
-                    y: pos.y,
-                    z: pos.z,
-                },
-                state: u32::from(state.0),
-            });
-        }
+        feature_blocks(placed, out);
         Ok(())
     }
 
@@ -934,9 +981,22 @@ impl WorldsWrite for PluginWorld<'_> {
     }
 }
 
-/// The server's weather flags, which no world owns, are set at once; every other write is
-/// `WRONG_OWNER` during a hook.
 impl WorldsWrite for LevelView<'_> {
+    fn respawn_position(
+        &mut self,
+        world: WorldHandle,
+        at: &Location,
+        forced: bool,
+    ) -> Result<Location> {
+        // Validation can load chunks, but is not a block write by the plugin.
+        let level = self
+            .play
+            .as_deref_mut()
+            .and_then(|play| play.level_mut())
+            .ok_or_else(Error::wrong_owner)?;
+        super::world_props::respawn_position(level, world, at, forced)
+    }
+
     fn set_prop(&mut self, _world: WorldHandle, prop: u32, value: &Value) -> Result<()> {
         match self.weather() {
             Some(weather) if matches!(prop, world_prop::RAINING | world_prop::THUNDERING) => {
@@ -985,16 +1045,7 @@ pub(super) fn world_time(global: &dyn PluginFrame, world: u32) -> Option<i64> {
     let Some(clock) = world_clock(global, world) else {
         return Some(0);
     };
-    Some(
-        global
-            .parts()
-            .world
-            .level
-            .clocks()
-            .clocks
-            .get(clock)
-            .map_or(0, |c| c.total_ticks),
-    )
+    Some(global.parts().world.level.clocks().total_ticks(clock))
 }
 
 /// `/time set` on a world's default clock.

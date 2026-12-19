@@ -1,12 +1,16 @@
 //! The projectiles a dispenser (or a trial spawner) shoots from a projectile item
 //! (`ProjectileItem`).
 
+use crate::actions::{
+    FireworkActions, Game, MobMissile, MobMount, MobProjectile, MobWildlife, ThrownEffects,
+};
+
 use soulshale_base::{Direction, Vec3};
 use soulshale_data::item::ids as items;
 
 use super::{SOUND_BLOCKS, Source, sound_id};
 use crate::item::{self, ItemStack};
-use crate::level::Level;
+use crate::state::Level;
 use soulshale_base::random::RandomSource;
 
 /// The dispense configuration of a projectile item (`ProjectileItem.createDispenseConfig`):
@@ -48,7 +52,8 @@ pub fn spawn_projectile_item(
     power: f32,
     uncertainty: f32,
 ) -> Option<soulshale_world::entity::EntityId> {
-    use crate::mob::missile::{self, MissileData, MissileKind};
+    use crate::state::mob::missile::MissileData;
+    use crate::state::mob::missile::MissileKind;
     use soulshale_base::random::{LegacyRandom, RandomSource};
     let [sx, sy, sz] = direction.normal();
     let (sx, sy, sz) = (f64::from(sx), f64::from(sy), f64::from(sz));
@@ -57,8 +62,11 @@ pub fn spawn_projectile_item(
     let id = item::item_id(stack);
     if [items::ARROW, items::TIPPED_ARROW, items::SPECTRAL_ARROW].contains(&id) {
         // `new Arrow(level, x, y, z, stack, null)` with `pickup = ALLOWED`.
+        let seeds = level.seeds.clone();
         return level.with_spawn_world(|entities, level, network_ids| {
-            crate::mob::projectile::shoot_arrow(
+            Game::shoot_arrow(
+                &seeds,
+                level.and_then(crate::state::Level::game_data),
                 entities,
                 level,
                 network_ids,
@@ -75,7 +83,8 @@ pub fn spawn_projectile_item(
     }
     if id == items::FIREWORK_ROCKET {
         // `new FireworkRocketEntity(level, stack, x, y, z, true)`, then `shoot`.
-        let rocket = crate::firework::spawn_rocket(
+        let rocket = Game::spawn_rocket(
+            &level.seeds,
             &mut level.entities,
             &network_ids,
             None,
@@ -89,8 +98,10 @@ pub fn spawn_projectile_item(
     }
     if id == items::SPLASH_POTION || id == items::LINGERING_POTION {
         // `ThrowablePotionItem.createPotion` at the position, then `shoot`.
+        let seeds = level.seeds.clone();
         return level.with_spawn_world(|entities, level, network_ids| {
-            crate::effect::thrown::spawn_shot(
+            Game::spawn_shot(
+                &seeds,
                 entities,
                 level,
                 network_ids,
@@ -112,26 +123,26 @@ pub fn spawn_projectile_item(
             r.triangle(sz, 0.114_850_000_000_000_01),
         );
         if id == items::WIND_CHARGE {
-            crate::mob::fam::mount::wind::new_charge(MissileKind::WindCharge)
+            Game::new_charge(MissileKind::WindCharge)
         } else {
             let mut d = MissileData::new(MissileKind::SmallFireball);
             d.item = stack.with_count(1);
             d
         }
     } else {
-        let kind = crate::mob::fam::wildlife::snowball::thrown_kind(stack)?;
+        let kind = Game::thrown_kind(stack)?;
         let mut d = MissileData::new(kind);
         d.item = stack.with_count(1);
         d
     };
-    let mut own = LegacyRandom::new(crate::mob::new_entity_seed());
-    let (velocity, rot) = crate::mob::projectile::shoot(&mut own, dir, power, uncertainty);
+    let mut own = LegacyRandom::new(crate::seeds::new_entity_seed(&level.seeds));
+    let (velocity, rot) = Game::shoot(&mut own, dir, power, uncertainty);
     let mut data = data;
     data.random_state = own.state();
-    Some(missile::spawn(
+    Some(Game::missile_spawn(
         &mut level.entities,
         &network_ids,
-        crate::mob::new_uuid(),
+        crate::seeds::new_uuid(&level.seeds),
         at,
         velocity,
         rot,
@@ -152,7 +163,7 @@ fn shoot_missile(
         return;
     };
     let mut own = LegacyRandom::from_state(state);
-    let (velocity, rot) = crate::mob::projectile::shoot(&mut own, dir, power, uncertainty);
+    let (velocity, rot) = Game::shoot(&mut own, dir, power, uncertainty);
     if let Some(d) = level.entities.missile_mut(id) {
         d.random_state = own.state();
     }

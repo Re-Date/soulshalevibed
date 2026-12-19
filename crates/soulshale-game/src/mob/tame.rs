@@ -8,6 +8,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions, SpearActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_config::GameMode;
@@ -19,11 +21,11 @@ use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity};
 use super::animal::Interaction;
 use super::kinds::Kind;
 use super::{MobData, Tick, nav};
-use crate::entities::Entities;
 use crate::item::ItemStack;
-use crate::level::Level;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 use crate::survival::{Effect, play_sound};
 mod bind_leads;
 mod shear_leads;
@@ -60,13 +62,18 @@ pub fn tame_event(ents: &Entities, animal: EntityId, owner: u128) -> bool {
 
 /// The `tame_animal` trigger of `TamableAnimal.tame(player)` and
 /// `AbstractHorse.tameWithName(player)`.
-pub fn award_tame(ents: &mut Entities, animal: EntityId, player: EntityId) {
+pub fn award_tame(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    animal: EntityId,
+    player: EntityId,
+) {
     use crate::advancements::trigger::{Event, TriggerKind};
     use crate::advancements::view;
     if !view::listens(ents, player, TriggerKind::TAME_ANIMAL) {
         return;
     }
-    if let Some(e) = view::snapshot(ents, animal)
+    if let Some(e) = view::snapshot(data, ents, animal)
         && let Some(p) = ents.player_mut(player)
     {
         p.advancements
@@ -130,7 +137,7 @@ fn unable_to_move_to_owner(t: &Tick<'_, '_>, owner: EntityId) -> bool {
         || t.ents.is_leashed(t.id)
         || t.ents
             .player(owner)
-            .is_some_and(crate::player::PlayerData::unseen)
+            .is_some_and(crate::state::PlayerData::unseen)
 }
 
 /// `FollowOwnerGoal.canUse`.
@@ -318,7 +325,7 @@ pub fn owner_hurt_by_can_use(
     // pvp rule).
     if t.ents.player(target).is_some()
         && owner.is_some_and(|o| t.ents.player(o).is_some())
-        && !t.env.rules.bool(crate::survival::rules::Rule::PVP)
+        && !t.env.rules.bool(crate::rules::Rule::PVP)
     {
         return false;
     }
@@ -426,7 +433,7 @@ pub fn set_leashed_to(ents: &mut Entities, env: &mut Env<'_>, mob: EntityId, hol
     }
     link_packet(ents, env, mob, Some(holder));
     if ents.vehicle_of(mob).is_some() {
-        crate::riding::stop_riding(ents, env, mob);
+        Game::stop_riding(ents, env, mob);
     }
 }
 
@@ -468,7 +475,7 @@ fn spawn_lead(ents: &Entities, env: &mut Env<'_>, mob: EntityId) {
     if let Some(pos) = ents.store.get(mob).map(|e| e.pos())
         && let Some(lead) = soulshale_data::registry::ITEM.id("minecraft:lead")
     {
-        let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+        let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
         env.out.push(Effect::DropItem {
             dropper: None,
             random: item_random,
@@ -486,7 +493,7 @@ fn entity_sound(ents: &Entities, env: &mut Env<'_>, id: EntityId, sound: &str) {
     let Some(pos) = ents.store.get(id).map(|e| e.pos()) else {
         return;
     };
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(
         env.out,
         None,
@@ -531,21 +538,20 @@ fn shear_equipment(
                 .filter(|e| e.can_be_sheared)?
                 .shearing_sound;
             // `PREVENT_ARMOR_CHANGE` (Curse of Binding) keeps it, unless creative.
-            let bound =
-                crate::player::play::game_data().is_some_and(|d| d.prevents_armor_change(s));
+            let bound = env.data.is_some_and(|d| d.prevents_armor_change(s));
             (!s.is_empty() && (!bound || creative)).then(|| (slot, s.clone(), sound))
         });
     let Some((slot, stack, sound)) = found else {
         return false;
     };
-    let sheared = crate::advancements::trigger::TriggerKind::PLAYER_SHEARED_EQUIPMENT;
+    let sheared = crate::state::advancements::trigger::TriggerKind::PLAYER_SHEARED_EQUIPMENT;
     let award = crate::advancements::view::listens(ents, player, sheared).then(|| stack.clone());
     super::animal::hurt_held(ents, env, player, hand, 1);
     let height = ents.store.get(target).map_or(0.0, |e| e.dims().height);
     if let Some(m) = ents.mob_mut(target) {
         m.equipment.set(slot, ItemStack::default());
     }
-    let event = crate::level::game_event::events().shear;
+    let event = crate::game_events::events().shear;
     super::animal::entity_game_event(ents, env, target, event, Some(player));
     if let Some(pos) = ents.store.get(target).map(|e| e.pos()) {
         // `getAttachments().getAverage(PASSENGER)`: the points of the dimensions, unrotated.
@@ -558,7 +564,7 @@ fn shear_equipment(
             .max(1);
             let mut sum = Vec3::ZERO;
             for i in 0..count {
-                sum = sum + crate::riding::mob_passenger_point(m, i, height);
+                sum = sum + Game::mob_passenger_point(m, i, height);
             }
             #[allow(
                 clippy::cast_precision_loss,
@@ -567,8 +573,8 @@ fn shear_equipment(
             let inv = f64::from(1.0_f32 / count as f32);
             sum * inv
         });
-        let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-        env.out.push(crate::survival::Effect::DropItem {
+        let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
+        env.out.push(crate::output::Effect::DropItem {
             dropper: None,
             random: item_random,
             uuid,
@@ -581,9 +587,9 @@ fn shear_equipment(
     }
     if let Some(stack) = award {
         crate::advancements::view::fire(ents, player, sheared, |ents| {
-            crate::advancements::trigger::Event::EntityItem(
+            crate::state::advancements::trigger::Event::EntityItem(
                 sheared,
-                crate::advancements::view::snapshot(ents, target),
+                crate::advancements::view::snapshot(env.data, ents, target),
                 stack,
             )
         });
@@ -600,7 +606,7 @@ fn shear_equipment(
         && let Some(sound) = sound
         && let Some(pos) = ents.store.get(target).map(|e| e.pos())
     {
-        let seed = crate::survival::sound_seed();
+        let seed = crate::output::sound_seed(env.seeds);
         play_sound(env.out, None, pos, &sound, m.sound_source(), 1.0, 1.0, seed);
     }
     true
@@ -637,9 +643,9 @@ pub fn leash_interact(
             // `gameEvent(ENTITY_ACTION, blockPosition(), Context.of(player))`.
             if let Some(p) = ents.store.get(target).map(|e| e.pos()) {
                 let b = BlockPos::containing(p.x, p.y, p.z);
-                crate::survival::game_event(
+                crate::output::game_event(
                     env.out,
-                    crate::level::game_event::events().entity_action,
+                    crate::game_events::events().entity_action,
                     Vec3::new(
                         f64::from(b.x) + 0.5,
                         f64::from(b.y) + 0.5,
@@ -689,7 +695,7 @@ pub fn leash_interact(
             return Interaction::Pass;
         };
         drop_leash(ents, env, target, drops);
-        let event = crate::level::game_event::events().entity_interact;
+        let event = crate::game_events::events().entity_interact;
         super::animal::entity_game_event(ents, env, target, event, Some(player));
         entity_sound(ents, env, target, "minecraft:item.lead.untied");
         return Interaction::Success;
@@ -732,8 +738,11 @@ pub fn leash_interact(
 }
 
 /// Whether a block holds leash knots (`#minecraft:fences`).
-pub fn is_knot_block(state: soulshale_data::block::BlockState) -> bool {
-    crate::block::place::tags::FENCES.has(state)
+pub fn is_knot_block(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: soulshale_data::block::BlockState,
+) -> bool {
+    crate::block::place::tags::FENCES.has(data, state)
 }
 
 /// The knot on a fence, created when missing (`LeashFenceKnotEntity.getOrCreateKnot`).
@@ -781,7 +790,9 @@ pub fn new_knot(
     );
     let network_id = new.network_id.0;
     let id = ents.spawn_with(new, |kinds, id| {
-        kinds.knots.push(id, crate::entities::KnotData::new(pos))
+        kinds
+            .knots
+            .push(id, crate::state::entities::KnotData::new(pos))
     });
     ents.by_network_id.insert(network_id, id);
     id
@@ -887,8 +898,8 @@ pub fn knot_interact(
         return Interaction::Pass;
     }
     if let Some(pos) = ents.store.get(knot).map(|e| e.pos()) {
-        let event = crate::level::game_event::events().block_attach;
-        crate::survival::game_event(env.out, event, pos, Some(player));
+        let event = crate::game_events::events().block_attach;
+        crate::output::game_event(env.out, event, pos, Some(player));
     }
     entity_sound(ents, env, knot, "minecraft:item.lead.tied");
     discard_if_empty(ents, knot, discarded);
@@ -931,7 +942,7 @@ pub fn tick_leashes(
             k.since_check += 1;
             if k.since_check > 100 {
                 k.since_check = 0;
-                if level.is_loaded(k.pos) && !is_knot_block(level.block(k.pos)) {
+                if level.is_loaded(k.pos) && !is_knot_block(env.data, level.block(k.pos)) {
                     gone.push(id);
                 }
             }
@@ -999,8 +1010,8 @@ fn restore_holder(level: &Level, ents: &mut Entities, leash: super::LeashRef) ->
             .copied()
             .or_else(|| ents.store.by_uuid(uuid)),
         super::LeashRef::Knot(pos) => {
-            if level.is_loaded(pos) && is_knot_block(level.block(pos)) {
-                let uuid = crate::mob::new_entity_uuid();
+            if level.is_loaded(pos) && is_knot_block(level.game_data(), level.block(pos)) {
+                let uuid = crate::seeds::new_entity_uuid(&level.seeds);
                 Some(knot_at(ents, level.network_ids(), pos, uuid))
             } else {
                 None
@@ -1064,7 +1075,7 @@ fn holder_movement(ents: &Entities, id: EntityId) -> Vec3 {
     if ents.mob(id).is_some_and(|m| m.no_ai) {
         return Vec3::ZERO;
     }
-    crate::spear::known_movement(ents, id)
+    Game::known_movement(ents, id)
 }
 
 /// `Entity.canInteractWithLevel`: alive, not removed, not a spectator.
@@ -1152,7 +1163,7 @@ fn check_elastic(ents: &mut Entities, id: EntityId, holder: EntityId, slack: f64
     {
         *m += 10.0 * torque;
     }
-    let rel = holder_movement(ents, holder) - crate::spear::known_movement(ents, id);
+    let rel = holder_movement(ents, holder) - Game::known_movement(ents, id);
     let v = ents.store.get(id).map_or(Vec3::ZERO, |e| e.velocity());
     if let Some(mut e) = ents.store.get_mut(id) {
         e.set_velocity(v + (force.multiply(0.8, 0.2, 0.8) + rel * 0.11));
@@ -1217,7 +1228,7 @@ fn leash_step(
         super::fam::mount::ghast::notify_leash_holder(h);
     }
     let step = if distance > snap {
-        let seed = crate::survival::sound_seed();
+        let seed = crate::output::sound_seed(env.seeds);
         play_sound(
             env.out,
             None,
@@ -1365,7 +1376,7 @@ pub fn tick_boat_leash(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id
     let in_liquid = ents.boat(id).is_some_and(|b| {
         !matches!(
             b.status,
-            crate::vehicle::Status::OnLand | crate::vehicle::Status::InAir
+            crate::state::vehicle::Status::OnLand | crate::state::vehicle::Status::InAir
         )
     });
     let pulled = matches!(

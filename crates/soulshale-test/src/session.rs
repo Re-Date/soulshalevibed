@@ -50,7 +50,7 @@
 //! divergent tick (`"checkpoint"` of the Vanilla recorder).
 
 use soulshale_base::jcast;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -156,6 +156,7 @@ pub struct Start {
     pub others: PathBuf,
     /// The checkpoint's `state.json` (players, time, weather); `None` at the session's start.
     pub state: Option<Value>,
+    checkpoint_entities: bool,
 }
 
 impl Start {
@@ -166,6 +167,7 @@ impl Start {
             world: dir.join("world"),
             others: dir.to_path_buf(),
             state: None,
+            checkpoint_entities: false,
         }
     }
 
@@ -181,6 +183,7 @@ impl Start {
             world: checkpoint.join("world"),
             others: checkpoint.to_path_buf(),
             state: Some(state),
+            checkpoint_entities: false,
         })
     }
 
@@ -312,7 +315,20 @@ pub fn ticks(dir: &Path) -> u64 {
 pub fn segment(dir: &Path, tick: u64, world: &Path) -> Result<Start, String> {
     let checkpoint = dir.join("checkpoints").join(tick.to_string());
     let mut start = Start::checkpoint(tick, &checkpoint)?;
-    merge_world(&dir.join("world"), &start.world, world)?;
+    let packets = dir.join("packets.jsonl");
+    let targets: BTreeSet<u128> = std::fs::read_to_string(&packets)
+        .map_err(|e| format!("{}: {e}", packets.display()))?
+        .lines()
+        .filter(|line| line.contains("uuid:"))
+        .filter_map(|line| {
+            let packet = serde_json::from_str::<Value>(line).ok()?;
+            if packet["tick"].as_u64()? < tick {
+                return None;
+            }
+            u128::from_str_radix(packet["target"].as_str()?.strip_prefix("uuid:")?, 16).ok()
+        })
+        .collect();
+    start.checkpoint_entities = merge_world(&dir.join("world"), &start.world, world, &targets)?;
     // The other dimensions go below the merged overworld.
     let mut dimensions: Vec<String> = dimension_folders(dir)
         .into_iter()
@@ -323,10 +339,11 @@ pub fn segment(dir: &Path, tick: u64, world: &Path) -> Result<Start, String> {
     dimensions.dedup();
     for dimension in dimensions {
         let folder = soulshale_server::dimension_folder(&dimension);
-        merge_world(
+        start.checkpoint_entities |= merge_world(
             &dir.join(&folder),
             &checkpoint.join(&folder),
             &world.join(&folder),
+            &targets,
         )?;
     }
     start.world = world.to_path_buf();
@@ -334,27 +351,57 @@ pub fn segment(dir: &Path, tick: u64, world: &Path) -> Result<Start, String> {
     Ok(start)
 }
 
+/// Keep pickups and packet targets (including their mounts). The End fight needs its
+/// existing dragon and crystals or it creates a fresh dragon with a different attack cycle.
+fn checkpoint_entity(entity: &soulshale_nbt::Compound, targets: &BTreeSet<u128>) -> bool {
+    matches!(
+        entity.get("id").and_then(soulshale_nbt::Tag::as_str),
+        Some("minecraft:item" | "minecraft:ender_dragon" | "minecraft:end_crystal")
+    ) || entity
+        .get_uuid("UUID")
+        .is_some_and(|u| targets.contains(&u))
+        || matches!(entity.get("Passengers"), Some(soulshale_nbt::Tag::List(passengers)) if
+            passengers.0.iter().any(|e| e.as_compound().is_some_and(|e| checkpoint_entity(e, targets))))
+}
+
 /// Writes the Anvil world `base` with the chunks of `over` over it to `to` (on the same file
-/// system, the unchanged files of `base` as hard links).
-fn merge_world(base: &Path, over: &Path, to: &Path) -> Result<(), String> {
-    use soulshale_storage::region::RegionFile;
+/// system, the unchanged files of `base` as hard links). Returns whether any entities were saved.
+fn merge_world(
+    base: &Path,
+    over: &Path,
+    to: &Path,
+    targets: &BTreeSet<u128>,
+) -> Result<bool, String> {
+    use soulshale_storage::{
+        compression::Compression, entities::EntityStorage, region::RegionFile,
+    };
+    let mut saved = EntityStorage::new(over, Compression::Deflate);
+    let mut restored = EntityStorage::new(to, Compression::Deflate);
+    let mut has_entities = false;
     let err = |p: &Path, e: std::io::Error| format!("{}: {e}", p.display());
-    let _ = std::fs::remove_dir_all(to);
+    if let Err(e) = std::fs::remove_dir_all(to)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        return Err(err(to, e));
+    }
     for folder in ["region", "entities", "poi"] {
         let target = to.join(folder);
         std::fs::create_dir_all(&target).map_err(|e| err(&target, e))?;
-        // Linked, as both sides only read a snapshot (a session's world is large); the files
-        // the checkpoint changes are copies.
-        for entry in std::fs::read_dir(base.join(folder))
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
-            if entry.file_type().is_ok_and(|t| t.is_file()) {
-                let dest = target.join(entry.file_name());
-                let changed = over.join(folder).join(entry.file_name()).is_file();
-                if changed || std::fs::hard_link(entry.path(), &dest).is_err() {
-                    std::fs::copy(entry.path(), &dest).map_err(|e| err(&dest, e))?;
+        // A drop in the initial snapshot may already have been picked up. Only load
+        // entities explicitly present in the checkpoint.
+        if folder != "entities" {
+            // Link unchanged files and copy those that will receive checkpoint chunks.
+            for entry in std::fs::read_dir(base.join(folder))
+                .into_iter()
+                .flatten()
+                .flatten()
+            {
+                if entry.file_type().is_ok_and(|t| t.is_file()) {
+                    let dest = target.join(entry.file_name());
+                    let changed = over.join(folder).join(entry.file_name()).is_file();
+                    if changed || std::fs::hard_link(entry.path(), &dest).is_err() {
+                        std::fs::copy(entry.path(), &dest).map_err(|e| err(&dest, e))?;
+                    }
                 }
             }
         }
@@ -372,6 +419,18 @@ fn merge_world(base: &Path, over: &Path, to: &Path) -> Result<(), String> {
             else {
                 continue;
             };
+            if folder == "entities" {
+                for i in 0..32 * 32 {
+                    let pos = soulshale_base::ChunkPos::new(rx * 32 + i % 32, rz * 32 + i / 32);
+                    let mut entities = saved.load(pos).map_err(|e| err(&entry.path(), e))?;
+                    entities.retain(|e| checkpoint_entity(e, targets));
+                    if !entities.is_empty() {
+                        restored.save(pos, entities).map_err(|e| err(&target, e))?;
+                        has_entities = true;
+                    }
+                }
+                continue;
+            }
             let source = RegionFile::open(&entry.path(), false)
                 .map_err(|e| err(&entry.path(), e))?
                 .ok_or_else(|| format!("{}: no region file", entry.path().display()))?;
@@ -388,7 +447,8 @@ fn merge_world(base: &Path, over: &Path, to: &Path) -> Result<(), String> {
             file.sync().map_err(|e| err(&dest, e))?;
         }
     }
-    Ok(())
+    restored.flush().map_err(|e| err(to, e))?;
+    Ok(has_entities)
 }
 
 /// The scenario of the recording in `dir`, at most `max_ticks` long (but at least to [`TAIL`]
@@ -462,6 +522,7 @@ pub fn scenario_from(
         std::fs::read_dir(level.join("datapacks")).is_ok_and(|mut d| d.next().is_some());
     let settings = Settings::of(&meta, state, packs_copied);
     let mut actions = settings.actions.clone();
+    let mut encounters = Vec::new();
     let mut last = 0u32;
     let mut ways = Ways::default();
     // The dimension each player is in.
@@ -523,6 +584,11 @@ pub fn scenario_from(
             mark_left(&mut entities, name, tick);
         } else if entry["player"].as_str().is_some_and(left_out) {
             // A left-out player's actions are dropped.
+        } else if entry["damage"].is_array() {
+            let mut observed = entry;
+            observed["tick"] = json!(tick);
+            encounters.push(observed);
+            last = last.max(tick);
         } else if let (Some(player), Some(dimension)) =
             (entry["player"].as_str(), entry["dimension"].as_str())
         {
@@ -533,6 +599,10 @@ pub fn scenario_from(
                 break;
             }
             dimension_of.insert(player.to_owned(), dimension.to_owned());
+            if entry["cause"] == "respawn" {
+                encounters.push(json!({"tick": tick, "player": player, "pos": pos}));
+                last = last.max(tick);
+            }
         } else if let (Some(player), Some(command)) =
             (entry["player"].as_str(), entry["command"].as_str())
         {
@@ -570,8 +640,22 @@ pub fn scenario_from(
     let (main, views) = ways.regions();
     let mut description = description(dir, only, start, state, cut, &bedrock);
     describe_end(&mut description, untracked.as_ref(), &settings.notes);
-    let mut scenario = json!({
-        "description": description,
+    let mut scenario = session_world(&meta, state, &world, &settings);
+    scenario["description"] = json!(description);
+    scenario["region"] = main.1;
+    scenario["ticks"] = json!(ticks);
+    scenario["entities"] = Value::Array(entities);
+    scenario["actions"] = Value::Array(actions);
+    scenario["bedrock_players"] = json!(bedrock);
+    let boundary = start.state.as_ref().unwrap_or(&meta);
+    recording_state(&mut scenario, boundary, encounters, ticks);
+    on_server(&mut scenario, &settings, packs_copied.then_some(&level));
+    across_dimensions(&mut scenario, start, &main.0, views)?;
+    Ok(scenario)
+}
+
+fn session_world(meta: &Value, state: &Value, world: &Path, settings: &Settings) -> Value {
+    json!({
         "world": {
             "seed": meta["seed"].as_i64().unwrap_or(0),
             "snapshot": world.to_string_lossy(),
@@ -584,10 +668,8 @@ pub fn scenario_from(
             .or_else(|| meta["day_time"].as_i64())
             .unwrap_or(0)
             .rem_euclid(24_000 * 8),
-        "weather": recorded(state, &meta, "weather", "clear"),
-        "difficulty": recorded(state, &meta, "difficulty", "normal"),
-        "region": main.1,
-        "ticks": ticks,
+        "weather": recorded(state, meta, "weather", "clear"),
+        "difficulty": recorded(state, meta, "difficulty", "normal"),
         "client_tick_end": false,
         // The players' own random: every sprint particle, sound and throw must draw alike.
         "player_rng": true,
@@ -596,13 +678,24 @@ pub fn scenario_from(
         "rules": settings.rules,
         "features": settings.features,
         "server": settings.server,
-        "entities": entities,
-        "actions": actions,
-        "bedrock_players": bedrock,
-    });
-    on_server(&mut scenario, &settings, packs_copied.then_some(&level));
-    across_dimensions(&mut scenario, start, &main.0, views)?;
-    Ok(scenario)
+    })
+}
+
+fn recording_state(scenario: &mut Value, boundary: &Value, mut encounters: Vec<Value>, ticks: u32) {
+    let recorded_settings = &boundary["settings"];
+    if let Some(time) = boundary["game_time"].as_i64() {
+        scenario["world"]["game_time"] = json!(time);
+    }
+    if let Some(random) = recorded_settings["overworld_random_state"].as_i64() {
+        scenario["world"]["overworld_random_state"] = json!(random);
+    }
+    if let Some(seed) = recorded_settings["entity_seed"].as_i64() {
+        scenario["entity_seed"] = json!(seed);
+    }
+    if !encounters.is_empty() {
+        encounters.retain(|e| e["tick"].as_u64().is_some_and(|t| t <= u64::from(ticks)));
+        scenario["encounters"] = Value::Array(encounters);
+    }
 }
 
 /// A session in more dimensions than the overworld (#1124): the region lies in `main`, the
@@ -613,6 +706,9 @@ fn across_dimensions(
     main: &str,
     views: Vec<Value>,
 ) -> Result<(), String> {
+    if start.checkpoint_entities {
+        scenario["world"]["entities"] = json!(true);
+    }
     let dimensions = start.dimensions();
     if main == OVERWORLD && views.is_empty() && dimensions.is_empty() {
         return Ok(());
@@ -863,6 +959,9 @@ fn client_player(name: &str, v: &Value) -> Value {
         "inventory": v["inventory"],
         "op": v["op"].as_bool().unwrap_or(false),
     });
+    if let Some(random) = v["random_state"].as_i64() {
+        player["random_state"] = json!(random);
+    }
     if let Some(dimension) = v["dimension"].as_str().filter(|d| *d != OVERWORLD) {
         player["dimension"] = json!(dimension);
     }
@@ -1144,7 +1243,7 @@ pub fn region_volume(scenario: &Value) -> i64 {
     (0..3).map(|j| c(1, j) - c(0, j) + 1).product()
 }
 
-fn vec3(v: &Value) -> Option<[f64; 3]> {
+pub(crate) fn vec3(v: &Value) -> Option<[f64; 3]> {
     Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?])
 }
 

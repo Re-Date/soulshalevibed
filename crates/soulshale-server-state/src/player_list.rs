@@ -3,15 +3,13 @@
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use soulshale_game::player::PacketSink;
-use soulshale_game::player::chat::{ChatInbox, ChatMessage};
-use soulshale_game::player::join::InfoEntry;
+use soulshale_game::player::{ChatInbox, ChatMessage, InfoEntry, PacketSink};
 use soulshale_protocol::chat::ChatTypeBound;
 use soulshale_protocol::packets::play::clientbound::{
     GameEvent, PlayerInfoUpdate, SetTime, SystemChat,
 };
 
-pub use soulshale_game::survival::player::PlayerTime;
+pub use soulshale_game::survival::PlayerTime;
 use soulshale_protocol::text::Component;
 use soulshale_protocol::{Packet, SharedPacket};
 
@@ -352,6 +350,15 @@ impl PlayerList {
     /// The UUIDs of the online players.
     pub fn uuids(&self) -> Vec<Uuid> {
         self.lock().iter().map(|p| p.uuid).collect()
+    }
+
+    /// Online players hidden by default, before viewer-specific overrides.
+    pub fn hidden_by_default(&self) -> Vec<Uuid> {
+        self.lock()
+            .iter()
+            .filter(|p| p.presence.hidden_by_default())
+            .map(|p| p.uuid)
+            .collect()
     }
 
     /// The world an online player is in.

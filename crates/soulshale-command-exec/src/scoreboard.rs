@@ -13,8 +13,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use soulshale_game::entities::Entities;
-use soulshale_game::player::PacketSink;
-use soulshale_game::player::join::team_display_name;
+use soulshale_game::player::{PacketSink, team_display_name};
 use soulshale_game::scoreboard::{
     CriteriaKind, DISPLAY_SLOTS, Objective, Score, ScoreEvent, Scoreboard, Visibility,
 };
@@ -352,11 +351,15 @@ pub fn swap_scoreboard(
 
 /// `ServerPlayer.doTick`'s `updateScoreForCriteria`: the changed built-in criteria (health,
 /// food, air, armour, experience, level) of this world's players.
-pub fn update_criteria(global: &Parts<'_>, entities: &mut Entities) {
+pub fn update_criteria(
+    game_data: Option<&soulshale_gamedata::GameData>,
+    global: &Parts<'_>,
+    entities: &mut Entities,
+) {
     let mut changed = Vec::new();
     for (id, data) in entities.all_players_mut() {
         let fresh = (data.equipment_changed() || data.survival.equipment_dirty)
-            .then(|| soulshale_game::effect::living::player_equipment_modifiers(data));
+            .then(|| soulshale_game::effect::player_equipment_modifiers(game_data, data));
         let criteria = data.survival.changed_criteria(fresh.as_ref());
         if !criteria.is_empty() {
             changed.push((id, criteria));
@@ -441,14 +444,31 @@ pub fn died(
     log_system: &dyn Fn(&Component),
     entities: &mut Entities,
     victim: EntityId,
-    killer: Option<EntityId>,
-    killer_kind: Option<soulshale_data::entity::EntityTypeId>,
+    removed_victim: Option<(u128, soulshale_data::entity::EntityTypeId)>,
+    (killer, killer_kind): (
+        Option<EntityId>,
+        Option<soulshale_data::entity::EntityTypeId>,
+    ),
     message: Option<&Component>,
 ) {
-    let Some((name, uuid, victim_player)) = holder_name(entities, victim) else {
-        return;
+    let (name, uuid, victim_player, victim_kind) = if let Some((uuid, kind)) = removed_victim {
+        (
+            soulshale_protocol::types::Uuid(uuid).to_string(),
+            uuid,
+            false,
+            Some(kind),
+        )
+    } else {
+        let Some((name, uuid, player)) = holder_name(entities, victim) else {
+            return;
+        };
+        (
+            name,
+            uuid,
+            player,
+            entities.store.get(victim).map(|e| e.kind()),
+        )
     };
-    let victim_kind = entities.store.get(victim).map(|e| e.kind());
     let team = global.systems.game.scoreboard().team_of(&name).cloned();
     if victim_player && let Some(message) = message {
         // `broadcastSystemMessage` logs the message (`MinecraftServer.sendSystemMessage`).

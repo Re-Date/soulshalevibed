@@ -14,8 +14,12 @@ pub(crate) mod hooks;
 mod improved;
 mod movement;
 
+use crate::actions::{Game, VehicleActions};
+
 use soulshale_base::random::{LegacyRandom, RandomSource};
-use soulshale_base::{BlockPos, Vec3};
+use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::PosExt;
+use soulshale_data::block::property::{FACING, LIT};
 use soulshale_data::block::{BlockState, ids as block_ids};
 use soulshale_data::entity::{EntityTypeId, ids};
 use soulshale_data::item::{ItemId, ids as item_ids};
@@ -24,17 +28,16 @@ use soulshale_protocol::SharedPacket;
 use soulshale_protocol::packets::play::clientbound::{EntityEvent, SoundSource};
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity, Rotation};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
-use crate::entities::Entities;
 use crate::item::ItemStack;
-use crate::level::Level;
 use crate::mob::animal::Interaction;
 use crate::mob::{MobContext, WorldAction};
-use crate::survival::Effect;
-use crate::survival::damage::{DamageSource, tag};
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::output::Effect;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::{DamageSource, tag};
 
 pub use movement::{exits, max_speed, push_by};
 
@@ -50,17 +53,8 @@ pub fn steps_sent(ents: &mut Entities, sent: &[EntityId]) {
     }
 }
 
-/// The kinds of minecart (`Minecart`, `MinecartChest`, …).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MinecartKind {
-    Plain,
-    Chest,
-    Hopper,
-    Furnace,
-    Tnt,
-    CommandBlock,
-    Spawner,
-}
+pub use crate::output::LootVehicleDrop;
+pub use crate::state::minecart::{LerpStep, MinecartData, MinecartKind};
 
 impl MinecartKind {
     /// The minecart kind of an entity type.
@@ -138,92 +132,19 @@ impl MinecartKind {
     pub fn default_display(self, has_fuel: bool) -> BlockState {
         match self {
             MinecartKind::Plain => BlockState::AIR,
-            MinecartKind::Chest => block_ids::CHEST.default_state().set("facing", "north"),
+            MinecartKind::Chest => block_ids::CHEST
+                .default_state()
+                .set(FACING, Direction::North),
             MinecartKind::Hopper => block_ids::HOPPER.default_state(),
             MinecartKind::Furnace => block_ids::FURNACE
                 .default_state()
-                .set("facing", "north")
-                .set_flag("lit", has_fuel),
+                .set(FACING, Direction::North)
+                .set(LIT, has_fuel),
             MinecartKind::Tnt => block_ids::TNT.default_state(),
             MinecartKind::CommandBlock => block_ids::COMMAND_BLOCK.default_state(),
             MinecartKind::Spawner => block_ids::SPAWNER.default_state(),
         }
     }
-}
-
-/// The kind data of a minecart.
-#[derive(Clone, Debug)]
-pub struct MinecartData {
-    pub kind: MinecartKind,
-    /// `DATA_ID_HURT`, `DATA_ID_HURTDIR`, `DATA_ID_DAMAGE`.
-    pub hurt_time: i32,
-    pub hurt_dir: i32,
-    pub damage: f32,
-    /// `DATA_ID_CUSTOM_DISPLAY_BLOCK` (`DisplayState`).
-    pub display_state: Option<BlockState>,
-    /// `DATA_ID_DISPLAY_OFFSET` (`DisplayOffset`).
-    pub display_offset: i32,
-    /// `flipped` (`FlippedRotation`).
-    pub flipped: bool,
-    pub on_rails: bool,
-    /// `horizontalCollision` of the last move.
-    pub horizontal_collision: bool,
-    /// `verticalCollision` of the last move.
-    pub vertical_collision: bool,
-    /// `firstTick` (saved as `HasTicked`).
-    pub first_tick: bool,
-    /// `wasTouchingWater` / lava after the last fluid update, and whether that update kept a
-    /// fluid tracker (the next one applies currents then too).
-    pub in_water: bool,
-    pub in_lava: bool,
-    pub fluid_tracked: bool,
-    pub fall_distance: f64,
-    /// Custom name, encoded like the `custom_name` component.
-    pub custom_name: Option<Box<[u8]>>,
-    /// `tickCount`.
-    pub tick_count: i32,
-    /// The entity's own random.
-    pub random: LegacyRandom,
-    /// The slots of chest and hopper minecarts.
-    pub items: Vec<ItemStack>,
-    /// `LootTable` and `LootTableSeed` until the loot is rolled
-    /// ([`crate::block::chest_loot::unpack_entity`]).
-    pub loot_table: Option<(String, i64)>,
-    /// Hopper minecart: `enabled` (off on a powered activator rail) and
-    /// `consumedItemThisFrame`.
-    pub enabled: bool,
-    pub consumed_item: bool,
-    /// Furnace minecart: `fuel` ticks, `push` and `DATA_ID_FUEL`.
-    pub fuel: i32,
-    pub push: Vec3,
-    pub has_fuel: bool,
-    /// TNT minecart: `fuse` (-1 unprimed), `explosion_power`, `explosion_speed_factor` and the
-    /// entity that ignited it.
-    pub fuse: i32,
-    pub explosion_power: f32,
-    pub explosion_speed_factor: f32,
-    pub ignited_by: Option<EntityId>,
-    /// Command block minecart: its `BaseCommandBlock` and `lastActivated`.
-    pub command: crate::block::technical::command_block::BaseCommandBlock,
-    pub last_activated: i32,
-    /// What the kind saves that is not simulated (command block output).
-    pub extra: Compound,
-    /// Spawner minecart: its `BaseSpawner`.
-    pub spawner: Option<Box<crate::block::spawner::MobSpawner>>,
-    /// `NewMinecartBehavior.lerpSteps`: the steps since the tracker last sent them (only with
-    /// the experiment).
-    pub lerp_steps: Vec<LerpStep>,
-}
-
-/// `NewMinecartBehavior.MinecartStep`: one step of a minecart along its track, as clients
-/// interpolate it (`move_minecart_along_track`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LerpStep {
-    pub pos: Vec3,
-    pub movement: Vec3,
-    pub y_rot: f32,
-    pub x_rot: f32,
-    pub weight: f32,
 }
 
 impl MinecartData {
@@ -245,6 +166,7 @@ impl MinecartData {
             in_lava: false,
             fluid_tracked: false,
             fall_distance: 0.0,
+            stuck: Vec3::ZERO,
             custom_name: None,
             tick_count: 0,
             random: LegacyRandom::new(seed),
@@ -460,7 +382,7 @@ fn update_fluids(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id: Enti
         e.set_velocity(pushed);
     }
     if let Some((volume, pitch)) = splash {
-        crate::survival::play_sound(
+        crate::output::play_sound(
             env.out,
             None,
             pos,
@@ -468,14 +390,9 @@ fn update_fluids(level: &Level, ents: &mut Entities, env: &mut Env<'_>, id: Enti
             SoundSource::Neutral,
             volume,
             pitch,
-            crate::survival::sound_seed(),
+            crate::output::sound_seed(env.seeds),
         );
-        crate::survival::game_event(
-            env.out,
-            crate::level::game_event::events().splash,
-            pos,
-            Some(id),
-        );
+        crate::output::game_event(env.out, crate::game_events::events().splash, pos, Some(id));
     }
 }
 
@@ -660,7 +577,7 @@ fn prime_fuse(ents: &mut Entities, env: &mut Env<'_>, id: EntityId, cause: Optio
             event: 70,
         }),
     });
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         None,
         pos,
@@ -668,7 +585,7 @@ fn prime_fuse(ents: &mut Entities, env: &mut Env<'_>, id: EntityId, cause: Optio
         SoundSource::Blocks,
         1.0,
         1.0,
-        crate::survival::sound_seed(),
+        crate::output::sound_seed(env.seeds),
     );
 }
 
@@ -839,7 +756,7 @@ pub(crate) fn damage_game_event(
     };
     cx.actions.push(crate::mob::WorldAction::Level(
         crate::mob::boss::warden::LevelAction::GameEvent {
-            event: crate::level::game_event::events().entity_damage,
+            event: crate::game_events::events().entity_damage,
             pos,
             context: crate::level::game_event::GameEventContext::of(cause),
         },
@@ -918,21 +835,6 @@ fn destroy_minecart(
     }
 }
 
-/// A destroyed chest minecart or chest boat whose loot table was never rolled: the world
-/// rolls it, then drops what `destroy` drops ([`destroy_with_loot`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct LootVehicleDrop {
-    pub pos: Vec3,
-    pub table: String,
-    pub seed: i64,
-    /// The container's size.
-    pub slots: usize,
-    /// The vehicle's own item.
-    pub drop: Option<ItemStack>,
-    /// The `entity_drops` game rule.
-    pub entity_drops: bool,
-}
-
 /// `destroy` of a container vehicle with a loot table: `remove(KILLED)` rolls the table
 /// (`getItem` → `unpackChestVehicleLootTable(null)`) and drops the contents; with entity
 /// drops the vehicle's item follows.
@@ -959,7 +861,7 @@ pub(crate) fn spawn_at_location(
     stack: ItemStack,
     dropper: Option<(u128, soulshale_data::entity::EntityTypeId)>,
 ) {
-    let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+    let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
     env.out.push(Effect::DropItem {
         dropper,
         random: item_random,
@@ -997,7 +899,7 @@ pub(crate) fn drop_contents(env: &mut Env<'_>, pos: Vec3, items: &[ItemStack]) {
             let velocity = Vec3::new(triangle(0.0), triangle(0.2), triangle(0.0));
             // `new ItemEntity(level, x, y, z, stack)` draws its yaw and first motion from the
             // item's own random.
-            let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+            let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
             env.out.push(Effect::DropItem {
                 dropper: None,
                 random: item_random,
@@ -1018,8 +920,10 @@ pub fn menu_request(
     ents: &Entities,
     id: EntityId,
     player: EntityId,
-) -> Option<crate::menu::container::MenuRequest> {
-    use crate::menu::container::{MenuKind, MenuRequest, Storage};
+) -> Option<crate::state::menu::container::MenuRequest> {
+    use crate::state::menu::container::MenuRequest;
+    use crate::state::menu::container::Storage;
+    use crate::state::menu::container::kind::MenuKind;
     let e = ents.store.get(id)?;
     let (menu, name) = if let Some(m) = ents.minecart(id) {
         let menu = match m.kind {
@@ -1089,8 +993,12 @@ pub fn interact(
             // `MinecartFurnace.interact`: coal or charcoal adds 3600 ticks of fuel and pushes
             // the minecart away from the player.
             let stack = crate::mob::animal::held(ents, player, hand);
-            let fuel = crate::player::play::game_data()
-                .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:furnace_minecart_fuel"));
+            let fuel = env.data.is_some_and(|d| {
+                d.tags.item(
+                    stack.item,
+                    soulshale_data::tags::item::FURNACE_MINECART_FUEL,
+                )
+            });
             let ppos = ents.store.get(player).map(|e| e.pos());
             let mpos = ents.store.get(target).map(|e| e.pos());
             if let (Some(ppos), Some(mpos)) = (ppos, mpos)
@@ -1161,19 +1069,19 @@ pub fn use_item_on(
         f64::from(pos.y) + 0.0625 + offset,
         f64::from(pos.z) + 0.5,
     );
-    let mut data = MinecartData::new(kind, crate::survival::sound_seed());
+    let mut data = MinecartData::new(kind, crate::output::sound_seed(&level.seeds));
     data.custom_name = stack
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Into::into);
     let id = spawn(
         ents,
         network_ids,
-        crate::block::tnt::insecure_uuid(),
+        crate::block::tnt::insecure_uuid(&level.seeds),
         at,
         Rotation::default(),
         data,
     );
-    crate::vehicle::apply_stack_entity_data(ents, id, stack, op);
+    Game::apply_stack_entity_data(ents, id, stack, op);
     if ents.minecart_improvements {
         // `createMinecart` snaps it onto the rail; it is not placed into another minecart.
         improved::place(level, ents, id);
@@ -1233,7 +1141,7 @@ pub fn dispense(
         }
     };
     let at = Vec3::new(x, y + offset, z);
-    let mut data = MinecartData::new(kind, crate::survival::sound_seed());
+    let mut data = MinecartData::new(kind, crate::output::sound_seed(&level.seeds));
     data.custom_name = stack
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Into::into);
@@ -1241,12 +1149,12 @@ pub fn dispense(
     let id = spawn(
         &mut level.entities,
         &network_ids,
-        crate::block::tnt::insecure_uuid(),
+        crate::block::tnt::insecure_uuid(&level.seeds),
         at,
         Rotation::default(),
         data,
     );
-    crate::vehicle::apply_stack_entity_data(&mut level.entities, id, stack, false);
+    Game::apply_stack_entity_data(&mut level.entities, id, stack, false);
     if level.entities.minecart_improvements {
         let mut ents = std::mem::take(&mut level.entities);
         improved::place(level, &mut ents, id);
@@ -1269,7 +1177,7 @@ pub fn passenger_height(ents: &Entities, passenger: EntityId) -> f64 {
 
 /// `getRedstoneSignalFromContainer` of a container minecart (detector rail comparators).
 pub fn container_signal(m: &MinecartData) -> i32 {
-    crate::menu::redstone_signal(&m.items, crate::menu::CONTAINER_MAX)
+    crate::slots::redstone_signal(&m.items, crate::state::menu::CONTAINER_MAX)
 }
 
 /// A hopper minecart takes in one item (`MinecartHopper.tryConsumeItems`, queued after each

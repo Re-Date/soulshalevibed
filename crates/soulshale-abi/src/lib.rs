@@ -102,6 +102,7 @@ pub mod chunks;
 pub mod client;
 pub mod commands;
 pub mod data;
+pub mod embed;
 pub mod entities;
 pub mod events;
 pub mod hosting;
@@ -110,6 +111,8 @@ pub mod items;
 pub mod lifecycle;
 pub mod loot;
 pub mod maps;
+pub mod menu_storage;
+pub mod menu_targets;
 pub mod meta;
 pub mod network;
 pub mod players;
@@ -863,6 +866,8 @@ pub const UNITS: &[(&str, &crate::layout::Abi)] = &[
     ("chunks", &chunks::LAYOUT),
     ("items", &items::LAYOUT),
     ("inventories", &inventories::LAYOUT),
+    ("menu_targets", &menu_targets::LAYOUT),
+    ("menu_storage", &menu_storage::LAYOUT),
     ("recipes", &recipes::LAYOUT),
     ("advancements", &advancements::LAYOUT),
     ("scheduler", &scheduler::LAYOUT),

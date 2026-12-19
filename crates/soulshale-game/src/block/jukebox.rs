@@ -15,69 +15,33 @@
 
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::{CHEST_TYPE, HAS_RECORD, PLAYLIST_MODE};
+use soulshale_data::block::values::ChestType;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext};
+use crate::game_events::events;
 use crate::item::ItemStack;
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{BlockEntity, Level, update};
+use crate::output::GameEventContext;
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
+use crate::update;
+use soulshale_gamedata::jukebox_song::song_id;
+pub use soulshale_gamedata::jukebox_song::{JukeboxSong, is_playable, song_from_stack};
 
-/// A `minecraft:jukebox_song` registry entry (`JukeboxSong`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct JukeboxSong {
-    /// The registry name.
-    pub name: String,
-    /// `lengthInSeconds`.
-    pub length_in_seconds: f32,
-    /// `comparatorOutput`.
-    pub comparator_output: i32,
-}
-
-impl JukeboxSong {
-    /// Reads a registry entry's JSON.
-    pub fn from_json(name: &str, json: &serde_json::Value) -> JukeboxSong {
-        JukeboxSong {
-            name: name.to_owned(),
-            length_in_seconds: json["length_in_seconds"].as_f64().unwrap_or(0.0) as f32,
-            comparator_output: json["comparator_output"].as_i64().unwrap_or(0) as i32,
-        }
-    }
-
-    /// `lengthInTicks`.
-    pub fn length_in_ticks(&self) -> i64 {
-        (self.length_in_seconds * 20.0).ceil() as i64
-    }
-
-    /// `hasFinished(ticksElapsed)`.
-    pub fn has_finished(&self, ticks: i64) -> bool {
-        ticks >= self.length_in_ticks() + 20
-    }
-}
-
-/// The data of a `JukeboxBlockEntity` with its `JukeboxSongPlayer`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Jukebox {
-    /// The disc.
-    pub item: ItemStack,
-    /// The playing song (`song`): a registry entry or the disc's inline song.
-    pub song: Option<JukeboxSong>,
-    /// `ticksSinceSongStarted`.
-    pub ticks_since_song_started: i64,
-    /// `playlistPosition`: the chest slot the playlist last took a disc from.
-    pub playlist_position: Option<i32>,
-}
+pub use crate::state::block::jukebox::Jukebox;
 
 impl Jukebox {
     /// `loadAdditional` (on a fresh block entity).
-    pub fn load(&mut self, nbt: &Compound) {
+    pub fn load(&mut self, game_data: Option<&soulshale_gamedata::GameData>, nbt: &Compound) {
         self.item = match nbt.get("RecordItem") {
             Some(Tag::Compound(c)) => crate::inventory::stack_from_nbt(c),
             _ => ItemStack::EMPTY,
         };
         if let Some(Tag::Long(ticks)) = nbt.get("ticks_since_song_started")
-            && let Some(s) = song_from_stack(&self.item)
+            && let Some(s) = song_from_stack(game_data, &self.item)
             && !s.has_finished(*ticks)
         {
             // `setSongWithoutPlaying`.
@@ -112,105 +76,8 @@ impl Jukebox {
     }
 
     /// `getComparatorOutput`: the comparator output of the disc's song.
-    pub fn comparator_output(&self) -> i32 {
-        song_from_stack(&self.item).map_or(0, |s| s.comparator_output)
-    }
-}
-
-/// The song of a registry id.
-fn song<R>(id: u32, f: impl FnOnce(&JukeboxSong) -> R) -> Option<R> {
-    crate::player::play::game_data()?
-        .jukebox_songs
-        .get(usize::try_from(id).ok()?)
-        .map(f)
-}
-
-/// `JukeboxSong.fromStack` with the song itself: a registry entry, or the inline
-/// (`Holder.direct`) song of a patched `jukebox_playable`.
-pub fn song_from_stack(stack: &ItemStack) -> Option<JukeboxSong> {
-    use soulshale_protocol::components::ids::JUKEBOX_PLAYABLE;
-    if let Some(v) = stack.patch().and_then(|p| p.get(JUKEBOX_PLAYABLE))
-        && !stack.is_empty()
-    {
-        let mut r = soulshale_protocol::codec::Reader::new(v);
-        if r.varint().ok()? == 0 {
-            return inline_song(&mut r);
-        }
-    }
-    song_of(stack).and_then(|id| song(id, Clone::clone))
-}
-
-/// `JukeboxSong.DIRECT_STREAM_CODEC`: the sound event (holder), the description (a text
-/// component), `length_in_seconds` and `comparator_output`. The name stays empty.
-fn inline_song(r: &mut soulshale_protocol::codec::Reader<'_>) -> Option<JukeboxSong> {
-    // `SoundEvent.STREAM_CODEC`: a registry id + 1, or 0 with the location and the range.
-    if r.varint().ok()? == 0 {
-        r.string(32767).ok()?;
-        if r.u8().ok()? != 0 {
-            r.f32().ok()?;
-        }
-    }
-    let mut rest = r.take_rest();
-    soulshale_nbt::read::read_network(&mut rest, &mut soulshale_nbt::read::Budget::network())
-        .ok()?;
-    let mut r = soulshale_protocol::codec::Reader::new(rest);
-    Some(JukeboxSong {
-        name: String::new(),
-        length_in_seconds: r.f32().ok()?,
-        comparator_output: r.varint().ok()?,
-    })
-}
-
-/// The registry id of a song (`-1` for an inline song, `Registry.getId` of a direct holder).
-fn song_id(s: &JukeboxSong) -> i32 {
-    crate::player::play::game_data()
-        .and_then(|d| {
-            d.jukebox_songs
-                .iter()
-                .position(|e| e.name == s.name && !s.name.is_empty())
-        })
-        .and_then(|i| i32::try_from(i).ok())
-        .unwrap_or(-1)
-}
-
-/// `JukeboxSong.fromStack`: the registry id of the stack's `jukebox_playable` song (a patched
-/// holder or the default of the music discs). Inline songs are not registered and give none.
-pub fn song_of(stack: &ItemStack) -> Option<u32> {
-    use soulshale_protocol::components::ids::JUKEBOX_PLAYABLE;
-    if stack.is_empty() {
-        return None;
-    }
-    if let Some(p) = stack.patch() {
-        if let Some(v) = p.get(JUKEBOX_PLAYABLE) {
-            let holder = soulshale_protocol::codec::Reader::new(v).varint().ok()?;
-            return u32::try_from(holder.checked_sub(1)?).ok();
-        }
-        if p.is_removed(JUKEBOX_PLAYABLE) {
-            return None;
-        }
-    }
-    // The music discs: `music_disc_<song>` plays `minecraft:<song>`.
-    let name = crate::item::item_id(stack).name();
-    let song_name = format!("minecraft:{}", name.strip_prefix("minecraft:music_disc_")?);
-    crate::player::play::game_data()?
-        .jukebox_songs
-        .iter()
-        .position(|s| s.name == song_name)
-        .and_then(|i| u32::try_from(i).ok())
-}
-
-/// Whether a stack has the `jukebox_playable` component.
-pub fn is_playable(stack: &ItemStack) -> bool {
-    use soulshale_protocol::components::ids::JUKEBOX_PLAYABLE;
-    match stack.patch() {
-        Some(p) if p.get(JUKEBOX_PLAYABLE).is_some() => true,
-        Some(p) if p.is_removed(JUKEBOX_PLAYABLE) => false,
-        _ => {
-            !stack.is_empty()
-                && crate::item::item_id(stack)
-                    .name()
-                    .starts_with("minecraft:music_disc_")
-        }
+    pub fn comparator_output(&self, data: Option<&soulshale_gamedata::GameData>) -> i32 {
+        song_from_stack(data, &self.item).map_or(0, |s| s.comparator_output)
     }
 }
 
@@ -231,26 +98,30 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 pub fn is_in_playlist_mode(level: &Level, pos: BlockPos) -> bool {
     let above = pos.above();
     let state = level.block(above);
-    let in_tag = crate::player::play::game_data()
-        .is_some_and(|d| d.block_in_tag(state.block().0, "minecraft:jukebox_containers"));
+    let in_tag = level.game_data().is_some_and(|d| {
+        d.tags.block(
+            state.block().0,
+            soulshale_data::tags::block::JUKEBOX_CONTAINERS,
+        )
+    });
     in_tag
         && super::container::items(level, above).is_some()
-        && (!is_chest(state) || matches!(state.value("type"), None | Some("single")))
+        && (!is_chest(state) || matches!(state.get(CHEST_TYPE), None | Some(ChestType::Single)))
 }
 
 /// Whether a block is a `ChestBlock` (chests, trapped and copper chests).
 fn is_chest(state: BlockState) -> bool {
-    use soulshale_worldgen::behaviour::{Class, class_of};
+    use soulshale_block::{Class, class_of};
     matches!(class_of(state), Class::Chest | Class::CopperChest)
 }
 
 /// `JukeboxBlock.withUpdatedPlaylistMode` (`updateShape`).
 pub fn with_updated_playlist_mode(level: &Level, state: BlockState, pos: BlockPos) -> BlockState {
     let playlist = is_in_playlist_mode(level, pos);
-    if state.flag("playlist_mode") == playlist {
+    if state.flag(PLAYLIST_MODE) == playlist {
         state
     } else {
-        state.set_flag("playlist_mode", playlist)
+        state.set(PLAYLIST_MODE, playlist)
     }
 }
 
@@ -292,7 +163,7 @@ fn signal(level: &Level, _: BlockState, pos: BlockPos, _: Direction) -> i32 {
 
 /// `getAnalogOutputSignal`.
 fn analog_output(level: &Level, _: BlockState, pos: BlockPos, _: Direction) -> i32 {
-    jukebox(level, pos).map_or(0, Jukebox::comparator_output)
+    jukebox(level, pos).map_or(0, |j| j.comparator_output(level.game_data()))
 }
 
 /// `useWithoutItem`: a disc pops out.
@@ -302,7 +173,7 @@ fn use_without_item(
     pos: BlockPos,
     _ctx: &UseContext,
 ) -> Interaction {
-    if state.flag("has_record") && jukebox(level, pos).is_some() {
+    if state.flag(HAS_RECORD) && jukebox(level, pos).is_some() {
         pop_out_the_item(level, pos);
         Interaction::Success
     } else {
@@ -318,7 +189,7 @@ fn use_item_on(
     ctx: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    if state.flag("has_record") || !is_playable(stack) {
+    if state.flag(HAS_RECORD) || !is_playable(stack) {
         return ItemInteraction::TryWithEmptyHand;
     }
     // `consumeAndReturn(1, player)`: creative players keep theirs.
@@ -357,7 +228,7 @@ fn on_song_changed(level: &mut Level, pos: BlockPos) {
 
 /// `setTheItem`: the jukebox shows the disc and plays its song, or stops.
 pub fn set_the_item(level: &mut Level, pos: BlockPos, item: ItemStack) {
-    let song = song_from_stack(&item);
+    let song = song_from_stack(level.game_data(), &item);
     let inserted = !item.is_empty();
     let Some(j) = jukebox_mut(level, pos) else {
         return;
@@ -367,7 +238,7 @@ pub fn set_the_item(level: &mut Level, pos: BlockPos, item: ItemStack) {
     // `notifyItemChangedInJukebox`: only while the block is still the jukebox.
     let state = level.block(pos);
     if state.is(ids::JUKEBOX) {
-        let new = state.set_flag("has_record", inserted);
+        let new = state.set(HAS_RECORD, inserted);
         level.set_block(pos, new, update::CLIENTS);
         if !inserted || !is_in_playlist_mode(level, pos) {
             level.game_event_block(
@@ -389,7 +260,7 @@ pub fn set_the_item(level: &mut Level, pos: BlockPos, item: ItemStack) {
 
 /// `JukeboxSongPlayer.play`.
 fn play(level: &mut Level, pos: BlockPos, s: JukeboxSong) {
-    let id = song_id(&s);
+    let id = song_id(level.game_data(), &s);
     if let Some(j) = jukebox_mut(level, pos) {
         j.song = Some(s);
         j.ticks_since_song_started = 0;
@@ -416,7 +287,7 @@ pub fn start_playing(level: &mut Level, pos: BlockPos) -> Option<bool> {
     if j.song.is_some() {
         return Some(false);
     }
-    let Some(s) = song_from_stack(&j.item) else {
+    let Some(s) = song_from_stack(level.game_data(), &j.item) else {
         return Some(false);
     };
     play(level, pos, s);
@@ -458,6 +329,10 @@ fn stop(level: &mut Level, pos: BlockPos) {
 
 /// `popOutTheItem`: the disc jumps out on top.
 pub fn pop_out_the_item(level: &mut Level, pos: BlockPos) {
+    eject_into(&mut super::drops::BreakDrops::default(), level, pos);
+}
+
+pub(crate) fn eject_into(drops: &mut super::drops::BreakDrops, level: &mut Level, pos: BlockPos) {
     let Some(item) = jukebox(level, pos).map(|j| j.item.clone()) else {
         return;
     };
@@ -484,20 +359,20 @@ pub fn pop_out_the_item(level: &mut Level, pos: BlockPos) {
             f64::from(pos.z) + 0.5 + f64::from(dz),
         )
     };
-    super::drops::spawn_item_moving(level, at, item, None, 10, None);
+    drops.spawn(level, at, item, None, 10);
     on_song_changed(level, pos);
 }
 
 /// The jukebox ticker (`getTicker`): `tickWithRecord` with a disc, `tickWithoutRecord` in
 /// playlist mode, none otherwise.
 pub fn tick(level: &mut Level, pos: BlockPos, state: BlockState) {
-    if state.flag("has_record") {
+    if state.flag(HAS_RECORD) {
         if jukebox(level, pos).is_some_and(|j| j.song.is_some()) {
             song_tick(level, pos, state);
         } else if should_loop(level, pos) {
             try_to_advance_playlist(level, pos, true);
         }
-    } else if state.flag("playlist_mode") {
+    } else if state.flag(PLAYLIST_MODE) {
         try_to_advance_playlist(level, pos, false);
     }
 }
@@ -535,7 +410,7 @@ fn song_tick(level: &mut Level, pos: BlockPos, state: BlockState) {
             f64::from(pos.z) + 0.5,
         );
         level.send_particles(
-            crate::level::particles::simple("minecraft:note"),
+            crate::particles::simple("minecraft:note"),
             at,
             0,
             Vec3::new(f64::from(color), 0.0, 0.0),
@@ -627,6 +502,8 @@ mod tests {
     #[test]
     fn inline_song_plays() {
         use soulshale_protocol::components::ids::JUKEBOX_PLAYABLE;
+        let game_data: Option<&soulshale_gamedata::GameData> = None;
+        let data: Option<&soulshale_gamedata::GameData> = None;
         let mut v = vec![0, 1, 8, 0, 1, b'x'];
         v.extend_from_slice(&10.0f32.to_be_bytes());
         v.push(7);
@@ -637,15 +514,15 @@ mod tests {
             1,
         );
         disc.set_component(JUKEBOX_PLAYABLE, v.into());
-        let s = song_from_stack(&disc).expect("inline song");
+        let s = song_from_stack(data, &disc).expect("inline song");
         assert_eq!((s.length_in_seconds, s.comparator_output), (10.0, 7));
-        assert_eq!(song_id(&s), -1);
+        assert_eq!(song_id(data, &s), -1);
         assert!(is_playable(&disc));
         let j = Jukebox {
             item: disc,
             ..Jukebox::default()
         };
-        assert_eq!(j.comparator_output(), 7);
+        assert_eq!(j.comparator_output(game_data), 7);
     }
 
     /// Bukkit's `Jukebox.startPlaying` and `eject`: a jukebox with a disc starts once, ejects

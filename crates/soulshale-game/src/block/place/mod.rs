@@ -33,6 +33,10 @@ use soulshale_base::jcast;
 mod functional;
 mod plants;
 mod signal;
+#[allow(
+    dead_code,
+    reason = "the generated table lists every tag placement reads, also those no rule reads yet"
+)]
 pub mod tags;
 pub mod util;
 
@@ -65,7 +69,7 @@ pub trait BlockReader {
     }
     /// The live level, for placement rules that read block entities; `None` for readers
     /// without one.
-    fn level(&self) -> Option<&crate::level::Level> {
+    fn level(&self) -> Option<&crate::state::Level> {
         None
     }
 }
@@ -76,6 +80,10 @@ pub struct PlaceContext {
     /// Where the block goes (`BlockPlaceContext.getClickedPos`: the clicked block if it is
     /// replaceable (`replace_clicked`), else clicked + face).
     pub pos: BlockPos,
+    #[allow(
+        dead_code,
+        reason = "`BlockPlaceContext` keeps the clicked block; no rule reads it yet"
+    )]
     pub clicked_pos: BlockPos,
     pub face: Direction,
     /// Absolute click location (`BlockHitResult.getLocation`).
@@ -152,24 +160,6 @@ impl PlaceContext {
     /// `BlockPlaceContext.canPlace()`.
     pub fn can_place(&self, level: &dyn BlockReader) -> bool {
         self.replace_clicked || can_be_replaced(level.state(self.pos), self)
-    }
-
-    /// `getClickedFace()`.
-    #[inline]
-    pub fn clicked_face(&self) -> Direction {
-        self.face
-    }
-
-    /// `getClickLocation()`.
-    #[inline]
-    pub fn click_location(&self) -> Vec3 {
-        self.hit
-    }
-
-    /// `isSecondaryUseActive()`.
-    #[inline]
-    pub fn is_secondary_use_active(&self) -> bool {
-        self.sneaking
     }
 
     /// `getRotation()`: the player's yaw.
@@ -401,16 +391,17 @@ pub fn can_be_replaced(existing: BlockState, ctx: &PlaceContext) -> bool {
 
 /// `Block.getStateForPlacement(context)` of `block` (no survival check).
 fn block_state_for_placement(
+    data: Option<&soulshale_gamedata::GameData>,
     block: BlockId,
     ctx: &PlaceContext,
     level: &dyn BlockReader,
 ) -> Option<BlockState> {
     match group(block.info().kind) {
         Group::Default => Some(util::default_placement(block, ctx, level)),
-        Group::Building => building::state_for_placement(block, ctx, level),
-        Group::Attached => attached::state_for_placement(block, ctx, level),
-        Group::Plants => plants::state_for_placement(block, ctx, level),
-        Group::Functional => functional::state_for_placement(block, ctx, level),
+        Group::Building => building::state_for_placement(data, block, ctx, level),
+        Group::Attached => attached::state_for_placement(data, block, ctx, level),
+        Group::Plants => plants::state_for_placement(data, block, ctx, level),
+        Group::Functional => functional::state_for_placement(data, block, ctx, level),
     }
 }
 
@@ -430,17 +421,26 @@ pub fn draws_growing_plant_age(ctx: &PlaceContext, level: &dyn BlockReader) -> b
 
 /// `BaseFireBlock.getState(level, pos)`: soul fire on soul fire bases, else fire facing its
 /// flammable neighbours.
-pub fn fire_state(level: &dyn BlockReader, pos: BlockPos) -> BlockState {
-    functional::base_fire_state(level, pos)
+pub fn fire_state(
+    data: Option<&soulshale_gamedata::GameData>,
+    level: &dyn BlockReader,
+    pos: BlockPos,
+) -> BlockState {
+    functional::base_fire_state(data, level, pos)
 }
 
-pub fn can_survive(state: BlockState, pos: BlockPos, level: &dyn BlockReader) -> bool {
+pub fn can_survive(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: BlockState,
+    pos: BlockPos,
+    level: &dyn BlockReader,
+) -> bool {
     match group(state.kind()) {
         Group::Default => true,
-        Group::Building => building::can_survive(state, pos, level),
-        Group::Attached => attached::can_survive(state, pos, level),
-        Group::Plants => plants::can_survive(state, pos, level),
-        Group::Functional => functional::can_survive(state, pos, level),
+        Group::Building => building::can_survive(data, state, pos, level),
+        Group::Attached => attached::can_survive(data, state, pos, level),
+        Group::Plants => plants::can_survive(data, state, pos, level),
+        Group::Functional => functional::can_survive(data, state, pos, level),
     }
 }
 
@@ -478,7 +478,7 @@ fn wall_variants() -> &'static [u16] {
             } else {
                 continue;
             };
-            if let Some(wall) = BlockId::by_name(&format!("minecraft:{wall}")) {
+            if let Some(wall) = BlockId::by_name(&wall) {
                 table[id] = wall.0;
             }
         }
@@ -556,7 +556,11 @@ pub fn update_placement_context_checked(
 /// `BlockItem.getPlacementState` for the held item, after `BlockPlaceContext.canPlace`: the
 /// block's state for placement (with wall variants for standing-and-wall items) if it can
 /// survive there. `None` = the item cannot place here. Entity collision is not checked.
-pub fn state_for_placement(ctx: &PlaceContext, level: &dyn BlockReader) -> Option<BlockState> {
+pub fn state_for_placement(
+    data: Option<&soulshale_gamedata::GameData>,
+    ctx: &PlaceContext,
+    level: &dyn BlockReader,
+) -> Option<BlockState> {
     let block = ctx.item.block()?;
     if !ctx.can_place(level) {
         return None;
@@ -569,13 +573,13 @@ pub fn state_for_placement(ctx: &PlaceContext, level: &dyn BlockReader) -> Optio
         } else {
             Direction::Down
         };
-        let wall_state = block_state_for_placement(wall, ctx, level);
+        let wall_state = block_state_for_placement(data, wall, ctx, level);
         for direction in ctx.nearest_looking_directions() {
             if direction == attachment.opposite() {
                 continue;
             }
             let possible = if direction == attachment {
-                block_state_for_placement(block, ctx, level)
+                block_state_for_placement(data, block, ctx, level)
             } else {
                 wall_state
             };
@@ -584,20 +588,20 @@ pub fn state_for_placement(ctx: &PlaceContext, level: &dyn BlockReader) -> Optio
             };
             // `HangingSignItem.canPlace`.
             if possible.kind() == BlockKind::WallHangingSignBlock
-                && !attached::wall_hanging_sign_can_place(possible, ctx.pos, level)
+                && !attached::wall_hanging_sign_can_place(data, possible, ctx.pos, level)
             {
                 continue;
             }
-            if can_survive(possible, ctx.pos, level) {
+            if can_survive(data, possible, ctx.pos, level) {
                 return Some(possible);
             }
         }
         return None;
     }
-    let state = block_state_for_placement(block, ctx, level)?;
+    let state = block_state_for_placement(data, block, ctx, level)?;
     // `ScaffoldingBlockItem.mustSurvive()` is false.
     let must_survive = block.info().kind != BlockKind::ScaffoldingBlock;
-    (!must_survive || can_survive(state, ctx.pos, level)).then_some(state)
+    (!must_survive || can_survive(data, state, ctx.pos, level)).then_some(state)
 }
 
 /// Blocks that `setPlacedBy` (and the item) place or change after `state` was set at `pos`: the
@@ -625,8 +629,12 @@ pub fn placed_extra(
 
 /// `BaseFireBlock.getState(level, pos)`: soul fire on soul fire bases, else fire with its
 /// faces.
-pub fn base_fire_state(level: &dyn BlockReader, pos: BlockPos) -> BlockState {
-    functional::base_fire_state(level, pos)
+pub fn base_fire_state(
+    data: Option<&soulshale_gamedata::GameData>,
+    level: &dyn BlockReader,
+    pos: BlockPos,
+) -> BlockState {
+    functional::base_fire_state(data, level, pos)
 }
 
 /// `MossyCarpetBlock.setPlacedBy`: the carpet to set (flags 3) above a pale moss carpet `state`
@@ -665,6 +673,7 @@ pub fn destroy_extra(
 }
 
 /// Air, for removals.
+#[cfg(test)]
 pub const AIR: BlockState = BlockState::AIR;
 
 /// The water source block state (for halves that leave water behind).

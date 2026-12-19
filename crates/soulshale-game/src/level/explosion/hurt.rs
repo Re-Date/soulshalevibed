@@ -1,5 +1,7 @@
 //! Entity damage and knockback of explosions, with the exposure raycasts.
 
+use crate::actions::{DecorationActions, Game, ItemEntityActions, MobActions, MobBoss};
+
 use super::super::Level;
 use super::{ExplosionHurt, ExplosionStyle, Shapes};
 use soulshale_base::math::{floor, frac, lerp};
@@ -176,8 +178,8 @@ impl Level {
         let mut seen = None;
         // `ExplosionDamageCalculator.getEntityDamageAmount`: living entities and boats
         // through the mob system, items here (`ItemEntity.hurtServer`: health 5).
-        let is_boat = crate::vehicle::BoatKind::of(kind).is_some()
-            || crate::minecart::MinecartKind::of(kind).is_some();
+        let is_boat = crate::state::vehicle::BoatKind::of(kind).is_some()
+            || crate::state::minecart::MinecartKind::of(kind).is_some();
         if self.ignores_explosion(blast, &target, is_boat) {
             return;
         }
@@ -185,7 +187,7 @@ impl Level {
         // and `Invulnerable` items take none.
         let mob_spared =
             !self.settings.mob_griefing && indirect.is_some_and(|i| self.entities.mob(i).is_some());
-        let invulnerable = crate::mob::entity_nbt::is_invulnerable(&self.entities, id)
+        let invulnerable = crate::entity_nbt::is_invulnerable(&self.entities, id)
             && !indirect
                 .and_then(|i| self.entities.player(i))
                 .is_some_and(|p| p.game_mode == soulshale_config::GameMode::Creative);
@@ -207,7 +209,7 @@ impl Level {
         let player = self.entities.player(id);
         let mob = self.entities.mob(id);
         let eye = match mob {
-            Some(mob) => crate::mob::eye_height(mob),
+            Some(mob) => Game::eye_height(mob),
             None => f64::from(kind.info().eye_height),
         };
         let origin = if kind == entity_ids::TNT {
@@ -219,11 +221,11 @@ impl Level {
         let exposure = f64::from(seen);
         // `ExplosionDamageCalculator.getEntityDamageAmount` for the living entities.
         let crystal = kind == entity_ids::END_CRYSTAL;
-        let decor = crate::decoration::ticks(kind);
+        let decor = Game::decoration_ticks(kind);
         if style.damages_entities
             && (player.is_some()
                 || crystal
-                || mob.is_some_and(crate::mob::MobData::is_alive)
+                || mob.is_some_and(crate::state::MobData::is_alive)
                 || is_boat
                 || decor)
         {
@@ -243,7 +245,7 @@ impl Level {
                 part: None,
             });
         }
-        if decor || crate::decoration::is_decor_kind(kind) {
+        if decor || Game::is_decor_kind(kind) {
             // Block-attached entities break when pushed; displays and markers do not move.
             return;
         }
@@ -251,14 +253,15 @@ impl Level {
         // Protection).
         let name = "minecraft:explosion_knockback_resistance";
         let resistance = match mob {
-            Some(m) => crate::mob::equipment::attribute(
+            Some(m) => Game::attribute(
+                self.game_data(),
                 m,
                 name,
                 m.attrs.explosion_knockback_resistance,
                 0.0,
                 1.0,
             ),
-            None => crate::mob::attack::player_attribute(&self.entities, id, name, 0.0, 0.0, 1.0),
+            None => Game::player_attribute(&self.entities, id, name, 0.0, 0.0, 1.0),
         };
         let knockback =
             direction * ((1.0 - dist) * exposure * style.knockback * (1.0 - resistance));
@@ -284,9 +287,7 @@ impl Level {
             return true;
         }
         // `Warden.ignoreExplosion`: not while it digs or emerges.
-        if kind == entity_ids::WARDEN
-            && crate::mob::boss::warden::is_digging_or_emerging(&self.entities, id)
-        {
+        if kind == entity_ids::WARDEN && Game::is_digging_or_emerging(&self.entities, id) {
             return true;
         }
         // `ItemEntity.ignoreExplosion`: an explosion that does not affect block-like
@@ -341,7 +342,7 @@ impl Level {
         }) {
             // `gameEvent(ENTITY_DAMAGE, source.getEntity())`.
             self.game_event(
-                crate::level::game_event::events().entity_damage,
+                crate::game_events::events().entity_damage,
                 pos,
                 crate::level::game_event::GameEventContext::of(indirect),
             );
@@ -351,7 +352,7 @@ impl Level {
             let contents = self
                 .entities
                 .item_mut(id)
-                .map(|d| crate::item_entity::take_destroyed_contents(&mut d.stack))
+                .map(|d| Game::take_destroyed_contents(&mut d.stack))
                 .unwrap_or_default();
             for stack in contents {
                 crate::block::drops::spawn_item_moving(self, pos, stack, None, 0, None);
@@ -415,7 +416,9 @@ impl Level {
         // (`setIgnoreFallDamageFromCurrentImpulse`), other explosions end the grace.
         let at = self.entities.store.get(id).map_or(pos, |e| e.pos());
         if self.entities.player(id).is_some() {
-            let cause = source.and_then(|s| crate::advancements::view::snapshot(&self.entities, s));
+            let cause = source.and_then(|s| {
+                crate::advancements::view::snapshot(self.game_data(), &self.entities, s)
+            });
             if let Some(p) = self.entities.player_mut(id) {
                 crate::advancements::tracking::explosion_hit(p, pos, cause);
                 let s = &mut p.survival;
@@ -458,7 +461,7 @@ impl Level {
         // tridents).
         let stuck = self.entities.arrow(id).is_some_and(|a| a.in_ground)
             || self.entities.missile(id).is_some_and(|d| {
-                d.kind == crate::mob::missile::MissileKind::Trident && d.in_ground
+                d.kind == crate::state::mob::missile::MissileKind::Trident && d.in_ground
             });
         if !stuck
             && let Some(mut entity) = self.entities.store.get_mut(id)
@@ -512,7 +515,7 @@ impl Level {
                     let y = lerp(yy, bb.min_y, bb.max_y);
                     let z = lerp(zz, bb.min_z, bb.max_z);
                     let from = Vec3::new(x + x_offset, y, z + z_offset);
-                    if !self.clip_hits(shapes, from, center) {
+                    if !self.clip_hits(shapes, from, center, bb.min_y) {
                         hits += 1;
                     }
                     count += 1;
@@ -527,7 +530,7 @@ impl Level {
 
     /// `clip(new ClipContext(from, to, COLLIDER, NONE, entity)).getType() != MISS`: whether a
     /// collision shape lies on the line (`BlockGetter.traverseBlocks`).
-    fn clip_hits(&self, shapes: &mut Shapes, from: Vec3, to: Vec3) -> bool {
+    fn clip_hits(&self, shapes: &mut Shapes, from: Vec3, to: Vec3, bottom: f64) -> bool {
         if from == to {
             return false;
         }
@@ -541,7 +544,7 @@ impl Level {
         let mut by = floor(from_y);
         let mut bz = floor(from_z);
         let pos = BlockPos::new(bx, by, bz);
-        if shapes.clips(self, pos, from, to) {
+        if shapes.clips(self, pos, from, to, bottom) {
             return true;
         }
         let dx = to_x - from_x;
@@ -582,7 +585,7 @@ impl Level {
                 tz += tdz;
             }
             let pos = BlockPos::new(bx, by, bz);
-            if shapes.clips(self, pos, from, to) {
+            if shapes.clips(self, pos, from, to, bottom) {
                 return true;
             }
         }
@@ -591,15 +594,21 @@ impl Level {
 }
 
 /// `VoxelShape.clip(from, to, pos) != null` for the collision shape of `state` at `pos`.
-pub(super) fn shape_clips(state: BlockState, pos: BlockPos, from: Vec3, to: Vec3) -> bool {
-    let shape = state.collision_shape();
+pub(super) fn shape_clips(
+    state: BlockState,
+    pos: BlockPos,
+    from: Vec3,
+    to: Vec3,
+    bottom: f64,
+) -> bool {
+    let shape = crate::physics::context_shape(state, f64::from(pos.y), Some(bottom));
     if shape.is_empty() {
         return false;
     }
     // Bamboo and the speleothems collide where their random offset moves them.
     let mut moved = Vec::new();
-    let offset = crate::mob::physics::collision_offset(state, pos.x, pos.z);
-    let shape = crate::mob::physics::moved_shape(shape, offset, &mut moved);
+    let offset = crate::physics::collision_offset(state, pos.x, pos.z);
+    let shape = crate::physics::moved_shape(shape, offset, &mut moved);
     let diff = to - from;
     if diff.length_sqr() < 1.0e-7 {
         return false;

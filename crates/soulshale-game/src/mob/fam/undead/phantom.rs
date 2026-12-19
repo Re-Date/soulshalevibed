@@ -16,34 +16,16 @@ use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{Goal, State, goal, level_event, sound, state, state_mut};
-use crate::level::Level;
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
 use crate::mob::fam::{Hurt, Interact, SpawnContext, SpawnReason};
 use crate::mob::goals::{self, flag};
 use crate::mob::nav::{LookKind, MoveKind, NavKind};
 use crate::mob::{Environment, Kind, MobData, Tick};
-use crate::player::encode::DataWriter;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 
-/// `Phantom.AttackPhase`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum AttackPhase {
-    #[default]
-    Circle,
-    Swoop,
-}
-
-/// The state of a phantom.
-#[derive(Clone, Debug)]
-pub struct PhantomState {
-    /// `ID_SIZE` (0–64).
-    pub size: i32,
-    pub anchor: Option<BlockPos>,
-    pub move_target: Vec3,
-    pub phase: AttackPhase,
-    /// `PhantomMoveControl.speed`.
-    pub speed: f32,
-}
+pub use crate::state::mob::fam::undead::phantom::{AttackPhase, PhantomState};
 
 impl Default for PhantomState {
     fn default() -> Self {
@@ -92,11 +74,11 @@ pub fn ambient_sound(_m: &MobData) -> Option<&'static str> {
     Some("minecraft:entity.phantom.ambient")
 }
 
-pub fn hurt_sound(_m: &MobData) -> &'static str {
+pub fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, _m: &MobData) -> &'static str {
     "minecraft:entity.phantom.hurt"
 }
 
-pub fn death_sound(_m: &MobData) -> &'static str {
+pub fn death_sound(_data: Option<&soulshale_gamedata::GameData>, _m: &MobData) -> &'static str {
     "minecraft:entity.phantom.death"
 }
 
@@ -164,7 +146,11 @@ pub fn register_goals(m: &mut MobData) {
 }
 
 /// `Phantom.finalizeSpawn`: the anchor five blocks above, size 0.
-pub fn finalize_spawn(m: &mut MobData, ctx: &mut SpawnContext<'_>) {
+pub fn finalize_spawn(
+    _data: Option<&soulshale_gamedata::GameData>,
+    m: &mut MobData,
+    ctx: &mut SpawnContext<'_>,
+) {
     let p = ctx.pos;
     ps_mut(m).anchor = Some(BlockPos::new(p.x, p.y + 5, p.z));
     set_size(m, 0);
@@ -294,7 +280,7 @@ pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
     w.int(16, ps(m).size, 0);
 }
 
-pub fn save(m: &MobData, out: &mut Compound) {
+pub fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
     let s = ps(m);
     if let Some(a) = s.anchor {
         out.insert("anchor_pos", vec![a.x, a.y, a.z]);
@@ -427,7 +413,7 @@ pub fn goal_can_continue(t: &mut Tick<'_, '_>, g: &mut Goal) -> bool {
             }
             if t.ents
                 .player(target)
-                .is_some_and(crate::player::PlayerData::unseen_or_creative)
+                .is_some_and(crate::state::PlayerData::unseen_or_creative)
             {
                 return false;
             }
@@ -536,7 +522,7 @@ pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
             let mid = o.aabb.min_y + (o.aabb.max_y - o.aabb.min_y) * 0.5;
             ps_mut(t.mob()).move_target = Vec3::new(o.pos.x, mid, o.pos.z);
             if t.aabb().inflate(0.2, 0.2, 0.2).intersects(&o.aabb) {
-                crate::mob::combat::mob_attack(t, target);
+                crate::mob::combat::mob_attack(t.level.game_data(), t, target);
                 if !t.exists() {
                     return;
                 }
@@ -645,12 +631,16 @@ pub fn phantom_spawner_tick(
         let east = -10 + level.random().next_int_bounded(21);
         let south = -10 + level.random().next_int_bounded(21);
         let at = BlockPos::new(pp.x + east, pp.y + up, pp.z + south);
-        if !crate::mob::spawn::valid_empty_spawn_block(level.block(at), Kind::Phantom.type_id()) {
+        if !crate::mob::spawn::valid_empty_spawn_block(
+            level.game_data(),
+            level.block(at),
+            Kind::Phantom.type_id(),
+        ) {
             continue;
         }
         let group = 1 + level.random().next_int_bounded(difficulty as i32 + 1);
         for _ in 0..group {
-            let seed = crate::mob::new_entity_seed();
+            let seed = crate::seeds::new_entity_seed(&level.seeds);
             let mut mob = MobData::new(Kind::Phantom, seed);
             let extra = crate::mob::spawn::with_level_random(level, |level, random| {
                 crate::mob::spawn::finalize(
@@ -695,11 +685,12 @@ mod tests {
 
     #[test]
     fn size_round_trip() {
+        let data: Option<&soulshale_gamedata::GameData> = None;
         let mut m = MobData::new(Kind::Phantom, 1);
         set_size(&mut m, 5);
         ps_mut(&mut m).anchor = Some(BlockPos::new(1, 80, 2));
         let mut out = Compound::new();
-        save(&m, &mut out);
+        save(data, &m, &mut out);
         let mut n = MobData::new(Kind::Phantom, 2);
         load(&mut n, &out);
         assert_eq!(ps(&n).size, 5);

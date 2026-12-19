@@ -28,7 +28,7 @@
 )]
 
 use soulshale_base::jcast;
-use soulshale_data::registry::{DATA_COMPONENT_TYPE, Registry};
+use soulshale_data::registry::{DATA_COMPONENT_TYPE, Registry, qualify};
 use soulshale_nbt::{Budget, Compound, List, Tag};
 
 use crate::codec::{Error, Reader, Result, write_varint};
@@ -59,7 +59,7 @@ fn snbt_or_compound(tag: &Tag) -> Result<Compound> {
 /// in [`soulshale_data::registry`] first.
 pub trait RegistryNames: Registries {
     /// The name of entry `id` of `registry`.
-    fn entry_name(&self, registry: &str, id: usize) -> Option<&str>;
+    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>>;
     /// The id of entry `name` (a full identifier) of `registry`.
     fn entry_id(&self, registry: &str, name: &str) -> Option<usize>;
 }
@@ -130,7 +130,7 @@ pub fn type_name(type_id: u16) -> Option<&'static str> {
 
 /// The component type of a persistent key (namespace optional).
 pub fn type_by_name(name: &str) -> Option<u16> {
-    DATA_COMPONENT_TYPE.id(&normalize(name))
+    DATA_COMPONENT_TYPE.id(name)
 }
 
 // ---- schema ---------------------------------------------------------------------------------
@@ -929,15 +929,6 @@ fn schema_rest(name: &str) -> Option<S> {
 
 // ---- helpers --------------------------------------------------------------------------------
 
-/// `Identifier` parsing of a name: the namespace defaults to `minecraft`.
-fn normalize(name: &str) -> String {
-    if name.contains(':') {
-        name.to_owned()
-    } else {
-        format!("minecraft:{name}")
-    }
-}
-
 fn string(tag: &Tag) -> Result<&str> {
     tag.as_str().ok_or(Error::Invalid("expected string"))
 }
@@ -1058,21 +1049,6 @@ fn list_len(r: &mut Reader<'_>) -> Result<usize> {
     r.len_prefix("list", MAX_ELEMENTS, 1)
 }
 
-/// Packs a block position like `BlockPos.asLong`.
-fn pack_pos(x: i32, y: i32, z: i32) -> i64 {
-    ((i64::from(x) & 0x3FF_FFFF).wrapping_shl(38))
-        | ((i64::from(z) & 0x3FF_FFFF).wrapping_shl(12))
-        | (i64::from(y) & 0xFFF)
-}
-
-/// Unpacks a block position like `BlockPos.of(long)`.
-fn unpack_pos(v: i64) -> [i32; 3] {
-    let part = |shl: u32, shr: u32| -> i32 {
-        i32::try_from(v.wrapping_shl(shl).wrapping_shr(shr)).unwrap_or_default()
-    };
-    [part(0, 38), part(52, 52), part(26, 38)]
-}
-
 // ---- conversion -----------------------------------------------------------------------------
 
 struct Conv<'n> {
@@ -1107,15 +1083,18 @@ impl<'n> Conv<'n> {
 
     fn entry_name(&self, registry: &str, id: usize) -> Result<String> {
         let name = match Registry::by_name(registry) {
-            Some(r) => u16::try_from(id).ok().and_then(|id| r.name(id)),
+            Some(r) => u16::try_from(id)
+                .ok()
+                .and_then(|id| r.name(id))
+                .map(Into::into),
             None => self.names.entry_name(registry, id),
         };
-        name.map(str::to_owned)
+        name.map(std::borrow::Cow::into_owned)
             .ok_or(Error::Invalid("unknown registry entry id"))
     }
 
     fn entry_id(&self, registry: &str, name: &str) -> Result<usize> {
-        let name = normalize(name);
+        let name = qualify(name);
         let id = match Registry::by_name(registry) {
             Some(r) => {
                 let id = r.id(&name).map(usize::from);

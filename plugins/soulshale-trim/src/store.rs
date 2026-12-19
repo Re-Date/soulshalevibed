@@ -144,6 +144,8 @@ pub(crate) trait Store: Send + Sync {
     fn backup(&self, label: &str) -> Result<()>;
     /// Whether the last ticks used most of their time.
     fn busy(&self) -> bool;
+    /// Holds the empty server awake while a job runs (`performance.sleep`).
+    fn keep_awake(&self, _awake: bool) {}
 }
 
 /// The server's `soulshale.trim`.
@@ -151,16 +153,16 @@ pub(crate) trait Store: Send + Sync {
 pub(crate) struct Server;
 
 impl Server {
-    /// The server's storage; a warning when the server offers none (`/trim` then answers
-    /// with the server's error).
-    pub(crate) fn connect() -> Server {
+    /// Warns when the server offers no storage (`/trim` then answers with the server's error).
+    /// Only from `enable` on: during `load` the server is not connected yet and every
+    /// `[global]` function answers `WRONG_PHASE`.
+    pub(crate) fn check() {
         if let Err(e) = raw::busy() {
             soulshale_plugin::warn!(
                 "This server offers no world storage for trims (soulshale.trim 1.0: {e}); /trim \
                  cannot change anything here"
             );
         }
-        Server
     }
 }
 
@@ -326,6 +328,12 @@ impl Store for Server {
 
     fn busy(&self) -> bool {
         raw::busy().unwrap_or(false)
+    }
+
+    fn keep_awake(&self, awake: bool) {
+        // A server older than `lifecycle.keep_awake` may sleep during a trim: the trim goes
+        // on from its `run.json` after the wake.
+        let _ = soulshale_plugin::keep_awake(awake);
     }
 }
 

@@ -38,6 +38,7 @@ pub struct Stacks {
     pub containers: super::inventories::Containers,
     /// The structure templates plugins hold (`structures.load`, `capture`, `find`).
     pub templates: super::structures::Templates,
+    pub(super) drafts: super::prepared::Drafts,
 }
 
 #[derive(Debug, Default)]
@@ -59,6 +60,7 @@ impl Default for Stacks {
             next_shard: AtomicUsize::new(0),
             containers: super::inventories::Containers::default(),
             templates: super::structures::Templates::default(),
+            drafts: super::prepared::Drafts::default(),
         }
     }
 }
@@ -258,9 +260,9 @@ pub(super) fn component_of(stack: &ItemStack, name: &str) -> Result<Option<Tag>>
     }
     let wire = match stack.component(type_id) {
         Some(wire) => Some(std::borrow::Cow::Borrowed(wire)),
-        None => soulshale_game::item_nbt::default_component(stack.item, type_id),
+        None => soulshale_item::item_nbt::default_component(stack.item, type_id),
     };
-    Ok(wire.and_then(|w| soulshale_game::item_nbt::component_to_nbt(type_id, &w)))
+    Ok(wire.and_then(|w| soulshale_item::item_nbt::component_to_nbt(type_id, &w)))
 }
 
 /// `ItemStack.set(type, value)` (the value read by the component's codec; a value equal to
@@ -273,7 +275,7 @@ pub(super) fn set_component_of(
     let type_id = component_type(name)?;
     match value {
         Some(tag) => {
-            let wire = soulshale_game::item_nbt::component_from_nbt(type_id, tag)
+            let wire = soulshale_item::item_nbt::component_from_nbt(type_id, tag)
                 .ok_or_else(|| Error::invalid(format!("not a valid {name}")))?;
             stack.set_component(type_id, wire);
         }
@@ -500,8 +502,7 @@ impl ItemsGlobal for Services {
         seed: i64,
     ) -> Result<Handle> {
         let item = self.stacks.get(stack)?;
-        let data = soulshale_game::player::play::game_data()
-            .ok_or_else(|| Error::new(status::WRONG_PHASE, "no game data"))?;
+        let data = self.game_data()?;
         let mut random = soulshale_base::random::LegacyRandom::new(seed);
         let enchanted = soulshale_game::enchant::enchant_with_levels(
             &data.enchanting,
@@ -520,6 +521,8 @@ impl ItemsGlobal for Services {
         amount: i32,
         infinite: bool,
     ) -> Result<Handle> {
+        let game_data_arc = self.game_data().ok();
+        let game_data = game_data_arc.as_deref();
         let mut item = self.stacks.get(stack)?;
         // `hurtAndBreak` draws from the level's random; any random gives Vanilla's odds.
         let seed = soulshale_platform::time::wall()
@@ -528,7 +531,8 @@ impl ItemsGlobal for Services {
                 i64::from(d.subsec_nanos()) ^ i64::try_from(d.as_secs()).unwrap_or(0)
             });
         let mut random = soulshale_base::random::LegacyRandom::new(seed);
-        let change = soulshale_game::durability::change(&item, amount, infinite, &mut random);
+        let change =
+            soulshale_game::durability::change(game_data, &item, amount, infinite, &mut random);
         if change != 0 {
             let damage = soulshale_game::item::damage(&item).saturating_add(change);
             soulshale_game::durability::apply(&mut item, damage);
@@ -538,15 +542,14 @@ impl ItemsGlobal for Services {
 
     fn fuel_ticks(&self, _caller: &Caller<'_>, stack: Handle) -> Result<i32> {
         let item = self.stacks.get(stack)?;
-        let data = soulshale_game::player::play::game_data()
-            .ok_or_else(|| Error::new(status::WRONG_PHASE, "no game data"))?;
+        let data = self.game_data()?;
         Ok(data.recipes.fuel(&item, false).map_or(0, |f| f.burn_time))
     }
 
     fn components(&self, _caller: &Caller<'_>, stack: Handle) -> Result<Vec<u8>> {
         let components = self.stacks.with(stack, |s| {
             s.patch()
-                .map(|p| soulshale_game::item_nbt::patch_to_nbt(p).0)
+                .map(|p| soulshale_item::item_nbt::patch_to_nbt(p).0)
                 .unwrap_or_default()
         })?;
         named_nbt(&components)
@@ -606,15 +609,17 @@ pub(super) fn read_nbt(nbt: &[u8]) -> Result<Compound> {
 }
 
 /// A persistent component patch (`DataComponentPatch.CODEC`) every entry of which reads.
-fn strict_patch(components: &Compound) -> Result<soulshale_protocol::item::ComponentPatch> {
+pub(super) fn strict_patch(
+    components: &Compound,
+) -> Result<soulshale_protocol::item::ComponentPatch> {
     for (key, value) in components.iter() {
         let name = key.strip_prefix('!').unwrap_or(key);
         let type_id = component_type(name)?;
         if !key.starts_with('!')
-            && soulshale_game::item_nbt::component_from_nbt(type_id, value).is_none()
+            && soulshale_item::item_nbt::component_from_nbt(type_id, value).is_none()
         {
             return Err(Error::invalid(format!("not a valid {name}")));
         }
     }
-    Ok(soulshale_game::item_nbt::patch_from_nbt(components))
+    Ok(soulshale_item::item_nbt::patch_from_nbt(components))
 }

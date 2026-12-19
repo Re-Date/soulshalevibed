@@ -30,6 +30,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE_TARGETS = [
+    "i686-unknown-linux-gnu",
+    "i686-pc-windows-msvc",
     "x86_64-unknown-linux-musl",
     "aarch64-unknown-linux-musl",
     "x86_64-unknown-linux-gnu",
@@ -51,6 +53,7 @@ RULE = "=" * 79
 # The binaries: their manifest, their release features and the name used in the header.
 BINARIES = {
     "soulshale": ("crates/soulshale/Cargo.toml", ["--features", "release-allocator"], "server"),
+    "soulshale-embed": ("crates/soulshale-embed/Cargo.toml", [], "embedded server"),
     "soulshale-proxy": ("crates/soulshale-proxy/Cargo.toml", [], "proxy"),
     "soulshale-web": ("crates/soulshale-web/Cargo.toml", [], "browser server (WebAssembly)"),
     "soulshale-trim": ("plugins/soulshale-trim/Cargo.toml", [], "trim plugin"),

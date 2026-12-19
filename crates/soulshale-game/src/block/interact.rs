@@ -3,18 +3,24 @@
 //! `SweetBerryBushBlock`), the dragon egg (`DragonEggBlock`), light blocks (`LightBlock`) and
 //! copper golem statues (`CopperGolemStatueBlock`).
 
+use crate::actions::{BlockNbt, Game, Spawn};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{BlockPos, Direction, Vec3};
+use soulshale_block::StateExt;
+use soulshale_data::block::property::{AGE, BERRIES, COPPER_GOLEM_POSE, FACING, LEVEL};
 use soulshale_data::block::{BlockId, BlockKind, BlockState, ids};
 use soulshale_data::item::ids as items;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::StateExt;
 
 use super::{BlockBehaviour, Interaction, ItemInteraction, UseContext, sound_id};
+use crate::game_events::events;
 use crate::item::{self, ItemStack};
-use crate::level::game_event::{GameEventContext, events};
-use crate::level::{Level, SOUND_BLOCKS, update};
+use crate::output::GameEventContext;
+use crate::output::SOUND_BLOCKS;
+use crate::state::level::Level;
 use crate::stats::{Stat, StatType};
+use crate::update;
 
 /// Fills the behaviours of this module's blocks.
 pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
@@ -61,22 +67,23 @@ pub(super) fn fill(block: BlockId, b: &mut BlockBehaviour) {
 /// `CopperGolemStatueBlockEntity.removeStatue`: a copper golem stands where the statue was,
 /// facing its way (`playSpawnSound`).
 fn revive_statue(level: &mut Level, state: BlockState, pos: BlockPos) {
-    use crate::mob::{Kind, MobData};
-    let y_rot = match state.direction("facing").unwrap_or(Direction::South) {
+    use crate::mob_kind::Kind;
+    use crate::state::mob::MobData;
+    let y_rot = match state.get(FACING).unwrap_or(Direction::South) {
         Direction::West => 90.0,
         Direction::North => 180.0,
         Direction::East => 270.0,
         _ => 0.0,
     };
-    let mut golem = MobData::new(Kind::CopperGolem, crate::mob::new_entity_seed());
+    let mut golem = MobData::new(
+        Kind::CopperGolem,
+        crate::seeds::new_entity_seed(&level.seeds),
+    );
     golem.y_body_rot = y_rot;
     // `setCustomName(components().get(CUSTOM_NAME))`.
-    golem.custom_name = level.block_entity(pos).and_then(|e| {
-        crate::level::block_entity::collect_component(
-            e,
-            soulshale_protocol::components::ids::CUSTOM_NAME,
-        )
-    });
+    golem.custom_name = level
+        .block_entity(pos)
+        .and_then(|e| Game::collect_component(e, soulshale_protocol::components::ids::CUSTOM_NAME));
     let at = Vec3::new(
         f64::from(pos.x) + 0.5,
         f64::from(pos.y),
@@ -88,7 +95,7 @@ fn revive_statue(level: &mut Level, state: BlockState, pos: BlockPos) {
         at.y,
         at.z,
         sound_id("entity.copper_golem.spawn"),
-        crate::level::SOUND_NEUTRAL,
+        crate::output::SOUND_NEUTRAL,
         1.0,
         1.0,
     );
@@ -98,10 +105,10 @@ fn revive_statue(level: &mut Level, state: BlockState, pos: BlockPos) {
         x_rot: 0.0,
         y_head_rot: y_rot,
     };
-    let id = crate::mob::spawn(
+    let id = Game::spawn_mob(
         &mut level.entities,
         &network_ids,
-        crate::mob::new_uuid(),
+        crate::seeds::new_uuid(&level.seeds),
         at,
         rot,
         golem,
@@ -117,7 +124,7 @@ fn potted_content(pot: BlockId) -> Option<BlockId> {
         "flowering_azalea_bush" => "flowering_azalea",
         other => other,
     };
-    BlockId::by_name(&format!("minecraft:{content}"))
+    BlockId::by_name(content)
 }
 
 /// `POTTED_BY_CONTENT.get(block)`.
@@ -177,7 +184,8 @@ fn flower_pot_use_without_item(
 /// `Block.dropFromBlockInteractLootTable`: the stacks of a `BLOCK_INTERACT` loot table with
 /// the table's random sequence, else the level random.
 pub(crate) fn interact_loot(level: &mut Level, table: &str, state: BlockState) -> Vec<ItemStack> {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -203,10 +211,17 @@ pub(crate) fn interact_loot(level: &mut Level, table: &str, state: BlockState) -
             let mut sequences = sequences
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            data.loot
-                .table_drops(table, &ctx, sequences.get(key), &mut out);
+            data.loot.table_drops(
+                level_data.as_deref(),
+                table,
+                &ctx,
+                sequences.get(key),
+                &mut out,
+            );
         }
-        None => data.loot.table_drops(table, &ctx, level.random(), &mut out),
+        None => data
+            .loot
+            .table_drops(level_data.as_deref(), table, &ctx, level.random(), &mut out),
     }
     out
 }
@@ -293,9 +308,7 @@ fn pumpkin_use_item_on(
         1.0,
         1.0,
     );
-    let carved = ids::CARVED_PUMPKIN
-        .default_state()
-        .set_direction("facing", direction);
+    let carved = ids::CARVED_PUMPKIN.default_state().set(FACING, direction);
     level.set_block(pos, carved, update::ALL_IMMEDIATE);
     if !ctx.infinite {
         super::hurt_used_item(level, stack, 1, ctx.player, ctx.hand_slot(), ctx.infinite);
@@ -355,7 +368,7 @@ pub fn cave_vines_use(
     state: BlockState,
     pos: BlockPos,
 ) -> Interaction {
-    if !state.flag("berries") {
+    if !state.flag(BERRIES) {
         return Interaction::Pass;
     }
     let harvest = interact_loot(level, "minecraft:harvest/cave_vine", state);
@@ -375,7 +388,7 @@ pub fn cave_vines_use(
         1.0,
         pitch,
     );
-    let new_state = state.set_flag("berries", false);
+    let new_state = state.set(BERRIES, false);
     level.set_block(pos, new_state, update::CLIENTS);
     level.game_event_block(
         events().block_change,
@@ -397,7 +410,7 @@ fn sweet_berry_use_item_on(
     _: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    if state.int("age") != Some(3) && item::item_id(stack) == items::BONE_MEAL {
+    if state.get(AGE) != Some(3) && item::item_id(stack) == items::BONE_MEAL {
         ItemInteraction::Pass
     } else {
         ItemInteraction::TryWithEmptyHand
@@ -411,7 +424,7 @@ fn sweet_berry_use_without_item(
     pos: BlockPos,
     ctx: &UseContext,
 ) -> Interaction {
-    if state.int("age").unwrap_or(0) <= 1 {
+    if state.get(AGE).unwrap_or(0) <= 1 {
         return Interaction::Pass;
     }
     let harvest = interact_loot(level, "minecraft:harvest/sweet_berry_bush", state);
@@ -431,7 +444,7 @@ fn sweet_berry_use_without_item(
         1.0,
         pitch,
     );
-    let new_state = state.set_int("age", 1);
+    let new_state = state.set(AGE, 1);
     level.set_block(pos, new_state, update::CLIENTS);
     level.game_event_block(
         events().block_change,
@@ -482,8 +495,8 @@ fn light_use_without_item(
     if !ctx.game_master {
         return Interaction::Consume;
     }
-    let next = (state.int("level").unwrap_or(0) + 1) % 16;
-    level.set_block(pos, state.set_int("level", next), update::CLIENTS);
+    let next = (state.get(LEVEL).unwrap_or(0) + 1) % 16;
+    level.set_block(pos, state.set(LEVEL, next), update::CLIENTS);
     Interaction::SuccessServer
 }
 
@@ -497,8 +510,9 @@ fn statue_use_item_on(
     ctx: &UseContext,
     stack: &mut ItemStack,
 ) -> ItemInteraction {
-    let is_axe = crate::player::play::game_data()
-        .is_some_and(|d| d.item_in_tag(stack.item, "minecraft:axes"));
+    let is_axe = level
+        .game_data()
+        .is_some_and(|d| d.tags.item(stack.item, soulshale_data::tags::item::AXES));
     let weathering = state.block().info().kind == BlockKind::WeatheringCopperGolemStatueBlock;
     if weathering && !is_axe && item::item_id(stack) == items::HONEYCOMB {
         return ItemInteraction::Pass;
@@ -521,9 +535,9 @@ fn statue_use_item_on(
         1.0,
     );
     // `Pose.getNextPose`: standing, sitting, running, star, then standing again.
-    let pose = state.value_index("copper_golem_pose").unwrap_or(0);
+    let pose = state.index_of(COPPER_GOLEM_POSE).unwrap_or(0);
     let next = state
-        .with_index("copper_golem_pose", (pose + 1) % 4)
+        .with_index(COPPER_GOLEM_POSE, (pose + 1) % 4)
         .unwrap_or(state);
     level.set_block_and_update(pos, next);
     level.game_event_at(Some(ctx.player), events().block_change, pos);

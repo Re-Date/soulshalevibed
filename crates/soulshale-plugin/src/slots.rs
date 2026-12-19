@@ -214,6 +214,8 @@ pub fn generator(
         steps,
         run_step,
         biomes: None,
+        populate: None,
+        populate_with_data: None,
     };
     raw::slots::generator(&spec)
 }

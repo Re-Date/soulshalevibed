@@ -1,9 +1,9 @@
 //! The ban commands (Vanilla's `BanPlayerCommands`, `BanIpCommands`, `BanListCommands`,
 //! `PardonCommand`, `PardonIpCommand`) and the ban check at login (`canPlayerLogin`).
 
+use crate::syntax::{BanListKind, CommandId};
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Parsed};
-use soulshale_game::commands::{BanListKind, CommandId};
 use soulshale_protocol::text::{Arg, Component};
 
 use super::Env;
@@ -155,7 +155,7 @@ fn ban_ip(
     if !players.is_empty() {
         let names = players
             .iter()
-            .map(|p| soulshale_game::player::join::display_name(&p.name, p.uuid.0))
+            .map(|p| soulshale_game::player::display_name(&p.name, p.uuid.0))
             .collect();
         source.send_success(
             global,

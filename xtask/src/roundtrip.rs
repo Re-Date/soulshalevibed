@@ -586,7 +586,7 @@ fn upgrade_pairs(leg: &str, out: &mut Vec<Pair>) {
                     out.push(p(
                         r.soulshale,
                         spigot,
-                        "Soulshale upgrades it from Spigot's layout before 26.1",
+                        "Soulshale upgrades it from Spigot's layout before 26.1 (player timers checked against live scores)",
                         base,
                         Some((spigot, None)),
                     ));
@@ -649,7 +649,20 @@ fn compare(out: &Path, legs: &[&str], allow: &Allow, failures: &mut Vec<String>)
                 _ => Groups::new(),
             };
             crate::write(&out.join(format!("diff-{name}-{w}.txt")), &render(&groups))?;
+            let mut verified = BTreeSet::new();
+            if w == "world"
+                && old::layout_run(Path::new(pair.a))
+                && old::layout_run(Path::new(pair.b))
+            {
+                match old::check_layout_ticks(&out.join(pair.a), &out.join(pair.b)) {
+                    Ok(paths) => verified = paths,
+                    Err(e) => failures.push(format!("{name}: {e}")),
+                }
+            }
             for (k, g) in &groups {
+                if k.1 == "value" && g.count == 1 && verified.contains(&g.path) {
+                    continue;
+                }
                 total += 1;
                 let line = format!("{} {}", k.1, k.0);
                 if pair.base.is_none() || base.contains_key(k) {
@@ -936,7 +949,9 @@ fn serve(ctx: &Ctx, kind: Kind, name: &str, phase: Phase) -> Result<()> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let port = free_port()?;
     let rcon_port = free_port()?;
-    let password = format!("roundtrip{}", std::process::id());
+    // One password per server: when two servers race for the same free port, the harness must
+    // fail to reach this one instead of driving the other server over its RCON.
+    let password = format!("roundtrip{}{name}", std::process::id());
     crate::write(
         &dir.join("server.properties"),
         &format!(
@@ -1079,6 +1094,13 @@ fn session(
     if !server.seen_word("Done (") {
         server.wait_for("Done (", RUN_LIMIT)?;
     }
+    let layout = old::layout_run(dir);
+    if layout {
+        rc(
+            server,
+            "scoreboard objectives add rt_ticks minecraft.custom:minecraft.play_time",
+        )?;
+    }
     let (world, player) = seed_commands(&ctx.seed, matches!(kind, Kind::Paper | Kind::Spigot));
     if phase == Phase::Seed {
         for c in &world {
@@ -1135,6 +1157,10 @@ fn session(
     }
     joined?;
     server.pause(Duration::from_secs(3));
+    if layout {
+        rc(server, &format!("scoreboard players get {PLAYER} rt_ticks"))?;
+        rc(server, "scoreboard objectives remove rt_ticks")?;
+    }
     rc(server, "save-all flush")?;
     server.pause(Duration::from_secs(2));
     // The server closes RCON while it stops; no reply is needed.

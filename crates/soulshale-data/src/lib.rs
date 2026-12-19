@@ -35,8 +35,10 @@ pub mod block;
 pub mod datafix;
 pub mod entity;
 pub mod fluid;
+pub mod ident;
 pub mod item;
 pub mod registry;
+pub mod tags;
 
 /// Version constants of the Vanilla release the tables describe.
 pub mod version {

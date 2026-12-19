@@ -15,13 +15,12 @@ use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_chunk::HeightmapKind;
 use soulshale_data::block::BlockState;
-use soulshale_game::block::weather::Climate;
+use soulshale_game::block::Climate;
 use soulshale_game::entities::Entities;
-use soulshale_game::survival::Effect;
-use soulshale_game::survival::blocks::BlockAccess;
-use soulshale_game::survival::player::{self, Env};
-use soulshale_game::survival::rules::{Difficulty, GameRules, Rule};
-use soulshale_game::survival::weather::{LevelWeather, WeatherPacket};
+use soulshale_game::level::Level;
+use soulshale_game::survival::{
+    self, BlockAccess, Difficulty, Effect, Env, GameRules, LevelWeather, Rule, WeatherPacket,
+};
 use soulshale_protocol::SharedPacket;
 use soulshale_protocol::compress::Codec;
 use soulshale_protocol::frame::encode_frame;
@@ -105,7 +104,7 @@ pub(crate) struct WorldSurvival {
     ticking: Vec<EntityId>,
     /// What the players' ticks ask of the blocks, worked out ahead on the tick phase threads
     /// (by player row; empty with one thread).
-    ahead: Vec<soulshale_game::survival::player::PlayerAhead>,
+    ahead: Vec<soulshale_game::survival::PlayerAhead>,
     /// The delivered packets per receiver.
     outgoing: Outgoing,
     /// Tracking effects of entities the tracker has not paired yet (added since it ran):
@@ -115,7 +114,7 @@ pub(crate) struct WorldSurvival {
     pub(crate) compute: Option<Compute>,
     /// What holds a player's place while plugins see the world from its tick (kept while
     /// plugins listen to damage events).
-    lend_spares: Option<player::LendSpares>,
+    lend_spares: Option<survival::LendSpares>,
 }
 
 /// Receivers from which effects are delivered in parallel parts (fewer: on the tick thread).
@@ -279,21 +278,9 @@ pub(crate) fn raining_at(
     let Some(climate) = climate else {
         return true;
     };
-    let biome = block_biome(&chunk.chunk, pos);
+    let biome = soulshale_game::level::stored_biome(&chunk.chunk, pos);
     let data = climate.biomes.get(biome);
     data.has_precipitation && data.warm_enough_to_rain(pos.x, pos.y, pos.z, climate.sea_level)
-}
-
-/// `ChunkAccess.getBiome`: the block's biome, Y clamped to the chunk.
-fn block_biome(chunk: &soulshale_chunk::Chunk, pos: BlockPos) -> u16 {
-    let sections = chunk.biome_sections();
-    let min_y = chunk.min_section() * 16;
-    let count = i32::try_from(sections.len()).unwrap_or(0);
-    let y = pos.y.clamp(min_y, min_y + count * 16 - 1);
-    let index = usize::try_from((y - min_y) >> 4).unwrap_or(0);
-    sections.get(index).map_or(0, |s| {
-        s.biome((pos.x & 15) as u32, (y & 15) as u32, (pos.z & 15) as u32)
-    })
 }
 
 fn chunk_of(pos: Vec3) -> ChunkPos {
@@ -456,6 +443,8 @@ impl WorldSurvival {
     #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
     pub(crate) fn env<'a>(
         &'a mut self,
+        data: Option<&'a soulshale_gamedata::GameData>,
+        seeds: &'a soulshale_game::seeds::Seeds,
         random: &'a mut LegacyRandom,
         level: &'a LevelState,
         rules: &'a GameRules,
@@ -469,6 +458,8 @@ impl WorldSurvival {
     ) -> Env<'a> {
         Env {
             types: &level.damage_types,
+            data,
+            seeds,
             facts: &level.block_facts,
             blocks,
             rules,
@@ -535,9 +526,11 @@ impl WorldSurvival {
                 |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
             let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
             let mut spares = self.lend_spares.take();
-            let mut lend = player::PlayerLend::new(Some(world), &mut ents, &hooks, &mut spares);
+            let mut lend = survival::PlayerLend::new(Some(world), &mut ents, &hooks, &mut spares);
             {
                 let mut env = self.env(
+                    world.game_data(),
+                    &world.seeds,
                     &mut random,
                     level,
                     &rules,
@@ -554,7 +547,7 @@ impl WorldSurvival {
                 // `TickContext::packet_time`).
                 env.game_time = world.game_time();
                 for &id in &ids {
-                    gone |= player::with_player(&mut env, id, player::apply_moves).is_none();
+                    gone |= survival::with_player(&mut env, id, survival::apply_moves).is_none();
                 }
             }
             self.lend_spares = spares;
@@ -573,103 +566,75 @@ impl WorldSurvival {
         self.deliver(world, global, frame);
     }
 
-    /// Kills a player (`/kill`) and delivers the effects at once; `random` is the level
-    /// random.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "shared state and frame are separate parameters"
-    )]
+    /// Kills a player (`/kill`) and delivers the effects at once.
     pub(crate) fn kill(
-        entities: &mut Entities,
-        chunks: Option<&Chunks>,
-        random: &mut LegacyRandom,
+        world: &mut Level,
         global: &Global,
         frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
         id: EntityId,
-        events: &mut Vec<PendingGameEvent>,
     ) -> bool {
         Self::on_player(
-            entities,
-            chunks,
-            random,
+            world,
             global,
             frame,
             dimension,
             id,
-            events,
             // `/kill`: `hurtServer(genericKill, Float.MAX_VALUE)`.
             |uuid| {
-                let source = soulshale_game::survival::damage::DamageSource::of(
+                let source = soulshale_game::survival::DamageSource::of(
                     global.world.level.damage_types.generic_kill,
                 );
-                player::PlayerHurt::new(
+                survival::PlayerHurt::new(
                     uuid,
                     source,
                     f32::MAX,
                     (None, None),
-                    soulshale_game::survival::combat::SourceNames::default(),
+                    soulshale_game::survival::SourceNames::default(),
                 )
             },
         )
     }
 
     /// A plugin's `setHealth(0)` of a player: `die(generic)` at once, without a hurt.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "shared state and frame are separate parameters"
-    )]
     pub(crate) fn die(
-        entities: &mut Entities,
-        chunks: Option<&Chunks>,
-        random: &mut LegacyRandom,
+        world: &mut Level,
         global: &Global,
         frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
         id: EntityId,
-        events: &mut Vec<PendingGameEvent>,
     ) -> bool {
         let generic = global.world.level.damage_types.generic;
-        let source = soulshale_game::survival::damage::DamageSource::of(generic);
-        if let Some(p) = entities.player_mut(id) {
+        let source = soulshale_game::survival::DamageSource::of(generic);
+        if let Some(p) = world.entities.player_mut(id) {
             if p.survival.is_dead_or_dying() {
                 return false;
             }
             p.survival.health = 0.0;
         }
-        Self::on_player(
-            entities,
-            chunks,
-            random,
-            global,
-            frame,
-            dimension,
-            id,
-            events,
-            |uuid| player::PlayerHurt::die(uuid, source),
-        )
+        Self::on_player(world, global, frame, dimension, id, |uuid| {
+            survival::PlayerHurt::die(uuid, source)
+        })
     }
 
     /// Hurts a player (`/damage`, `hurtServer`) and delivers the effects at once.
-    #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
     pub(crate) fn hurt(
-        entities: &mut Entities,
-        chunks: Option<&Chunks>,
-        random: &mut LegacyRandom,
+        world: &mut Level,
         global: &Global,
         frame: &std::sync::Arc<crate::frame::Frame>,
         dimension: &str,
         id: EntityId,
-        source: soulshale_game::survival::damage::DamageSource,
+        source: soulshale_game::survival::DamageSource,
         amount: f32,
-        events: &mut Vec<PendingGameEvent>,
     ) -> bool {
-        let uuid_of =
-            |id: Option<EntityId>| id.and_then(|i| entities.store.get(i)).map(|e| e.uuid());
+        let uuid_of = |id: Option<EntityId>| {
+            id.and_then(|i| world.entities.store.get(i))
+                .map(|e| e.uuid())
+        };
         // The causing entity's UUID: the player remembers it (`last_hurt_by_mob`).
-        let names = soulshale_game::survival::combat::SourceNames {
+        let names = soulshale_game::survival::SourceNames {
             cause_uuid: uuid_of(source.cause),
-            ..soulshale_game::survival::combat::SourceNames::default()
+            ..soulshale_game::survival::SourceNames::default()
         };
         // The causing and direct entities for the plugins' damage and death events.
         let attackers = if global
@@ -685,17 +650,9 @@ impl WorldSurvival {
         } else {
             (None, None)
         };
-        Self::on_player(
-            entities,
-            chunks,
-            random,
-            global,
-            frame,
-            dimension,
-            id,
-            events,
-            |uuid| player::PlayerHurt::new(uuid, source, amount, attackers, names),
-        )
+        Self::on_player(world, global, frame, dimension, id, |uuid| {
+            survival::PlayerHurt::new(uuid, source, amount, attackers, names)
+        })
     }
 
     /// Runs `f` on the entities of a level with a survival environment and a mob context
@@ -730,6 +687,8 @@ impl WorldSurvival {
                 |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
             let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
             let mut env = Env {
+                data: level.game_data(),
+                seeds: &level.seeds,
                 hooks: &hooks,
                 // The entities are lent to `f`: plugins read only the level's blocks here
                 // (a command's dismount: the exit event and the teleport).
@@ -747,7 +706,8 @@ impl WorldSurvival {
                 rules: &rules,
                 // The level's own (the server's, kept in sync every tick).
                 difficulty: level.settings.difficulty,
-                game_time: state.game_time(),
+                // The level's time, not the shared one another world may be advancing.
+                game_time: level.game_time(),
                 min_y: level.min_y(),
                 logical_height: global.world.dimensions.logical_height_of(dimension),
                 dimension,
@@ -786,23 +746,26 @@ impl WorldSurvival {
         // The End fight is the world's: it takes these before its next tick.
         level.output().dragon_events.append(&mut cx.dragon_events);
         // To the trackers with the world's next delivery.
-        let (tracking, out): (Vec<Effect>, Vec<Effect>) = out
-            .into_iter()
-            .partition(|e| matches!(e, Effect::Tracking { .. } | Effect::TrackingAt { .. }));
-        level.tracking_effects.extend(tracking);
-        let mut random = level.lend_random();
-        level.with_spawn_world(|entities, level, network_ids| {
-            deliver_simple(
-                &out,
-                entities,
-                level,
-                network_ids,
-                &mut random,
-                global,
-                frame,
-            );
-        });
-        level.restore_random(random);
+        level.tracking_effects.extend(out.extract_if(.., |e| {
+            matches!(e, Effect::Tracking { .. } | Effect::TrackingAt { .. })
+        }));
+        if out.iter().any(|e| !matches!(e, Effect::GameEvent { .. })) {
+            let mut random = level.lend_random();
+            let seeds = level.seeds.clone();
+            level.with_spawn_world(|entities, level, network_ids| {
+                deliver_simple(
+                    &seeds,
+                    &out,
+                    entities,
+                    level,
+                    network_ids,
+                    &mut random,
+                    global,
+                    frame,
+                );
+            });
+            level.restore_random(random);
+        }
         for effect in &out {
             if let Effect::GameEvent {
                 event,
@@ -816,101 +779,126 @@ impl WorldSurvival {
         r
     }
 
-    /// Hurts a player with a survival environment outside the tick (commands) and delivers
-    /// its effects at once; its game events go to `events` for the caller to post. The
-    /// plugins' damage and death events see the world's entities.
-    #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
+    /// Hurts a player outside the tick. Lend the level alongside the entities so damage
+    /// and death handlers can read the world's current view and simulation distances.
     fn on_player(
-        entities: &mut Entities,
-        chunks: Option<&Chunks>,
-        random: &mut LegacyRandom,
+        world: &mut Level,
         global: &Global,
-        frame: &std::sync::Arc<crate::frame::Frame>,
+        frame: &Arc<crate::frame::Frame>,
         dimension: &str,
         id: EntityId,
-        events: &mut Vec<PendingGameEvent>,
-        hurt: impl FnOnce(u128) -> player::PlayerHurt,
+        hurt: impl FnOnce(u128) -> survival::PlayerHurt,
     ) -> bool {
-        struct NoBlocks;
-        impl BlockAccess for NoBlocks {
-            fn block_state(&self, _: BlockPos) -> Option<BlockState> {
-                None
-            }
-        }
-        let level = &global.world.level;
-        let rules = level.rules().clone();
-        let mut out = Vec::new();
-        let no_blocks = NoBlocks;
-        let world_blocks = chunks.map(WorldBlocks);
-        let blocks: &dyn BlockAccess = match &world_blocks {
-            Some(b) => b,
-            None => &no_blocks,
-        };
-        let raining = |_| false;
-        let mut no_gateway = |_| false;
-        let hooks = crate::plugins::hooks(global, dimension);
-        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
-        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
-        let mut env = Env {
-            hooks: &hooks,
-            hook_world: soulshale_game::hooks::HookWorld::NONE,
-            display_name: &names,
-            entity_team: &teams,
-            types: &level.damage_types,
-            facts: &level.block_facts,
-            blocks,
-            rules: &rules,
-            difficulty: level.difficulty(),
-            game_time: level.game_time(),
-            min_y: 0,
-            logical_height: global.world.dimensions.logical_height_of(dimension),
-            dimension,
-            raining_at: &raining,
-            border: None,
-            void_damage: soulshale_game::level::VoidDamage::default(),
-            enter_gateway: &mut no_gateway,
-            random,
-            out: &mut out,
-            ahead: &[],
-            lend: None,
-        };
-        let Some(uuid) = entities.store.get(id).map(|e| e.uuid()) else {
+        let Some(uuid) = world.entities.store.get(id).map(|e| e.uuid()) else {
             return false;
         };
         let mut hurt = hurt(uuid);
-        // The plugins' events of the hurt see the entities with the player in them.
-        let done = player::lend_player(None, entities, &mut env, &mut None, id, |e, data, env| {
-            loop {
-                if let Some(done) = hurt.step(e, data, env, None) {
-                    break done;
-                }
-                let (hooks, types) = (env.hooks, env.types);
-                player::event_world(env, e, data, |_, world| hurt.ask(hooks, types, world));
-            }
-        });
-        let Some(done) = done else {
-            return false;
+        let mut random = world.lend_random();
+        let level = &global.world.level;
+        let rules = level.rules().clone();
+        let mut out = Vec::new();
+        let raining = |_| false;
+        let mut no_gateway = |_| false;
+        let fallback;
+        let installed = world.hooks().cloned();
+        let hooks: &dyn soulshale_game::hooks::GameHooks = if let Some(hooks) = &installed {
+            &**hooks
+        } else {
+            fallback = crate::plugins::hooks(global, dimension);
+            &fallback
         };
-        deliver_simple(
-            &out,
-            entities,
-            None,
-            &global.roster.network_ids,
-            random,
-            global,
-            frame,
-        );
-        collect_game_events(&out, events);
-        done
+        let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
+        let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
+        let game = global.world.game();
+        let mut spares = None;
+        let done = loop {
+            let mut entities = std::mem::take(&mut world.entities);
+            let blocks = WorldBlocks(&world.chunks);
+            let mut env = Env {
+                data: Some(&*game),
+                seeds: &world.seeds,
+                hooks,
+                hook_world: soulshale_game::hooks::HookWorld::NONE,
+                display_name: &names,
+                entity_team: &teams,
+                types: &level.damage_types,
+                facts: &level.block_facts,
+                blocks: &blocks,
+                rules: &rules,
+                difficulty: level.difficulty(),
+                // The entities' level time, not the shared one another world may be advancing.
+                game_time: entities.game_time,
+                min_y: 0,
+                logical_height: global.world.dimensions.logical_height_of(dimension),
+                dimension,
+                raining_at: &raining,
+                border: None,
+                void_damage: soulshale_game::level::VoidDamage::default(),
+                enter_gateway: &mut no_gateway,
+                random: &mut random,
+                out: &mut out,
+                ahead: &[],
+                lend: None,
+            };
+            let step = survival::lend_player(
+                Some(world),
+                &mut entities,
+                &mut env,
+                &mut spares,
+                id,
+                |e, data, env| hurt.step(e, data, env, None),
+            );
+            world.entities = entities;
+            match step {
+                Some(None) => {
+                    world.restore_random(random);
+                    hurt.ask(
+                        hooks,
+                        &level.damage_types,
+                        soulshale_game::hooks::DamageWorld::Level(world),
+                    );
+                    random = world.lend_random();
+                    if world
+                        .entities
+                        .store
+                        .get(id)
+                        .is_none_or(|e| e.uuid() != uuid)
+                    {
+                        break Some(false);
+                    }
+                }
+                other => break other.flatten(),
+            }
+        };
+        if done.is_some() {
+            deliver_simple(
+                &world.seeds,
+                &out,
+                &mut world.entities,
+                None,
+                &global.roster.network_ids,
+                &mut random,
+                global,
+                frame,
+            );
+        }
+        world.restore_random(random);
+        for effect in out {
+            if let Effect::GameEvent {
+                event,
+                pos,
+                context,
+            } = effect
+            {
+                world.game_event(event, pos, context);
+            }
+        }
+        done.unwrap_or(false)
     }
 }
 
 /// A game event for the world to post: the event, its position and context.
-pub(crate) type PendingGameEvent = (
-    u16,
-    Vec3,
-    soulshale_game::level::game_event::GameEventContext,
-);
+pub(crate) type PendingGameEvent = (u16, Vec3, soulshale_game::level::GameEventContext);
 
 /// The [`Effect::GameEvent`]s of `effects`, for the world to post.
 fn collect_game_events(effects: &[Effect], out: &mut Vec<PendingGameEvent>) {
@@ -973,16 +961,18 @@ pub(crate) fn weather_for(global: &Global, uuid: u128, world: Vec<GameEvent>) ->
 /// The weather a player with its own weather sees (CraftBukkit's `setPlayerWeather`, without
 /// the fade): rain or clear at once, no thunder.
 pub(crate) fn own_weather_packets(downfall: bool) -> Vec<GameEvent> {
-    use soulshale_game::survival::weather::event;
     let ev = |event, param| GameEvent { event, param };
     vec![
         if downfall {
-            ev(event::START_RAINING, 0.0)
+            ev(survival::START_RAINING, 0.0)
         } else {
-            ev(event::STOP_RAINING, 0.0)
+            ev(survival::STOP_RAINING, 0.0)
         },
-        ev(event::RAIN_LEVEL_CHANGE, if downfall { 1.0 } else { 0.0 }),
-        ev(event::THUNDER_LEVEL_CHANGE, 0.0),
+        ev(
+            survival::RAIN_LEVEL_CHANGE,
+            if downfall { 1.0 } else { 0.0 },
+        ),
+        ev(survival::THUNDER_LEVEL_CHANGE, 0.0),
     ]
 }
 

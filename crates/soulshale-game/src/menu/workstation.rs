@@ -3,27 +3,29 @@
 //! input and result slots belong to the menu ([`ContainerMenu::local`]); every change of an
 //! input slot computes the result again, like their `SimpleContainer.setChanged`.
 
+use crate::actions::{Game, PlayerActions};
+
 use crate::hooks::EventKind;
 use soulshale_base::random::RandomSource;
 use soulshale_data::item::ids as items;
+use soulshale_data::registry::is_identifier;
 use soulshale_protocol::components::ids as components;
 use soulshale_protocol::text::Component;
 
 use super::container::{ContainerView, MenuKind};
 use super::{ClickContext, MenuSlots};
-use crate::enchant::{self, Enchanting};
 use crate::inventory::Drop;
 use crate::inventory_events;
 use crate::item::{self, ItemStack};
 use crate::recipe::{Recipes, Smithing};
+use soulshale_gamedata::enchant::Enchanting;
+pub use soulshale_gamedata::enchant::crafting_enchantments;
+use soulshale_gamedata::enchant::enchantment_component;
+pub use soulshale_gamedata::enchant::set_crafting_enchantments;
 
 /// `Mth.clamp`-free saturating `(int)Math.min(baseCost * 2L + 1L, MAX)`.
 fn increased_repair_cost(base: i32) -> i32 {
     base.saturating_mul(2).saturating_add(1)
-}
-
-fn data() -> Option<std::sync::Arc<crate::player::play::GameData>> {
-    crate::player::play::game_data()
 }
 
 /// The result slot index of a workstation.
@@ -38,7 +40,12 @@ pub(super) fn result_slot(kind: MenuKind) -> Option<usize> {
 }
 
 /// `Slot.mayPlace` of a workstation's own slot `i`.
-pub(super) fn may_place(kind: MenuKind, i: usize, stack: &ItemStack) -> bool {
+pub(super) fn may_place(
+    data: Option<&soulshale_gamedata::GameData>,
+    kind: MenuKind,
+    i: usize,
+    stack: &ItemStack,
+) -> bool {
     if kind == MenuKind::Enchantment {
         return i == 0 || item::item_id(stack) == items::LAPIS_LAZULI;
     }
@@ -46,9 +53,9 @@ pub(super) fn may_place(kind: MenuKind, i: usize, stack: &ItemStack) -> bool {
         return false;
     }
     if matches!(kind, MenuKind::Loom | MenuKind::CartographyTable) {
-        return ContainerView::station_may_place(kind, i, stack);
+        return ContainerView::station_may_place(data, kind, i, stack);
     }
-    let Some(d) = data() else {
+    let Some(d) = data else {
         return matches!(kind, MenuKind::Stonecutter | MenuKind::Anvil);
     };
     match kind {
@@ -77,19 +84,15 @@ pub(super) fn may_pickup_result(view: &ContainerView<'_>) -> bool {
     }
 }
 
-/// `EnchantmentHelper.getEnchantmentsForCrafting`: the stored enchantments of books.
-pub fn crafting_enchantments(stack: &ItemStack) -> Vec<(u32, i32)> {
-    enchant::read(stack.component(enchantment_component(stack)))
-}
-
 /// `state.is(BlockTags.ANVIL)` (the anvil class without data packs).
-pub(crate) fn is_anvil_block(state: soulshale_data::block::BlockState) -> bool {
-    match crate::player::play::game_data() {
-        Some(d) if d.block_tags.contains_key("minecraft:anvil") => {
-            d.block_in_tag(state.block().0, "minecraft:anvil")
-        }
-        _ => state.block().info().kind == soulshale_data::block::BlockKind::AnvilBlock,
-    }
+pub(crate) fn is_anvil_block(
+    data: Option<&soulshale_gamedata::GameData>,
+    state: soulshale_data::block::BlockState,
+) -> bool {
+    crate::tags::block_known(data, state.block().0, soulshale_data::tags::block::ANVIL)
+        .unwrap_or_else(|| {
+            state.block().info().kind == soulshale_data::block::BlockKind::AnvilBlock
+        })
 }
 
 /// `EnchantmentHelper.canStoreEnchantments`: the stack has its enchantment component (every
@@ -101,45 +104,31 @@ fn can_store_enchantments(stack: &ItemStack) -> bool {
         .is_some_and(|p| p.is_removed(enchantment_component(stack)))
 }
 
-fn enchantment_component(stack: &ItemStack) -> u16 {
-    if item::item_id(stack) == items::ENCHANTED_BOOK {
-        components::STORED_ENCHANTMENTS
-    } else {
-        components::ENCHANTMENTS
-    }
-}
-
-/// `EnchantmentHelper.setEnchantments` / `updateEnchantments`.
-pub fn set_crafting_enchantments(stack: &mut ItemStack, list: &[(u32, i32)]) {
-    let id = enchantment_component(stack);
-    if list.is_empty() {
-        stack.patch_mut().unset(id);
-    } else {
-        stack.set_component(id, enchant::write(list));
-    }
-}
-
 /// `EnchantmentHelper.hasAnyEnchantments`.
 pub fn has_any_enchantments(stack: &ItemStack) -> bool {
-    !enchant::read(stack.component(components::ENCHANTMENTS)).is_empty()
-        || !enchant::read(stack.component(components::STORED_ENCHANTMENTS)).is_empty()
+    !soulshale_gamedata::enchant::read(stack.component(components::ENCHANTMENTS)).is_empty()
+        || !soulshale_gamedata::enchant::read(stack.component(components::STORED_ENCHANTMENTS))
+            .is_empty()
 }
 
 fn repair_cost(stack: &ItemStack) -> i32 {
-    enchant::read_int(stack.component(components::REPAIR_COST))
+    soulshale_gamedata::enchant::read_int(stack.component(components::REPAIR_COST))
 }
 
 fn set_repair_cost(stack: &mut ItemStack, cost: i32) {
     if cost == 0 {
         stack.patch_mut().unset(components::REPAIR_COST);
     } else {
-        stack.set_component(components::REPAIR_COST, enchant::write_int(cost));
+        stack.set_component(
+            components::REPAIR_COST,
+            soulshale_gamedata::enchant::write_int(cost),
+        );
     }
 }
 
 /// `getHoverName().getString()` with the server's language.
 fn hover_name(stack: &ItemStack) -> String {
-    crate::item_name::hover_name(stack).to_string_in(&crate::player::language::translate)
+    soulshale_item::item_name::hover_name(stack).to_string_in(&Game::translate)
 }
 
 fn set_custom_name(stack: &mut ItemStack, name: Option<&str>) {
@@ -172,20 +161,20 @@ impl ContainerView<'_> {
     }
 
     /// `slotsChanged` of the workstation's input container.
-    pub(super) fn workstation_changed(&mut self) {
+    pub(super) fn workstation_changed(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         match self.menu.kind {
-            MenuKind::Stonecutter => self.stonecutter_changed(),
-            MenuKind::Anvil => self.anvil_result(),
+            MenuKind::Stonecutter => self.stonecutter_changed(game_data),
+            MenuKind::Anvil => self.anvil_result(game_data),
             MenuKind::Grindstone => {
-                let result = grindstone_result(&self.local(0), &self.local(1));
+                let result = grindstone_result(game_data, &self.local(0), &self.local(1));
                 self.set_local(2, result);
                 self.prepare_result();
             }
-            MenuKind::Enchantment => self.enchantment_changed(),
-            MenuKind::Loom => self.loom_changed(),
-            MenuKind::CartographyTable => self.cartography_changed(),
+            MenuKind::Enchantment => self.enchantment_changed(game_data),
+            MenuKind::Loom => self.loom_changed(game_data),
+            MenuKind::CartographyTable => self.cartography_changed(game_data),
             MenuKind::Smithing => {
-                self.smithing_result();
+                self.smithing_result(game_data);
                 self.prepare_result();
                 let has_error = !self.local(0).is_empty()
                     && !self.local(1).is_empty()
@@ -199,7 +188,7 @@ impl ContainerView<'_> {
 
     // --- Stonecutter -----------------------------------------------------------------------
 
-    fn stonecutter_changed(&mut self) {
+    fn stonecutter_changed(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         let input = self.local(0);
         let same = if input.is_empty() {
             self.menu.last_input.is_empty()
@@ -214,7 +203,7 @@ impl ContainerView<'_> {
         self.set_data(0, -1);
         self.set_local(1, ItemStack::EMPTY);
         self.prepare_result();
-        self.menu.recipes = match data() {
+        self.menu.recipes = match game_data {
             Some(d) if !input.is_empty() => d
                 .recipes
                 .stonecutting
@@ -227,12 +216,16 @@ impl ContainerView<'_> {
         };
     }
 
-    fn stonecutter_setup_result(&mut self, index: i32) {
+    fn stonecutter_setup_result(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        index: i32,
+    ) {
         let recipe = usize::try_from(index)
             .ok()
             .and_then(|i| self.menu.recipes.get(i))
             .copied();
-        let result = match (recipe, data()) {
+        let result = match (recipe, game_data) {
             (Some(r), Some(d)) => d
                 .recipes
                 .stonecutting
@@ -270,14 +263,18 @@ impl ContainerView<'_> {
     /// (`MENU_SELECT`): the player picks `index` of the menu's list. The index to select (a
     /// plugin may pick another entry of the list), `None` when cancelled: the client, which
     /// already showed its pick, gets the whole menu again.
-    pub(super) fn menu_select(&mut self, index: i32) -> Option<i32> {
+    pub(super) fn menu_select(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        index: i32,
+    ) -> Option<i32> {
         if self.menu.plugin {
             return Some(index);
         }
         let Some(hooks) = self.level.hooks_for(EventKind::MenuSelect) else {
             return Some(index);
         };
-        let names = self.selectable_names();
+        let names = self.selectable_names(game_data);
         let key = usize::try_from(index)
             .ok()
             .and_then(|i| names.get(i))
@@ -289,12 +286,7 @@ impl ContainerView<'_> {
                 None
             }
             Some(Some(other)) => {
-                let other = if other.contains(':') {
-                    other
-                } else {
-                    format!("minecraft:{other}")
-                };
-                let picked = names.iter().position(|n| *n == other);
+                let picked = names.iter().position(|n| is_identifier(n, &other));
                 Some(picked.and_then(|i| i32::try_from(i).ok()).unwrap_or(index))
             }
             Some(None) => Some(index),
@@ -302,8 +294,8 @@ impl ContainerView<'_> {
     }
 
     /// The ids of the stonecutter's recipes or the loom's patterns the menu lists.
-    fn selectable_names(&self) -> Vec<String> {
-        let Some(d) = data() else {
+    fn selectable_names(&self, game_data: Option<&soulshale_gamedata::GameData>) -> Vec<String> {
+        let Some(d) = game_data else {
             return Vec::new();
         };
         self.menu
@@ -320,21 +312,25 @@ impl ContainerView<'_> {
     }
 
     /// `clickMenuButton`: whether the button did something.
-    pub(super) fn workstation_button(&mut self, id: i32) -> bool {
+    pub(super) fn workstation_button(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        id: i32,
+    ) -> bool {
         match self.menu.kind {
-            MenuKind::Enchantment => self.enchant_button(id),
-            MenuKind::Loom => self.loom_button(id),
+            MenuKind::Enchantment => self.enchant_button(game_data, id),
+            MenuKind::Loom => self.loom_button(game_data, id),
             MenuKind::Stonecutter => {
                 if self.menu.data.first() == Some(&id) {
                     return false;
                 }
                 let valid = usize::try_from(id).is_ok_and(|i| i < self.menu.recipes.len());
                 if valid {
-                    let Some(id) = self.menu_select(id) else {
+                    let Some(id) = self.menu_select(game_data, id) else {
                         return true;
                     };
                     self.set_data(0, id);
-                    self.stonecutter_setup_result(id);
+                    self.stonecutter_setup_result(game_data, id);
                 }
                 true
             }
@@ -345,7 +341,7 @@ impl ContainerView<'_> {
     // --- Anvil -----------------------------------------------------------------------------
 
     /// `AnvilMenu.setItemName`.
-    pub fn rename(&mut self, name: &str) -> bool {
+    pub fn rename(&mut self, game_data: Option<&soulshale_gamedata::GameData>, name: &str) -> bool {
         if self.menu.kind != MenuKind::Anvil {
             return false;
         }
@@ -366,16 +362,16 @@ impl ContainerView<'_> {
             self.set_local(2, result);
         }
         self.menu.item_name = Some(filtered);
-        self.anvil_result();
+        self.anvil_result(game_data);
         true
     }
 
     /// `AnvilMenu.createResult` with `ANVIL_PREPARE` (Bukkit's `PrepareAnvilEvent`): plugins
     /// may replace the result and change the level cost.
-    fn anvil_result(&mut self) {
+    fn anvil_result(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         /// The highest level cost a plugin may set.
         const MAX_COST: i64 = 32767;
-        self.anvil_create_result();
+        self.anvil_create_result(game_data);
         if self.menu.plugin {
             return;
         }
@@ -397,8 +393,8 @@ impl ContainerView<'_> {
     }
 
     /// `AnvilMenu.createResult`.
-    fn anvil_create_result(&mut self) {
-        let Some(d) = data() else {
+    fn anvil_create_result(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+        let Some(d) = game_data else {
             return;
         };
         let e = &d.enchanting;
@@ -429,7 +425,8 @@ impl ContainerView<'_> {
                 Some(p) if p.is_removed(components::STORED_ENCHANTMENTS) => false,
                 _ => item::item_id(&addition) == items::ENCHANTED_BOOK,
             };
-            if item::is_damageable(&result) && e.is_valid_repair_item(&input, &addition) {
+            if item::is_damageable(&result) && e.is_valid_repair_item(game_data, &input, &addition)
+            {
                 let mut repair = item::damage(&result).min(item::max_damage(&result) / 4);
                 if repair <= 0 {
                     fail(self);
@@ -590,7 +587,7 @@ impl ContainerView<'_> {
     }
 
     /// `AnvilMenu.onTake`.
-    fn anvil_take(&mut self) {
+    fn anvil_take(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
         let cost = self.menu.data.first().copied().unwrap_or(0);
         if !self.menu.state.creative
             && let Some(xp) = self.xp.as_deref_mut()
@@ -605,18 +602,19 @@ impl ContainerView<'_> {
             } else {
                 self.set_local(1, ItemStack::EMPTY);
             }
-            self.workstation_changed();
+            self.workstation_changed(game_data);
         } else if !self.menu.only_renaming {
             self.set_local(1, ItemStack::EMPTY);
-            self.workstation_changed();
+            self.workstation_changed(game_data);
         }
         self.set_data(0, 0);
         self.set_local(0, ItemStack::EMPTY);
-        self.workstation_changed();
+        self.workstation_changed(game_data);
         // The anvil wears (12 %, the player's own random) unless the player is in creative.
         let pos = self.menu.pos;
         let state = self.level.block(pos);
-        let is_anvil = is_anvil_block(state);
+        let is_anvil =
+            self.menu.block != soulshale_data::block::ids::AIR && is_anvil_block(game_data, state);
         if !self.menu.state.creative && is_anvil && self.player_random_float() < 0.12 {
             use soulshale_data::block::ids;
             // The damage state it gets: 1 chipped, 2 damaged, 3 broken.
@@ -643,7 +641,7 @@ impl ContainerView<'_> {
                 _ => None,
             };
             if let Some(block) = damaged {
-                let new = soulshale_worldgen::behaviour::with_properties_of(block, state);
+                let new = soulshale_block::with_properties_of(block, state);
                 self.level
                     .set_block(pos, new, crate::level::update::CLIENTS);
                 self.level.level_event(None, 1030, pos, 0);
@@ -658,8 +656,8 @@ impl ContainerView<'_> {
 
     // --- Smithing --------------------------------------------------------------------------
 
-    fn smithing_result(&mut self) {
-        let Some(d) = data() else {
+    fn smithing_result(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+        let Some(d) = game_data else {
             return;
         };
         let (template, base, addition) = (self.local(0), self.local(1), self.local(2));
@@ -670,9 +668,13 @@ impl ContainerView<'_> {
     /// The crafted part of the `onTake` of the smithing table's and the stonecutter's result
     /// slot: `carried.onCraftedBy(player, count)` and `awardUsedRecipes` with the inputs
     /// (`recipe_crafted`, the recipe unlocked).
-    pub(super) fn workstation_crafted(&mut self, taken: &ItemStack) {
+    pub(super) fn workstation_crafted(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        taken: &ItemStack,
+    ) {
         use crate::advancements::award::Award;
-        let Some(d) = data() else {
+        let Some(d) = game_data else {
             return;
         };
         let (recipe, inputs) = match self.menu.kind {
@@ -700,14 +702,19 @@ impl ContainerView<'_> {
         }
         if let Some(id) = recipe {
             self.inv.awards.push(Award::Trigger(
-                crate::advancements::trigger::Event::RecipeCrafted(id.clone(), inputs),
+                crate::state::advancements::trigger::Event::RecipeCrafted(id.clone(), inputs),
             ));
             self.inv.awards.push(Award::Recipes(vec![id]));
         }
     }
 
     /// The `onTake` of a workstation's result slot.
-    pub(super) fn workstation_take(&mut self, _ctx: ClickContext, _drops: &mut Vec<Drop>) {
+    pub(super) fn workstation_take(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        _ctx: ClickContext,
+        _drops: &mut Vec<Drop>,
+    ) {
         let pos = self.menu.pos;
         match self.menu.kind {
             MenuKind::Stonecutter => {
@@ -716,10 +723,10 @@ impl ContainerView<'_> {
                     let mut rest = input;
                     rest.shrink(1);
                     self.set_local(0, rest.clone());
-                    self.workstation_changed();
+                    self.workstation_changed(game_data);
                     if !rest.is_empty() {
                         let selected = self.menu.data.first().copied().unwrap_or(-1);
-                        self.stonecutter_setup_result(selected);
+                        self.stonecutter_setup_result(game_data, selected);
                     }
                 }
                 let time = self.level.game_time();
@@ -729,11 +736,11 @@ impl ContainerView<'_> {
                     self.menu.last_sound = time;
                 }
             }
-            MenuKind::Anvil => self.anvil_take(),
+            MenuKind::Anvil => self.anvil_take(game_data),
             MenuKind::Grindstone => {
-                let xp = grindstone_experience(self);
+                let xp = grindstone_experience(game_data, self);
                 let at = crate::block::furnace::center(pos);
-                let cause = crate::paper_more::orb_cause(
+                let cause = crate::output::orb_cause(
                     crate::hooks::codes::xp_orb_reason::GRINDSTONE,
                     0,
                     self.menu.player,
@@ -742,7 +749,7 @@ impl ContainerView<'_> {
                 self.level.level_event(None, 1042, pos, 0);
                 self.set_local(0, ItemStack::EMPTY);
                 self.set_local(1, ItemStack::EMPTY);
-                self.workstation_changed();
+                self.workstation_changed(game_data);
             }
             MenuKind::Smithing => {
                 for i in 0..3 {
@@ -752,7 +759,7 @@ impl ContainerView<'_> {
                         self.set_local(i, s);
                     }
                 }
-                self.workstation_changed();
+                self.workstation_changed(game_data);
                 self.level.level_event(None, 1044, pos, 0);
             }
             _ => {}
@@ -766,6 +773,7 @@ impl ContainerView<'_> {
     )]
     pub(super) fn workstation_quick_move(
         &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
         index: usize,
         ctx: ClickContext,
         drops: &mut Vec<Drop>,
@@ -776,29 +784,29 @@ impl ContainerView<'_> {
         }
         let kind = self.menu.kind;
         if kind == MenuKind::Loom {
-            return self.loom_quick_move(index, ctx, drops);
+            return self.loom_quick_move(data, index, ctx, drops);
         }
         if kind == MenuKind::CartographyTable {
-            return self.cartography_quick_move(index, ctx, drops);
+            return self.cartography_quick_move(data, index, ctx, drops);
         }
         let mut stack = original.clone();
         if kind == MenuKind::Enchantment {
             let moved = if index < 2 {
-                super::move_to(self, &mut stack, 2, 38, true)
+                super::move_to(data, self, &mut stack, 2, 38, true)
             } else if item::item_id(&stack) == items::LAPIS_LAZULI {
-                super::move_to(self, &mut stack, 1, 2, true)
+                super::move_to(data, self, &mut stack, 1, 2, true)
             } else {
                 if !self.local(0).is_empty() {
                     return ItemStack::EMPTY;
                 }
                 let single = stack.split(1);
-                super::set_by_player(self, 0, single);
+                super::set_by_player(data, self, 0, single);
                 true
             };
             if !moved {
                 return ItemStack::EMPTY;
             }
-            return super::finish_quick_move(self, index, stack, &original, ctx, drops);
+            return super::finish_quick_move(data, self, index, stack, &original, ctx, drops);
         }
         let Some(result) = result_slot(kind) else {
             return ItemStack::EMPTY;
@@ -807,49 +815,49 @@ impl ContainerView<'_> {
         let inv_end = inv_start + 27;
         let use_end = inv_end + 9;
         let moved = if index == result {
-            let moved = super::move_to(self, &mut stack, inv_start, use_end, true);
+            let moved = super::move_to(data, self, &mut stack, inv_start, use_end, true);
             if moved && kind == MenuKind::Grindstone {
                 // `onQuickCraft` has no effect for these result slots.
             }
             moved
         } else if index < result {
-            super::move_to(self, &mut stack, inv_start, use_end, false)
+            super::move_to(data, self, &mut stack, inv_start, use_end, false)
         } else {
             match kind {
                 MenuKind::Stonecutter => {
-                    let accepted = data().is_some_and(|d| {
+                    let accepted = data.is_some_and(|d| {
                         d.recipes
                             .stonecutting
                             .iter()
                             .any(|r| r.ingredient.test(&stack))
                     });
                     if accepted {
-                        super::move_to(self, &mut stack, 0, 1, false)
+                        super::move_to(data, self, &mut stack, 0, 1, false)
                     } else if index < inv_end {
-                        super::move_to(self, &mut stack, inv_end, use_end, false)
+                        super::move_to(data, self, &mut stack, inv_end, use_end, false)
                     } else {
-                        super::move_to(self, &mut stack, inv_start, inv_end, false)
+                        super::move_to(data, self, &mut stack, inv_start, inv_end, false)
                     }
                 }
                 MenuKind::Grindstone => {
                     if !self.local(0).is_empty() && !self.local(1).is_empty() {
                         if index < inv_end {
-                            super::move_to(self, &mut stack, inv_end, use_end, false)
+                            super::move_to(data, self, &mut stack, inv_end, use_end, false)
                         } else {
-                            super::move_to(self, &mut stack, inv_start, inv_end, false)
+                            super::move_to(data, self, &mut stack, inv_start, inv_end, false)
                         }
                     } else {
-                        super::move_to(self, &mut stack, 0, 2, false)
+                        super::move_to(data, self, &mut stack, 0, 2, false)
                     }
                 }
                 _ => {
                     // `ItemCombinerMenu`: into the inputs if they take it.
-                    if self.can_move_into_inputs(&stack) {
-                        super::move_to(self, &mut stack, 0, result, false)
+                    if self.can_move_into_inputs(data, &stack) {
+                        super::move_to(data, self, &mut stack, 0, result, false)
                     } else if index < inv_end {
-                        super::move_to(self, &mut stack, inv_end, use_end, false)
+                        super::move_to(data, self, &mut stack, inv_end, use_end, false)
                     } else {
-                        super::move_to(self, &mut stack, inv_start, inv_end, false)
+                        super::move_to(data, self, &mut stack, inv_start, inv_end, false)
                     }
                 }
             }
@@ -857,7 +865,7 @@ impl ContainerView<'_> {
         if !moved {
             return ItemStack::EMPTY;
         }
-        let out = super::finish_quick_move(self, index, stack.clone(), &original, ctx, drops);
+        let out = super::finish_quick_move(data, self, index, stack.clone(), &original, ctx, drops);
         if kind == MenuKind::Stonecutter && index == result && !out.is_empty() && !stack.is_empty()
         {
             drops.push(Drop {
@@ -868,12 +876,16 @@ impl ContainerView<'_> {
         out
     }
 
-    fn can_move_into_inputs(&self, stack: &ItemStack) -> bool {
+    fn can_move_into_inputs(
+        &self,
+        data: Option<&soulshale_gamedata::GameData>,
+        stack: &ItemStack,
+    ) -> bool {
         match self.menu.kind {
             MenuKind::Smithing => {
-                (may_place(MenuKind::Smithing, 0, stack) && self.local(0).is_empty())
-                    || (may_place(MenuKind::Smithing, 1, stack) && self.local(1).is_empty())
-                    || (may_place(MenuKind::Smithing, 2, stack) && self.local(2).is_empty())
+                (may_place(data, MenuKind::Smithing, 0, stack) && self.local(0).is_empty())
+                    || (may_place(data, MenuKind::Smithing, 1, stack) && self.local(1).is_empty())
+                    || (may_place(data, MenuKind::Smithing, 2, stack) && self.local(2).is_empty())
             }
             _ => true,
         }
@@ -881,8 +893,12 @@ impl ContainerView<'_> {
 }
 
 /// `GrindstoneMenu.computeResult`.
-fn grindstone_result(input: &ItemStack, additional: &ItemStack) -> ItemStack {
-    let Some(d) = data() else {
+fn grindstone_result(
+    data: Option<&soulshale_gamedata::GameData>,
+    input: &ItemStack,
+    additional: &ItemStack,
+) -> ItemStack {
+    let Some(d) = data else {
         return ItemStack::EMPTY;
     };
     let e = &d.enchanting;
@@ -916,7 +932,10 @@ fn grindstone_result(input: &ItemStack, additional: &ItemStack) -> ItemStack {
     let mut out = input.with_count(count);
     if item::is_damageable(&out) {
         if durability != item::max_damage(&out) {
-            out.set_component(components::MAX_DAMAGE, enchant::write_int(durability));
+            out.set_component(
+                components::MAX_DAMAGE,
+                soulshale_gamedata::enchant::write_int(durability),
+            );
         }
         item::set_damage(&mut out, (durability - remaining).max(0));
     }
@@ -954,8 +973,11 @@ fn remove_non_curses(e: &Enchanting, mut stack: ItemStack) -> ItemStack {
 }
 
 /// The experience the grindstone gives for its inputs.
-fn grindstone_experience(view: &mut ContainerView<'_>) -> i32 {
-    let Some(d) = data() else {
+fn grindstone_experience(
+    data: Option<&soulshale_gamedata::GameData>,
+    view: &mut ContainerView<'_>,
+) -> i32 {
+    let Some(d) = data else {
         return 0;
     };
     let mut amount = 0;
@@ -1099,7 +1121,7 @@ impl ContainerView<'_> {
                         soulshale_base::BlockPos::new(pos.x + x / 2, pos.y + y, pos.z + z / 2);
                     // `enchantment_power_provider` (bookshelves) with a
                     // `enchantment_power_transmitter` (replaceable) block between.
-                    let tags = &soulshale_worldgen::behaviour::tags().blocks;
+                    let tags = &soulshale_block::tags().blocks;
                     if tags
                         .enchantment_power_provider
                         .contains(self.level.block(shelf))
@@ -1116,8 +1138,8 @@ impl ContainerView<'_> {
     }
 
     /// `EnchantmentMenu.slotsChanged`: the costs and clues of the three options.
-    fn enchantment_changed(&mut self) {
-        let Some(d) = data() else {
+    fn enchantment_changed(&mut self, game_data: Option<&soulshale_gamedata::GameData>) {
+        let Some(d) = game_data else {
             return;
         };
         let item = self.local(0);
@@ -1127,7 +1149,8 @@ impl ContainerView<'_> {
         let unenchanted = !item
             .patch()
             .is_some_and(|p| p.is_removed(components::ENCHANTMENTS))
-            && enchant::read(item.component(components::ENCHANTMENTS)).is_empty();
+            && soulshale_gamedata::enchant::read(item.component(components::ENCHANTMENTS))
+                .is_empty();
         if item.is_empty() || enchantable == 0 || !unenchanted {
             for i in 0..3 {
                 self.set_data(i, 0);
@@ -1224,14 +1247,8 @@ impl ContainerView<'_> {
         }
         for (i, (name, level, cost)) in offers.into_iter().enumerate() {
             costs[i] = cost;
-            let id = name.and_then(|n| {
-                let key = if n.contains(':') {
-                    n
-                } else {
-                    format!("minecraft:{n}")
-                };
-                e.list.iter().position(|info| info.name == key)
-            });
+            let id =
+                name.and_then(|n| e.list.iter().position(|info| is_identifier(&info.name, &n)));
             clues[i] = match id.and_then(|id| i32::try_from(id).ok()) {
                 Some(id) => (id, level),
                 None => (-1, -1),
@@ -1240,9 +1257,13 @@ impl ContainerView<'_> {
     }
 
     /// `EnchantmentMenu.clickMenuButton`.
-    fn enchant_button(&mut self, id: i32) -> bool {
+    fn enchant_button(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        id: i32,
+    ) -> bool {
         use crate::advancements::award::Award;
-        let Some(d) = data() else {
+        let Some(d) = game_data else {
             return false;
         };
         let Ok(slot) = usize::try_from(id) else {
@@ -1342,12 +1363,12 @@ impl ContainerView<'_> {
             .awards
             .push(Award::Stat(crate::stats::custom::ENCHANT_ITEM, 1));
         self.inv.awards.push(Award::Trigger(
-            crate::advancements::trigger::Event::EnchantedItem(enchanted, cost),
+            crate::state::advancements::trigger::Event::EnchantedItem(enchanted, cost),
         ));
         // `enchantmentSeed.set(player.getEnchantmentSeed())` before `slotsChanged`.
         let seed = self.enchantment_seed();
         self.set_data(3, seed);
-        self.enchantment_changed();
+        self.enchantment_changed(game_data);
         let pos = self.menu.pos;
         let pitch = self.level.random().next_float() * 0.1 + 0.9;
         let sound = crate::block::sound_id("block.enchantment_table.use");
@@ -1374,7 +1395,8 @@ fn enchantment_list(
     if enchantable <= 0 {
         return Vec::new();
     }
-    let mut results = crate::enchant::select_enchantment(e, random, item, cost, &e.table);
+    let mut results =
+        soulshale_gamedata::enchant::select_enchantment(e, random, item, cost, &e.table);
     let is_book = item::item_id(item) == items::BOOK;
     if is_book && results.len() > 1 {
         let len = i32::try_from(results.len()).unwrap_or(1);

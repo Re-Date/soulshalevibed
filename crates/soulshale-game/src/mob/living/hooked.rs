@@ -8,11 +8,6 @@ use soulshale_world::entity::EntityId;
 use crate::hook_events::Combuster;
 use crate::mob::Tick;
 
-/// `LivingEntity.heal(amount)` (Bukkit's `RegainReason.CUSTOM`).
-pub fn heal(t: &mut Tick<'_, '_>, amount: f32) {
-    heal_for(t, amount, crate::hook_events::regain_reason::CUSTOM);
-}
-
 /// `LivingEntity.heal(amount, reason)` with Bukkit's `EntityRegainHealthEvent`
 /// (`crate::hook_events::regain_reason`).
 pub fn heal_for(t: &mut Tick<'_, '_>, amount: f32, reason: u32) {
@@ -41,28 +36,29 @@ pub fn ignite_self(t: &mut Tick<'_, '_>, ticks: i32, by: Combuster) {
     let Some(ticks) = crate::hook_events::combust_of(Some(t.level), t.ents, id, ticks, by) else {
         return;
     };
-    if crate::mob::attack::ignite_mob(t.mob(), ticks) {
+    if crate::mob::attack::ignite_mob(t.level.game_data(), t.mob(), ticks) {
         t.core_mut().mark_data_dirty();
     }
 }
 
 /// `igniteForTicks` of `id` set by the entity `by` (Bukkit's `EntityCombustByEntityEvent`).
 pub fn ignite_by(
-    ents: &mut crate::entities::Entities,
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut crate::state::Entities,
     id: EntityId,
     ticks: i32,
     by: Option<EntityId>,
 ) {
     let by = Combuster::of(ents, by);
     if let Some(ticks) = crate::hook_events::combust_of(None, ents, id, ticks, by) {
-        crate::mob::attack::ignite(ents, id, ticks);
+        crate::mob::attack::ignite(data, ents, id, ticks);
     }
 }
 
 /// `heal` of the living entity `id` outside its tick, after Bukkit's `EntityRegainHealthEvent`.
 pub fn heal_entity(
-    level: &crate::level::Level,
-    ents: &mut crate::entities::Entities,
+    level: &crate::state::Level,
+    ents: &mut crate::state::Entities,
     id: EntityId,
     amount: f32,
     reason: u32,

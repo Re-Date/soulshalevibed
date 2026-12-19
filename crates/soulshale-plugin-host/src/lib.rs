@@ -23,6 +23,7 @@ mod children;
 mod commands;
 mod console;
 mod context;
+pub use context::{PlayerWorlds, with_player_worlds};
 pub mod crash;
 mod entry;
 mod events;
@@ -143,6 +144,21 @@ pub trait GlobalWorlds {
     /// that may use them and outside of every plugin call, so an owner that is in a plugin call
     /// finishes it first. The server gets the worlds back when it drops this value.
     fn lend(&mut self);
+    /// End exactly one cross-world session and release its owner.
+    fn close_remote(&mut self, _player: u128, _session: u64) -> bool {
+        false
+    }
+
+    /// Open a menu with a viewer and slot owner in distinct lent worlds.
+    fn open_remote(
+        &mut self,
+        _player: u128,
+        _target: &soulshale_abi::menu_targets::MenuTarget,
+        _name: &str,
+        _title: Text<'_>,
+    ) -> Result<u32, Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
 
     /// Runs `f` with a loaded world (after [`GlobalWorlds::lend`]);
     /// [`soulshale_abi::status::NOT_FOUND`] when there is none with that index.
@@ -151,6 +167,43 @@ pub trait GlobalWorlds {
         world: u32,
         f: &mut dyn FnMut(&mut dyn crate::api::World) -> Status,
     ) -> Status;
+
+    /// Save a loaded generation, optionally waiting for its writes.
+    fn save_now(&mut self, _world: soulshale_abi::WorldHandle, _flush: bool) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
+
+    /// Remove an idle extra generation, optionally after a confirmed save.
+    fn unload_now(
+        &mut self,
+        _world: soulshale_abi::WorldHandle,
+        _save: bool,
+    ) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
+
+    /// Fire a mode change before borrowing the player's world for the write.
+    fn change_mode(
+        &mut self,
+        _player: u128,
+        _value: &soulshale_abi::Value,
+    ) -> Option<Result<(), Status>> {
+        None
+    }
+
+    /// Transfer a player between two lent worlds before returning.
+    fn move_player_now(
+        &mut self,
+        _player: u128,
+        _to: &soulshale_abi::Location,
+    ) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
+
+    /// Confirm the records of all online sessions.
+    fn save_players_now(&mut self) -> Result<(), Status> {
+        Err(soulshale_abi::status::UNSUPPORTED)
+    }
 
     /// Opens an extra world now, created from `creator` when its folder holds none and
     /// `create`, and lends it as well; its world index (`world_open`). Its
@@ -300,6 +353,8 @@ pub(crate) struct Plugin {
     pub(crate) removed: AtomicBool,
     /// Its calls that may change what a session replay compares ([`PluginHost::interventions`]).
     pub(crate) writes: AtomicU64,
+    /// It holds an empty server awake (`lifecycle.keep_awake`), counted while it is enabled.
+    pub(crate) keeps_awake: AtomicBool,
 }
 
 impl std::fmt::Debug for Plugin {
@@ -473,11 +528,17 @@ pub(crate) struct Service {
     pub(crate) table: SendPtr,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum PermissionCheck {
+    Plain(abi::slots::PermissionFn),
+    Located(abi::slots::PermissionWithLocationFn),
+}
+
 /// The permission provider.
 #[derive(Debug)]
 pub(crate) struct PermissionProvider {
     pub(crate) plugin: u32,
-    pub(crate) check: abi::slots::PermissionFn,
+    pub(crate) check: PermissionCheck,
     pub(crate) user: SendPtr,
 }
 
@@ -885,6 +946,7 @@ impl PluginHost {
                 child_loading: AtomicBool::new(false),
                 removed: AtomicBool::new(false),
                 writes: AtomicU64::new(0),
+                keeps_awake: AtomicBool::new(false),
             }));
             local
         };
@@ -922,8 +984,20 @@ impl PluginHost {
             .collect()
     }
 
+    /// Whether an enabled plugin holds an empty server awake right now
+    /// (`lifecycle.keep_awake`, work in progress that a sleep would interrupt).
+    pub fn holds_awake(&self) -> bool {
+        self.inner
+            .plugins
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|p| p.enabled.load(Ordering::Acquire) && p.keeps_awake.load(Ordering::Relaxed))
+    }
+
     /// Ids of the enabled plugins that keep a server awake (`performance.sleep`): all but the
-    /// ones whose `plugin.toml` says `sleep-safe = true`.
+    /// ones whose `plugin.toml` says `sleep-safe = true`. Plugins a native plugin hosts (the
+    /// Paper/Spigot layer's) never say so: their schedulers expect ticks.
     pub fn plugins_keeping_awake(&self) -> Vec<String> {
         self.inner
             .plugins
@@ -1167,6 +1241,7 @@ impl PluginHost {
             child_loading: AtomicBool::new(false),
             removed: AtomicBool::new(false),
             writes: AtomicU64::new(0),
+            keeps_awake: AtomicBool::new(false),
         });
         if let Some(slot) = self
             .inner
@@ -1268,13 +1343,35 @@ impl PluginHost {
     /// Whether a player has a permission node: the permission provider decides; without one
     /// or when it does not decide, operators have every node.
     pub fn has_permission(&self, player: u128, node: &str, operator: bool) -> bool {
-        permissions::has_permission(&self.inner, player, node, operator)
+        self.has_permission_at(player, node, operator, None)
+    }
+
+    /// Checks a node with the player's original command location when available.
+    pub fn has_permission_at(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<Location>,
+    ) -> bool {
+        permissions::has_permission(&self.inner, player, node, operator, at)
     }
 
     /// The permission provider's explicit answer for a node, else the default a plugin
     /// registered for it; `None` when nobody decides it (the caller's own default applies).
     pub fn permission_answer(&self, player: u128, node: &str, operator: bool) -> Option<bool> {
-        permissions::permission_answer(&self.inner, player, node, operator)
+        self.permission_answer_at(player, node, operator, None)
+    }
+
+    /// The explicit answer with the player's original command location when available.
+    pub fn permission_answer_at(
+        &self,
+        player: u128,
+        node: &str,
+        operator: bool,
+        at: Option<Location>,
+    ) -> Option<bool> {
+        permissions::permission_answer(&self.inner, player, node, operator, at)
     }
 
     /// A plugin grants (`value`) or denies a node to a player until the server tick `until`

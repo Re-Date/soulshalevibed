@@ -6,6 +6,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{DecorationActions, Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_world::entity::{EntityId, Rotation};
@@ -18,9 +20,9 @@ use super::super::super::{MobData, Tick, WorldAction, physics};
 use super::super::Hurt;
 use super::raider::{self, Ignore};
 use super::{Gate, Goal, dirty, fam, look_at_player, st, st_mut};
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Entities;
+use crate::state::Level;
 
 /// The unit step of a `Direction` 3D id (down, up, north, south, west, east).
 pub fn step(face: u8) -> (i32, i32, i32) {
@@ -263,7 +265,7 @@ fn on_peek_change(t: &mut Tick<'_, '_>) {
             || t.ents.item(id).is_some_and(|d| d.no_physics)
             || t.ents
                 .player(id)
-                .is_some_and(crate::player::PlayerData::unseen)
+                .is_some_and(crate::state::PlayerData::unseen)
             || crate::mob::root_vehicle(t.ents, id) == root
         {
             continue;
@@ -274,7 +276,7 @@ fn on_peek_change(t: &mut Tick<'_, '_>) {
             .store
             .get(id)
             .map_or(soulshale_data::entity::ids::PLAYER, |e| e.kind());
-        if crate::decoration::ticks(kind) {
+        if Game::decoration_ticks(kind) {
             // `BlockAttachedEntity.move`: item frames and paintings break.
             t.cx.actions
                 .push(crate::mob::WorldAction::BreakDecoration(id));
@@ -302,7 +304,7 @@ pub const COVERED_ARMOR: &str = "minecraft:covered";
 pub fn set_raw_peek(t: &mut Tick<'_, '_>, amount: u8) {
     use crate::effect::Operation;
     use crate::effect::attribute::Attribute;
-    let events = crate::level::game_event::events();
+    let events = crate::game_events::events();
     let at = t.pos();
     let mut changed = t
         .mob()
@@ -323,7 +325,7 @@ pub fn set_raw_peek(t: &mut Tick<'_, '_>, amount: u8) {
     }
     if changed {
         let id = t.id;
-        crate::effect::living::sync_mob(t.ents, t.env.out, id);
+        crate::effect::living::sync_mob(&t.level.seeds, t.ents, t.env.out, id);
     }
     if st(t.mob_ref()).peek != amount {
         st_mut(t.mob()).peek = amount;
@@ -376,7 +378,7 @@ fn shoot_bullet(t: &mut Tick<'_, '_>, target: EntityId, avoid_axis: u8) {
         (b.min_z + b.max_z) / 2.0,
     );
     let mut d = MissileData::new(MissileKind::ShulkerBullet);
-    d.random_state = missile::new_projectile_random().state();
+    d.random_state = missile::new_projectile_random(&t.level.seeds).state();
     d.target = Some(target);
     d.target_uuid = t.ents.store.get(target).map(|e| e.uuid());
     // ints: [move direction (6 = none), steps, -, -]; vec: target deltas.
@@ -462,7 +464,7 @@ fn rotate_towards(from: f32, to: f32, max: f32) -> f32 {
 pub fn teleport_somewhere(
     level: &Level,
     ents: &mut Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    env: &mut crate::state::context::Env<'_>,
     cx: &mut super::super::super::MobContext,
     id: EntityId,
 ) -> bool {
@@ -528,7 +530,7 @@ pub fn teleport_somewhere(
             break;
         }
         if ents.remove_passenger(id).is_some() {
-            crate::riding::passenger_removed(ents, id);
+            Game::passenger_removed(ents, id);
         }
         if let Some(m) = ents.mob_mut(id) {
             let s = st_mut(m);
@@ -540,7 +542,7 @@ pub fn teleport_somewhere(
         if let Some(source) = ents
             .mob(id)
             .filter(|m| !m.silent)
-            .map(crate::mob::MobData::sound_source)
+            .map(crate::state::MobData::sound_source)
         {
             crate::mob::animal::sound_at(
                 ents,
@@ -559,9 +561,9 @@ pub fn teleport_somewhere(
             ));
             e.mark_data_dirty();
         }
-        crate::survival::game_event(
+        crate::output::game_event(
             env.out,
-            crate::level::game_event::events().teleport,
+            crate::game_events::events().teleport,
             Vec3::new(
                 f64::from(old.x) + 0.5,
                 f64::from(old.y) + 0.5,
@@ -609,7 +611,7 @@ pub fn after_hurt(h: &mut Hurt<'_, '_>, _amount: f32) {
     let by_bullet = h
         .env
         .types
-        .is(h.source.kind, crate::survival::damage::tag::IS_PROJECTILE)
+        .is(h.source.kind, crate::state::damage::tag::IS_PROJECTILE)
         && h.source.direct.is_some_and(|d| {
             h.ents
                 .missile(d)
@@ -650,9 +652,9 @@ fn hit_by_bullet(h: &mut Hurt<'_, '_>) {
     if h.env.random.next_float() < failure {
         return;
     }
-    let mut baby = MobData::new(Kind::Shulker, crate::mob::new_entity_seed());
+    let mut baby = MobData::new(Kind::Shulker, crate::seeds::new_entity_seed(&h.level.seeds));
     st_mut(&mut baby).color = color;
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&h.level.seeds);
     let id = super::super::super::spawn(
         h.ents,
         h.level.network_ids(),

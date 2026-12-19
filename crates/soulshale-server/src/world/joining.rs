@@ -4,18 +4,23 @@
 use super::*;
 
 impl ServerWorld {
-    /// Paper's `Player.saveData` on an online player of this world: its data file written from
-    /// the live state now ([`WorldPlayers::save_data`]), so a later
-    /// [`reload_player`](Self::reload_player) reads it. `false` for a player that is not in
-    /// this world.
-    ///
-    /// [`WorldPlayers::save_data`]: crate::players::WorldPlayers::save_data
-    pub(crate) fn save_player_data(&self, global: &Global, uuid: u128) -> bool {
+    /// Commit the live data file of an online player in this world.
+    pub(crate) fn save_player_data(&self, global: &Global, uuid: u128) -> std::io::Result<bool> {
         let Some(id) = self.level.entities.player_by_uuid(uuid) else {
-            return false;
+            return Ok(false);
         };
-        self.players.save_data(&self.level, Some(global), id);
-        true
+        self.players.save_data_now(&self.level, global, id)
+    }
+
+    pub(crate) fn restore_saved(
+        &mut self,
+        global: &Global,
+        player: u128,
+        stack: soulshale_game::item::ItemStack,
+        receipt: u128,
+    ) -> std::io::Result<bool> {
+        self.players
+            .restore_saved(&mut self.level, global, player, stack, receipt)
     }
 
     /// Paper's `Player.loadData` on an online player of this world: its saved data over the
@@ -205,21 +210,42 @@ impl ServerWorld {
         }
         let radius = i32::from(PREPARE_CHUNK_RADIUS);
         let chunks = &self.level.chunks;
-        let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.spawn_waiting)
-            .into_iter()
-            .partition(|(_, center, _)| {
-                (-radius..=radius).all(|dz| {
-                    (-radius..=radius)
-                        .all(|dx| chunks.is_full(ChunkPos::new(center.x + dx, center.z + dz)))
+        let mut finished = Vec::new();
+        for (ticket, center, arrival) in std::mem::take(&mut self.spawn_waiting) {
+            let mut ready = true;
+            let blocked = (-radius..=radius).any(|dz| {
+                (-radius..=radius).any(|dx| {
+                    let pos = ChunkPos::new(center.x + dx, center.z + dz);
+                    ready = ready && chunks.is_full(pos);
+                    !ready && chunks.blocked_by_refusal(pos)
                 })
             });
-        self.spawn_waiting = waiting;
-        if !ready.is_empty() {
+            if ready || blocked {
+                finished.push((ticket, arrival, blocked));
+            } else {
+                self.spawn_waiting.push((ticket, center, arrival));
+            }
+        }
+        if !finished.is_empty() {
             self.update_urgent_spawns();
         }
-        for (ticket, _, arrival) in ready {
-            self.place_player(global, frame, arrival);
-            // The player's own tickets hold the chunks now.
+        for (ticket, arrival, blocked) in finished {
+            if blocked {
+                let uuid = crate::player_list::Uuid(arrival.uuid);
+                log::warn!(
+                    "Cannot place {} in {}: unreadable spawn chunks",
+                    arrival.profile.name,
+                    self.dimension()
+                );
+                arrival.sink.kick(soulshale_protocol::text::Component::text(
+                    "Your spawn area cannot be read. Please contact the server administrator.",
+                ));
+                if let Some(entry) = global.roster.players.remove(uuid) {
+                    crate::plugins::connection_close(&**frame, &entry);
+                }
+            } else {
+                self.place_player(global, frame, arrival);
+            }
             self.level.chunks.remove_ticket(ticket);
         }
     }
@@ -254,8 +280,8 @@ impl ServerWorld {
                 .world
                 .level
                 .rules()
-                .get(soulshale_game::survival::rules::Rule::RESPAWN_RADIUS);
-            soulshale_game::survival::respawn::find_spawn(
+                .get(soulshale_game::survival::Rule::RESPAWN_RADIUS);
+            soulshale_game::survival::find_spawn(
                 &mut self.level,
                 soulshale_base::BlockPos::containing(spawn.x, spawn.y, spawn.z),
                 radius,

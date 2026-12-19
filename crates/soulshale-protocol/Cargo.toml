@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 soulshale-base.workspace = true
 soulshale-data.workspace = true
-soulshale-nbt.workspace = true
+soulshale-nbt = { workspace = true, features = ["json"] }
 soulshale-macros.workspace = true
 soulshale-platform.workspace = true
 aes.workspace = true
@@ -78,3 +78,6 @@ expect_used = "deny"
 indexing_slicing = "deny"
 arithmetic_side_effects = "deny"
 as_conversions = "deny"
+
+[features]
+embedding = ["soulshale-base/embedding"]

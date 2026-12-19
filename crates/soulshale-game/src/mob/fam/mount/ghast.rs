@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, RidingActions};
+
 use soulshale_base::random::RandomSource;
 use soulshale_base::{Aabb, BlockPos, Vec3};
 use soulshale_nbt::Compound;
@@ -16,43 +18,19 @@ use soulshale_protocol::packets::play::clientbound::SoundSource;
 use soulshale_world::entity::EntityId;
 
 use super::{Goal, State, encode_ageable, load_ageable, save_ageable};
+use crate::entity_data::DataWriter;
 use crate::item::EquipmentSlot;
-use crate::level::Level;
 use crate::mob::animal::{self, Interaction};
 use crate::mob::fam::{FamGoal, Interact};
 use crate::mob::goals;
 use crate::mob::nav::{LookKind, MoveKind, NavKind, NavVariant, Operation};
 use crate::mob::{MobData, Tick};
-use crate::player::encode::DataWriter;
+use crate::state::Level;
 
 /// `BABY_SCALE`.
 pub const BABY_SCALE: f32 = 0.2375;
 
-/// The happy ghast part of a mob.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct HappyGhast {
-    pub leash_holder_time: i32,
-    /// `serverStillTimeout`.
-    pub still_timeout: i32,
-    /// `IS_LEASH_HOLDER`.
-    pub leash_holder: bool,
-    /// `GhastMoveControl.floatDuration`.
-    pub float_duration: i32,
-}
-
-/// A goal of the adult.
-#[derive(Clone, Copy, Debug)]
-pub enum GhastGoal {
-    /// `HappyGhastFloatGoal`.
-    Float,
-    /// `TemptGoal.ForNonPathfinders(this, 1.0, ..., false, 7.0)`.
-    Tempt {
-        player: Option<EntityId>,
-        calm_down: i32,
-    },
-    /// `Ghast.RandomFloatAroundGoal(this, 16)`.
-    RandomFloat,
-}
+pub use crate::state::mob::fam::mount::ghast::{GhastGoal, HappyGhast};
 
 fn ghast(m: &MobData) -> HappyGhast {
     match super::state(m) {
@@ -93,7 +71,7 @@ pub fn new_ghastling(seed: i64) -> MobData {
     super::ai::happy_ghast_brain(&mut m);
     m.random = now;
     m.baby = true;
-    m.age = -24000;
+    m.age = crate::mob::age_lock::baby_start_age(m.kind);
     setup_for_age(&mut m);
     register_goals(&mut m);
     m
@@ -252,7 +230,7 @@ fn player_above(t: &Tick<'_, '_>) -> bool {
 }
 
 /// [`player_above`] of the happy ghast `id`.
-fn player_above_of(ents: &crate::entities::Entities, id: EntityId) -> bool {
+fn player_above_of(ents: &crate::state::Entities, id: EntityId) -> bool {
     let (Some(m), Some(e)) = (ents.mob(id), ents.store.get(id)) else {
         return false;
     };
@@ -302,8 +280,8 @@ fn player_above_of(ents: &crate::entities::Entities, id: EntityId) -> bool {
 /// `HappyGhast.addPassenger`, before the passenger is added (`first`: it had none): the
 /// goggles come down and the still timeout ends (or is capped at 10 with a player on top).
 pub fn add_passenger(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     id: EntityId,
     first: bool,
 ) {
@@ -320,7 +298,7 @@ pub fn add_passenger(
 }
 
 /// `HappyGhast.addPassenger` after `super.addPassenger`: the still timeout.
-pub fn passenger_added(ents: &mut crate::entities::Entities, id: EntityId) {
+pub fn passenger_added(ents: &mut crate::state::Entities, id: EntityId) {
     let above = player_above_of(ents, id);
     set_still_timeout(ents, id, |s| if above { s.min(10) } else { 0 });
 }
@@ -328,8 +306,8 @@ pub fn passenger_added(ents: &mut crate::entities::Entities, id: EntityId) {
 /// `HappyGhast.removePassenger`: a still timeout of 10; once empty the home is cleared and
 /// the goggles go up.
 pub fn passenger_removed(
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
     id: EntityId,
 ) {
     set_still_timeout(ents, id, |_| 10);
@@ -350,11 +328,7 @@ pub fn passenger_removed(
     }
 }
 
-fn set_still_timeout(
-    ents: &mut crate::entities::Entities,
-    id: EntityId,
-    f: impl FnOnce(i32) -> i32,
-) {
+fn set_still_timeout(ents: &mut crate::state::Entities, id: EntityId, f: impl FnOnce(i32) -> i32) {
     let Some(m) = ents.mob_mut(id) else {
         return;
     };
@@ -542,7 +516,11 @@ fn block_traversal_possible(
     if !careful {
         return no_collisions;
     }
-    if crate::mob::spawn::in_block_tag(state, "minecraft:happy_ghast_avoids") {
+    if crate::mob::spawn::in_block_tag(
+        t.level.game_data(),
+        state,
+        soulshale_data::tags::block::HAPPY_GHAST_AVOIDS,
+    ) {
         return false;
     }
     let fluid = state.fluid_state();
@@ -674,7 +652,7 @@ pub fn interact(ix: &mut Interact<'_, '_>) -> Interaction {
     };
     if harnessed(m) && !ix.sneaking {
         // `doPlayerRide`; `addPassenger` plays the goggles sound.
-        crate::riding::start_riding(ix.ents, ix.env, ix.player, ix.target, false);
+        Game::start_riding(ix.ents, ix.env, ix.player, ix.target, false);
         return Interaction::Success;
     }
     animal::animal_interact(ix.ents, ix.env, ix.player, ix.target, ix.hand, ix.stack)
@@ -717,13 +695,13 @@ pub fn goal_every_tick(g: &GhastGoal) -> bool {
 
 /// The items that tempt a happy ghast: `#happy_ghast_tempt_items` for adults without a
 /// harness, else the food.
-fn tempts(m: &MobData, item: u16) -> bool {
+fn tempts(data: Option<&soulshale_gamedata::GameData>, m: &MobData, item: u16) -> bool {
     let tag = if !harnessed(m) && !m.baby {
-        "minecraft:happy_ghast_tempt_items"
+        soulshale_data::tags::item::HAPPY_GHAST_TEMPT_ITEMS
     } else {
-        "minecraft:happy_ghast_food"
+        soulshale_data::tags::item::HAPPY_GHAST_FOOD
     };
-    crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
+    data.is_some_and(|d| d.tags.item(item, tag))
 }
 
 /// The nearest player within the tempt range (16) holding a tempting item.
@@ -744,7 +722,7 @@ fn tempting_player(t: &Tick<'_, '_>) -> Option<EntityId> {
             .iter()
             .any(|&s| {
                 let st = pd.inventory.equipment(s);
-                !st.is_empty() && tempts(t.mob_ref(), st.item)
+                !st.is_empty() && tempts(t.level.game_data(), t.mob_ref(), st.item)
             });
         if !holds {
             return;
@@ -934,7 +912,7 @@ mod tests {
         assert_eq!(m.move_ctl.kind, MoveKind::Custom);
         let mut b = MobData::new(Kind::HappyGhast, 1);
         b.baby = true;
-        b.age = -24000;
+        b.age = crate::mob::age_lock::baby_start_age(b.kind);
         setup_for_age(&mut b);
         register_goals(&mut b);
         assert!(b.goals.slots.is_empty());

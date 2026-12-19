@@ -1,13 +1,13 @@
 //! The data slots of container menus (`ContainerData`) as plugins read and change them, and the
 //! anvil fields plugins set (Bukkit's `InventoryView` subtypes such as `AnvilView`).
 
+use soulshale_block::PosExt;
 use soulshale_world::entity::EntityId;
-use soulshale_worldgen::behaviour::PosExt;
 
 use super::{ContainerMenu, MenuKind, Storage, with_player};
 use crate::block::beacon;
-use crate::effect::MobEffect;
 use crate::level::{BlockEntity, Level};
+use soulshale_item::effect::MobEffect;
 
 /// The level cost from which an anvil gives no result outside creative mode (`AnvilMenu`'s
 /// "too expensive" limit).
@@ -24,6 +24,9 @@ fn block_entity<'a>(menu: &ContainerMenu, level: &'a Level) -> Option<&'a BlockE
 /// `ContainerData.get` of a menu: block-backed menus read their block entity, the others their
 /// own data slots.
 pub(super) fn data(menu: &ContainerMenu, level: &Level, index: usize) -> i32 {
+    if super::detached::changed(menu, level) || menu.plugin && menu.storage == Storage::Local {
+        return menu.data.get(index).copied().unwrap_or_default();
+    }
     let be = || block_entity(menu, level);
     match menu.kind {
         MenuKind::Furnace(_) => match be() {
@@ -67,6 +70,13 @@ fn decode_effect(value: i32) -> Option<MobEffect> {
 fn set_data(menu: &mut ContainerMenu, level: &mut Level, index: usize, value: i32) -> bool {
     if index >= menu.kind.data_count() {
         return false;
+    }
+    if menu.plugin
+        && menu.storage == Storage::Local
+        && let Some(slot) = menu.data.get_mut(index)
+    {
+        *slot = value;
+        return true;
     }
     let pos = match menu.storage {
         Storage::Block(pos) => Some(pos),
@@ -150,6 +160,9 @@ pub fn set_open_menu_data(
 ) -> Option<bool> {
     with_player(level, player, |inv, level, _, _, _, _| {
         let mut menu = inv.container.take()?;
+        if menu.remote.is_none() {
+            super::detached::refresh(&mut menu, level);
+        }
         let set = set_data(&mut menu, level, index, value);
         inv.container = Some(menu);
         Some(set)
@@ -157,16 +170,7 @@ pub fn set_open_menu_data(
     .flatten()
 }
 
-/// The anvil fields of a menu (`AnvilView`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnvilFields {
-    /// `repairItemCountCost`.
-    pub repair_item_count_cost: i32,
-    /// The "too expensive" limit.
-    pub maximum_repair_cost: i32,
-    /// Combined enchantments may exceed their maximum level.
-    pub bypass_enchantment_level_restriction: bool,
-}
+pub use crate::state::menu::container::data::AnvilFields;
 
 impl Default for AnvilFields {
     fn default() -> Self {
@@ -227,7 +231,7 @@ pub fn merchant_menu(level: &Level, player: EntityId) -> Option<(Option<EntityId
 /// stonecutter comes from (`ResultContainer.getRecipeUsed`); `None` without one.
 pub fn menu_recipe(level: &Level, player: EntityId) -> Option<String> {
     let menu = open_container(level, player)?;
-    let d = crate::player::play::game_data()?;
+    let d = level.game_data()?;
     let local = |i: usize| menu.local.get(i).cloned().unwrap_or_default();
     match menu.kind {
         MenuKind::Crafting => {

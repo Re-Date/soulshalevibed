@@ -38,7 +38,14 @@ impl Connection {
         let mut rest = None;
         let mut packets = taken.drain(..);
         while let Some(inbound) = packets.next() {
-            if !disconnected && self.waits_for_actions(&inbound.packet) {
+            if !disconnected
+                && (self.waits_for_actions(&inbound.packet)
+                    || self.movement.needs_move_effects(
+                        &inbound.packet,
+                        ctx,
+                        state.body.fall_flying,
+                    ))
+            {
                 rest = Some(
                     std::iter::once(inbound)
                         .chain(packets.by_ref())
@@ -47,7 +54,7 @@ impl Connection {
                 break;
             }
             if let Some(recorded) = &mut self.recorded {
-                recorded.push(inbound.packet.clone());
+                recorded.packets.push(inbound.packet.clone());
             }
             play.actor.pos = state.body.pos;
             play.level.actor_moved(state.body.pos);
@@ -57,8 +64,14 @@ impl Connection {
             play.actor.sneaking = state.shift_key_down;
             let deferred = play.hooks.deferred_writes();
             let dropped = play.drops.len();
+            #[cfg(feature = "test-support")]
+            let block_use = matches!(inbound.packet, ServerboundPlay::UseItemOn(_));
             if let Err(Kick(reason)) = self.handle(inbound.packet, state, ctx, chat, play) {
                 return Handled::Kick(reason);
+            }
+            #[cfg(feature = "test-support")]
+            if block_use {
+                self.play.direct_block_use = false;
             }
             if play.drops.len() > dropped {
                 let a = &play.actor;
@@ -67,7 +80,13 @@ impl Connection {
             // A plugin deferred a change in this packet's events (it could not write while
             // the packets are handled): the next packets wait for it until the next tick, so
             // they do not act on what it changed (a cancelled click paid twice).
-            if !disconnected && play.hooks.deferred_writes() != deferred {
+            if !disconnected
+                && (play.hooks.deferred_writes() != deferred
+                    || play.inventory.container.as_ref().is_some_and(|m| {
+                        m.pending_action.is_some()
+                            || m.remote.as_ref().is_some_and(|q| !q.is_empty())
+                    }))
+            {
                 self.inbound.put_back(packets.by_ref());
                 break;
             }
@@ -96,7 +115,14 @@ impl Connection {
         if self.taken_ahead.is_none() {
             self.put_back_waiting();
             self.taken.clear();
-            self.taken_ahead = Some(self.inbound.take(budget, &mut self.taken).is_err());
+            let result = self.inbound.take_with_drops(budget, &mut self.taken);
+            self.taken_ahead = Some(result.is_err());
+            let ticks = &mut self.movement.dropped_position_ticks;
+            *ticks = if result == Ok(true) {
+                ticks.saturating_add(1)
+            } else {
+                0
+            };
         }
     }
 
@@ -121,7 +147,7 @@ impl Connection {
                 continue;
             }
             if let Some(recorded) = &mut self.recorded {
-                recorded.push(inbound.packet.clone());
+                recorded.packets.push(inbound.packet.clone());
             }
             // `resetLastActionTime` of `tryHandleChat`, as in [`Connection::handle`].
             let acts = match inbound.packet {
@@ -166,6 +192,19 @@ impl Connection {
     /// the inventory at once (drops, menus, picks, item uses), while a queued action still
     /// acts on the stacks as they were when its packet came.
     pub(super) fn waits_for_actions(&self, packet: &ServerboundPlay) -> bool {
+        if self.entity_actions.is_empty() {
+            return false;
+        }
+        // A later position must not change the reach of an earlier interaction.
+        if matches!(
+            packet,
+            ServerboundPlay::MovePlayerPos(_) | ServerboundPlay::MovePlayerPosRot(_)
+        ) {
+            return self
+                .entity_actions
+                .iter()
+                .any(|a| matches!(a, EntityAction::Interact { .. }));
+        }
         changes_inventory(packet) && self.entity_actions.iter().any(EntityAction::uses_inventory)
     }
 
@@ -253,6 +292,71 @@ mod tests {
     use super::super::{ChatContext, Connection};
     use crate::player::ChatRequest;
     use crate::player::chat::ChatSettings;
+
+    #[test]
+    fn filtered_spectator_positions_resync_only_after_repeated_drops() {
+        use soulshale_base::Vec3;
+        use soulshale_protocol::packets::play::serverbound::{MoveFlags, MovePlayerPos};
+        let (tx, inbound) = inbound_queue(8);
+        let pos = Vec3::new(9219.5, 102.0, -4377.5);
+        let mut conn = Connection::new(
+            std::sync::Arc::new(crate::player::NoSink),
+            inbound,
+            pos,
+            false,
+            false,
+            &ChatSettings::default(),
+            std::sync::Arc::default(),
+        );
+        conn.movement.mark_client_loaded();
+        let mut body = crate::player::Body {
+            pos,
+            velocity: Vec3::ZERO,
+            y_rot: 90.0,
+            x_rot: 0.0,
+            on_ground: false,
+            horizontal_collision: false,
+            fall_flying: false,
+        };
+        let mut tick = |free_flight| {
+            conn.movement.tick(&body);
+            conn.take_tick(8);
+            conn.taken_ahead = None;
+            conn.movement
+                .sync_filtered_flight(free_flight, &mut body, conn.sink.as_ref());
+            conn.movement.pending_teleport()
+        };
+        for _ in 0..4 {
+            tx.position_dropped();
+            assert_eq!(tick(false), None);
+        }
+        for _ in 0..8 {
+            tx.position_dropped();
+        }
+        assert_eq!(tick(true), None);
+        tx.position_dropped();
+        assert!(tx.try_send(Inbound {
+            seq: 1,
+            packet: ServerboundPlay::MovePlayerPos(MovePlayerPos {
+                x: pos.x,
+                y: pos.y,
+                z: pos.z,
+                flags: MoveFlags::default(),
+            }),
+        }));
+        assert_eq!(tick(true), None);
+        for _ in 0..2 {
+            tx.position_dropped();
+            assert_eq!(tick(true), None);
+        }
+        tx.position_dropped();
+        let correction = tick(true);
+        assert_eq!(correction.map(|(_, target)| target), Some(pos));
+        for _ in 0..4 {
+            tx.position_dropped();
+            assert_eq!(tick(true), correction);
+        }
+    }
 
     /// A command sent right after a block use in the same tick runs first, as Vanilla runs
     /// commands between ticks and block uses at the next tick's start (a probe of the flint

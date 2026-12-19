@@ -119,18 +119,13 @@ pub(super) fn set_clock(global: &dyn PluginFrame, clock: Key, info: &ClockInfo) 
 pub(super) fn structure_at(w: &PluginWorld<'_>, pos: AbiPos, structure: &str) -> Result<bool> {
     let level = w.0.level();
     let pos = at(pos);
-    let structure = if structure.contains(':') {
-        std::borrow::Cow::Borrowed(structure)
-    } else {
-        std::borrow::Cow::Owned(format!("minecraft:{structure}"))
-    };
     let name = level
         .generation
         .as_ref()
         .and_then(|g| {
             let terrain = g.terrain();
             let registry = terrain.structures();
-            let id = registry.structure_id(&structure)?;
+            let id = registry.structure_id(structure)?;
             Some(registry.structure(id).name.clone())
         })
         .ok_or_else(|| Error::not_found("no such structure"))?;
@@ -138,7 +133,7 @@ pub(super) fn structure_at(w: &PluginWorld<'_>, pos: AbiPos, structure: &str) ->
         return Err(Error::new(status::NOT_LOADED, "the chunk is not loaded"));
     }
     let mut found = false;
-    soulshale_game::mob::structures::StructureIndex::default().structures_at_of(
+    soulshale_game::mob::StructureIndex::default().structures_at_of(
         level,
         pos,
         None,

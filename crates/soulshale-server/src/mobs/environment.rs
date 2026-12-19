@@ -1,7 +1,6 @@
 //! The tick's environment of a world's mobs.
 
-use soulshale_game::level::Level;
-use soulshale_game::level::attributes::LevelEnvironment;
+use soulshale_game::level::{Level, LevelEnvironment};
 use soulshale_game::mob::Environment;
 
 use super::dimension_facts;
@@ -79,7 +78,7 @@ pub(super) fn environment_with(
         nether_portal_spawns_piglins: facts.nether_portal_spawns_piglins,
         ..Environment::default()
     };
-    env.set_attributes(&level.attribute_inputs);
+    env.set_attributes(level.game_data(), &level.attribute_inputs);
     env.has_sky_light = facts.has_sky_light;
     env.has_fixed_time = facts.has_fixed_time;
     env.has_ceiling = facts.has_ceiling;

@@ -35,19 +35,19 @@ pub fn vehicle_create(
     vehicle: u128,
     vehicle_type: &str,
     player: u128,
+    data: &mut soulshale_nbt::Compound,
 ) -> bool {
     if !hooks.wants(EventKind::VehicleCreate) {
         return true;
     }
-    hooks.cancellable(
-        world,
-        Event {
-            entity: vehicle,
-            entity_type: vehicle_type.to_owned(),
-            player,
-            ..Event::new(EventKind::VehicleCreate)
-        },
-    )
+    let mut event = Event {
+        entity: vehicle,
+        entity_type: vehicle_type.to_owned(),
+        player,
+        ..Event::new(EventKind::VehicleCreate)
+    };
+    hooks.event_spawn(world, &mut event, data);
+    !event.cancelled
 }
 
 /// `VehicleDamageEvent`: `vehicle` is about to take `damage` of `damage_type` from `attacker`
@@ -465,6 +465,7 @@ pub fn enchant_prepare(
 /// set, `None` when cancelled (the client is corrected).
 pub fn creative_slot(
     hooks: &dyn GameHooks,
+    world: HookWorld<'_>,
     player: u128,
     slot: i32,
     stack: ItemStack,
@@ -478,7 +479,7 @@ pub fn creative_slot(
         item: item_snbt(&stack),
         ..Event::new(EventKind::InventoryCreative)
     };
-    hooks.event(HookWorld::NONE, &mut ev);
+    hooks.event(world, &mut ev);
     if ev.cancelled {
         return None;
     }

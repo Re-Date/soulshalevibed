@@ -48,50 +48,12 @@ pub enum Grant {
     Revoke,
 }
 
-/// Asked before a criterion is granted (Paper's `PlayerAdvancementCriterionGrantEvent`) with
-/// the advancement's id and the criterion's name; `false` keeps the criterion open.
-#[derive(Clone)]
-pub struct GrantGate(pub Arc<GrantFn>);
-
-/// The function of a [`GrantGate`].
-pub type GrantFn = dyn Fn(&str, &str) -> bool + Send + Sync;
+pub use crate::state::advancements::progress::{GrantFn, GrantGate, PlayerAdvancements};
 
 impl std::fmt::Debug for GrantGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("GrantGate")
     }
-}
-
-/// A player's advancement progress.
-#[derive(Debug)]
-pub struct PlayerAdvancements {
-    set: Arc<Advancements>,
-    /// Obtained times (epoch milliseconds) of the criteria of advancements with progress.
-    progress: FxHashMap<u32, Box<[Option<i64>]>>,
-    visible: Vec<bool>,
-    changed: BTreeSet<u32>,
-    roots_to_update: BTreeSet<u32>,
-    first_packet: bool,
-    selected_tab: Option<u32>,
-    /// Unfinished criteria by trigger type (`activeTriggers`).
-    listeners: Vec<BTreeSet<(u32, u16)>>,
-    /// The most criteria each trigger type's `HashMap` held since it was made: its table size,
-    /// which orders the awards of one trigger.
-    listener_peak: Vec<usize>,
-    /// Events fired by the game since the last [`process`](Self::process).
-    events: Vec<Event>,
-    /// Advancements completed since the last [`take_completed`](Self::take_completed).
-    completed: Vec<u32>,
-    /// The inventory as the listener last saw it (`lastSlots` of its slots).
-    seen_inventory: Vec<ItemStack>,
-    /// Damage and deaths of the player whose triggers need the world's entities
-    /// ([`super::view::resolve_combat`]).
-    pub combat: Vec<super::view::PendingCombat>,
-    /// `currentExplosionCause`: the view of what caused the last explosion that hit the
-    /// player, kept until the player starts to fall.
-    pub explosion_cause: Option<super::trigger::Snapshot>,
-    /// The plugins' say on granted criteria; `None` grants them all.
-    pub grant_gate: Option<GrantGate>,
 }
 
 impl PlayerAdvancements {
@@ -479,14 +441,24 @@ impl PlayerAdvancements {
     }
 
     /// Evaluates the queued events, then `extra`.
-    pub fn process(&mut self, extra: impl IntoIterator<Item = Event>, ctx: &TriggerContext<'_>) {
+    pub fn process(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        extra: impl IntoIterator<Item = Event>,
+        ctx: &TriggerContext<'_>,
+    ) {
         for event in std::mem::take(&mut self.events).into_iter().chain(extra) {
-            self.fire(&event, ctx);
+            self.fire(game_data, &event, ctx);
         }
     }
 
     /// `SimpleCriterionTrigger.trigger`: awards every listening criterion the event meets.
-    pub fn fire(&mut self, event: &Event, ctx: &TriggerContext<'_>) {
+    pub fn fire(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        event: &Event,
+        ctx: &TriggerContext<'_>,
+    ) {
         let Some(listeners) = self.listeners.get(event.kind().index()) else {
             return;
         };
@@ -506,7 +478,7 @@ impl PlayerAdvancements {
             .filter(|&(a, c)| {
                 set.get(a)
                     .and_then(|a| a.criteria.get(usize::from(c)))
-                    .is_some_and(|c| c.conditions.matches(event, &ctx))
+                    .is_some_and(|c| c.conditions.matches(data, event, &ctx))
             })
             .collect();
         // The listeners are a `HashMap` by `TriggerInstanceKey(advancement, criterion)`, filled
@@ -517,7 +489,7 @@ impl PlayerAdvancements {
                 .get(event.kind().index())
                 .copied()
                 .unwrap_or(0);
-            crate::entities::java_hash_order_sized(&mut matched, peak, |&(a, c)| {
+            crate::state::entities::java_hash_order_sized(&mut matched, peak, |&(a, c)| {
                 set.get(a).map_or(0, |a| {
                     let name = a
                         .criteria
@@ -567,7 +539,7 @@ impl PlayerAdvancements {
             .map(|(c, criterion)| (criterion.name.clone(), self.criterion_time(index, c)))
             .collect();
         // `AdvancementProgress.criteria` is a `HashMap` filled in the requirements' order.
-        crate::entities::java_hash_order_by(&mut criteria, |(name, _)| name.as_str());
+        crate::state::entities::java_hash_order_by(&mut criteria, |(name, _)| name.as_str());
         Some(AdvancementProgress {
             id: Identifier::new(&a.id).ok()?,
             criteria,
@@ -616,9 +588,9 @@ impl PlayerAdvancements {
                 .filter_map(|i| self.progress_entry(i))
                 .collect();
             // The packet's lists are a `HashMap` and `HashSet`s by `Identifier`.
-            crate::entities::java_hash_order_by_code(&mut progress, |p| id_hash(&p.id));
-            crate::entities::java_hash_order_by_code(&mut added, |a| id_hash(&a.id));
-            crate::entities::java_hash_order_by_code(&mut removed, id_hash);
+            crate::state::entities::java_hash_order_by_code(&mut progress, |p| id_hash(&p.id));
+            crate::state::entities::java_hash_order_by_code(&mut added, |a| id_hash(&a.id));
+            crate::state::entities::java_hash_order_by_code(&mut removed, id_hash);
             if !progress.is_empty() || !added.is_empty() || !removed.is_empty() {
                 packet = Some(UpdateAdvancements {
                     reset: self.first_packet,
@@ -662,7 +634,7 @@ impl PlayerAdvancements {
 /// `TriggerInstanceKey.hashCode` (a record: `31 * advancement + criterion`) of an advancement
 /// id (`namespace:path`) and a criterion name.
 fn trigger_key_hash(id: &str, criterion: &str) -> i32 {
-    let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+    let (namespace, path) = soulshale_data::registry::split_identifier(id);
     let hash = soulshale_base::math::java_string_hash;
     let id = 31i32.wrapping_mul(hash(namespace)).wrapping_add(hash(path));
     31i32.wrapping_mul(id).wrapping_add(hash(criterion))
@@ -672,6 +644,20 @@ fn id_hash(id: &Identifier) -> i32 {
     31i32
         .wrapping_mul(soulshale_base::math::java_string_hash(id.namespace()))
         .wrapping_add(soulshale_base::math::java_string_hash(id.path()))
+}
+
+impl soulshale_gamedata::advancements::predicate::AdvancementProgress for PlayerAdvancements {
+    fn done(&self, id: &str) -> Option<bool> {
+        let index = self.advancements().index(id)?;
+        Some(self.is_done(index))
+    }
+
+    fn criterion_done(&self, id: &str, criterion: &str) -> Option<bool> {
+        let set = self.advancements();
+        let index = set.index(id)?;
+        let c = set.get(index)?.criterion(criterion)?;
+        Some(PlayerAdvancements::criterion_done(self, index, c))
+    }
 }
 
 #[cfg(test)]

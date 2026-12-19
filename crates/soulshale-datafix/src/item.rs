@@ -6,6 +6,7 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use soulshale_data::registry::qualify;
 use soulshale_nbt::{Compound, Tag};
 
 use super::tables::{ITEM_TO_BLOCK_ENTITY, ITEM_TO_ENTITY, MODIFIER_IDS};
@@ -417,7 +418,7 @@ pub(super) fn attribute_prefix(id: &str) -> Option<String> {
             namespaced
                 .strip_prefix("minecraft:")
                 .and_then(|path| path.strip_prefix(prefix))
-                .map(|rest| format!("minecraft:{rest}"))
+                .map(|rest| qualify(rest).into_owned())
         })
 }
 
@@ -472,13 +473,7 @@ pub(super) fn modifier_ids(modifiers: Vec<Tag>) -> Vec<Tag> {
         let Tag::Compound(modifier) = modifier else {
             continue;
         };
-        let uuid = match modifier.get("uuid") {
-            Some(Tag::IntArray(ints)) if ints.len() == 4 => Some(
-                ints.iter()
-                    .fold(0u128, |acc, &i| acc << 32 | u128::from(i.cast_unsigned())),
-            ),
-            _ => None,
-        };
+        let uuid = modifier.get_uuid("uuid");
         let name = get_str(&modifier, "name").unwrap_or("").to_owned();
         let by_uuid = uuid.and_then(|u| MODIFIER_IDS.iter().find(|(id, _)| *id == u));
         let by_name = NAMES.iter().find(|(n, _)| *n == name).map(|(_, id)| *id);

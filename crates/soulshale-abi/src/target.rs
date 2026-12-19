@@ -30,5 +30,7 @@ const fn triple() -> &'static str {
         "aarch64-pc-windows-msvc": "aarch64", "windows", "msvc";
         "x86_64-pc-windows-gnu": "x86_64", "windows", "gnu";
         "x86_64-unknown-freebsd": "x86_64", "freebsd", "";
+        "aarch64-linux-android": "aarch64", "android", "";
+        "x86_64-linux-android": "x86_64", "android", "";
     }
 }

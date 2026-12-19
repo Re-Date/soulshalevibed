@@ -1,7 +1,7 @@
 //! Starting the raids of players with Bad Omen.
 
-use soulshale_game::environment::{Discrete, attr};
-use soulshale_game::level::attributes::center;
+use soulshale_game::level::attributes_center as center;
+use soulshale_gamedata::environment::{Discrete, attr};
 
 use super::ServerWorld;
 use crate::global::Global;
@@ -28,12 +28,13 @@ impl ServerWorld {
             _ => constant,
         };
         soulshale_game::raid::start_pending_raids(
+            &self.level.seeds,
             &mut ents,
             global
                 .world
                 .level
                 .rules()
-                .bool(soulshale_game::survival::rules::Rule::RAIDS),
+                .bool(soulshale_game::survival::Rule::RAIDS),
             &can_start,
             global.world.level.difficulty(),
         );

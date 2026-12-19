@@ -1,5 +1,7 @@
 //! What a player's surroundings do to it: fluids, portals, honey, block effects, fire and lightning.
 
+use crate::actions::{EffectActions, Game, MobActions, MobLiving, PlayerUse, PortalActions};
+
 #[allow(clippy::wildcard_imports, reason = "moved out of the parent module")]
 use super::*;
 
@@ -50,7 +52,7 @@ pub(super) fn update_fluids(
             impulse = impulse + fluid_impulse(entity, env, false, scale);
         }
         let old = entity.as_ref().velocity();
-        entity.set_velocity(crate::mob::living::apply_fluid_impulse(old, impulse));
+        entity.set_velocity(Game::apply_fluid_impulse(old, impulse));
     }
 }
 
@@ -87,7 +89,7 @@ fn fluid_impulse(entity: &EntityMut<'_>, env: &Env<'_>, water: bool, scale: f64)
                     continue;
                 }
                 height = height.max(top - aabb.min_y);
-                let mut flow = crate::mob::living::fluid_flow(&flows, env.facts, pos, fluid, water);
+                let mut flow = Game::fluid_flow(&flows, env.facts, pos, fluid, water);
                 if height < 0.4 {
                     flow = flow * height;
                 }
@@ -129,9 +131,9 @@ fn water_splash(entity: &EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'
         let _ = (r.next_double(), r.next_double());
         i += 1;
     }
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     let id = e.id();
-    crate::survival::play_sound(
+    crate::output::play_sound(
         env.out,
         Some(id),
         e.pos(),
@@ -141,9 +143,9 @@ fn water_splash(entity: &EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'
         pitch,
         seed,
     );
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().splash,
+        crate::game_events::events().splash,
         e.pos(),
         Some(id),
     );
@@ -156,9 +158,15 @@ pub(super) fn enter_portals(
     player: &mut PlayerData,
     env: &mut Env<'_>,
 ) -> bool {
-    use crate::portal::PortalKind;
+    use crate::state::portal::PortalKind;
     let now = entity.as_ref().aabb();
-    let swept = blocks::swept_box(now, player.survival.last_box);
+    // The way of the server's own step counts too, like in [`apply_block_effects`]: a player
+    // that steps into a portal enters it in this tick.
+    let step = player.survival.server_step;
+    let swept = blocks::swept_box(
+        now.offset(step.x, step.y, step.z),
+        Some(blocks::swept_box(now, player.survival.last_box)),
+    );
     // `canUsePortal(false)` of the portal blocks' `entityInside`: riders stay out.
     if entity.as_ref().flags().contains(EntityFlags::PASSENGER) {
         return false;
@@ -169,7 +177,7 @@ pub(super) fn enter_portals(
     let inside = crate::gameplay_actions::kind_of(crate::gameplay_actions::action::INSIDE_BLOCK);
     if env.hooks.wants(inside) || env.hooks.wants(crate::hooks::EventKind::EntityPortalEnter) {
         event_world(env, entity, player, |hooks, world| {
-            crate::portal::entered(hooks, world, uuid, at, &mut portals);
+            Game::entered(hooks, world, uuid, at, &mut portals);
         });
     }
     let portal = &mut player.survival.portal;
@@ -204,18 +212,19 @@ pub(super) fn enter_portals(
 
 /// `HoneyBlock.entityInside` of a player sliding down the side of a honey block:
 /// `HONEY_BLOCK_SLIDE` every 20 game ticks, the slide motion, the reset fall distance and the
-/// slide sound and particles.
+/// slide sound and particles. `p` is where the player is for the block effects: where the
+/// server's own step took it ([`apply_block_effects`]).
 fn honey_slide(
     entity: &mut EntityMut<'_>,
     player: &mut PlayerData,
     env: &mut Env<'_>,
-    block: BlockPos,
-    state: soulshale_data::block::BlockState,
+    (block, state): (BlockPos, soulshale_data::block::BlockState),
+    p: Vec3,
 ) {
     let old_dy = |dy: f64| dy / f64::from(0.98_f32) + 0.08;
     let new_dy = |dy: f64| (dy - 0.08) * f64::from(0.98_f32);
     let e = entity.as_ref();
-    let (p, v, id) = (e.pos(), e.velocity(), e.id());
+    let (v, id) = (e.velocity(), e.id());
     // `isSlidingDown`.
     if e.flags().contains(EntityFlags::ON_GROUND)
         || p.y > f64::from(block.y) + 0.9375 - 1.0e-7
@@ -233,7 +242,9 @@ fn honey_slide(
     if env.game_time % 20 == 0 {
         player
             .advancements
-            .trigger(crate::advancements::trigger::Event::SlideDownBlock(state));
+            .trigger(crate::state::advancements::trigger::Event::SlideDownBlock(
+                state,
+            ));
     }
     // `doSlideMovement`.
     let old = old_dy(v.y);
@@ -286,7 +297,7 @@ fn step_on_floor(
         player
             .survival
             .world_actions
-            .push(crate::mob::WorldAction::StepOn(on, id));
+            .push(crate::state::mob::world_action::WorldAction::StepOn(on, id));
     }
 }
 
@@ -313,10 +324,9 @@ fn snowflake(player: &mut PlayerData, env: &mut Env<'_>, pos: Vec3, moved: Vec3,
             vx,
             vz,
         );
-        player
-            .survival
-            .world_actions
-            .push(crate::mob::WorldAction::Particles(Box::new(packet)));
+        player.survival.world_actions.push(
+            crate::state::mob::world_action::WorldAction::Particles(Box::new(packet)),
+        );
     }
 }
 
@@ -324,22 +334,26 @@ fn snowflake(player: &mut PlayerData, env: &mut Env<'_>, pos: Vec3, moved: Vec3,
 #[inline]
 fn wither_rose(entity: &mut EntityMut<'_>, player: &mut PlayerData, env: &mut Env<'_>) {
     // `WitherRoseBlock.entityInside`.
-    let mut host = crate::effect::living::PlayerHost {
+    let mut host = crate::state::context::PlayerHost {
         entity,
         player,
         env,
         players: &[],
         names: &[],
     };
-    if crate::effect::EffectHost::wants_effect_changes(&host) {
-        crate::effect::EffectHost::effects(&mut host)
-            .set_cause(crate::effect::active::effect_cause::WITHER_ROSE);
+    if crate::status::active::EffectHost::wants_effect_changes(&host) {
+        crate::status::active::EffectHost::effects(&mut host)
+            .set_cause(crate::event::codes::effect_cause::WITHER_ROSE);
     }
-    crate::effect::active::add(
+    crate::status::active::add(
         &mut host,
-        crate::effect::EffectInstance::new(crate::effect::MobEffect::WITHER, 40, 0),
+        soulshale_item::effect::EffectInstance::new(
+            soulshale_item::effect::MobEffect::WITHER,
+            40,
+            0,
+        ),
     );
-    crate::effect::living::sync_player(entity, player, env);
+    Game::sync_player(entity, player, env);
 }
 
 /// One step of the collected effects (`StepBasedCollector.applyAndClear`).
@@ -354,9 +368,9 @@ fn apply_step(
     if step.freeze {
         // `InsideBlockEffectType.FREEZE`.
         player.survival.in_powder_snow = true;
-        if player_can_freeze(player) && !freeze::freeze_locked(entity) {
+        if player_can_freeze(env.data, player) && !freeze::freeze_locked(entity) {
             let s = &mut player.survival;
-            s.ticks_frozen = (s.ticks_frozen + 1).min(crate::mob::living::TICKS_TO_FREEZE);
+            s.ticks_frozen = (s.ticks_frozen + 1).min(crate::contact_blocks::TICKS_TO_FREEZE);
         }
     }
     if step.clear_freeze && !freeze::freeze_locked(entity) {
@@ -386,7 +400,7 @@ fn apply_step(
         if hurt(entity, player, env, source, 4.0) {
             // `lavaHurt`: the player's own random.
             let pitch = 2.0 + player.survival.random.next_float() * 0.4;
-            let seed = crate::survival::sound_seed();
+            let seed = crate::output::sound_seed(env.seeds);
             play_sound(
                 env.out,
                 None,
@@ -404,10 +418,9 @@ fn apply_step(
         && melt_snow_allowed(entity, player, env, snow)
     {
         // A burning player melts the powder snow (`runBefore(EXTINGUISH)`).
-        player
-            .survival
-            .world_actions
-            .push(crate::mob::WorldAction::DestroyBlock(snow, false));
+        player.survival.world_actions.push(
+            crate::state::mob::world_action::WorldAction::DestroyBlock(snow, false),
+        );
     }
     if step.extinguish {
         let s = &mut player.survival;
@@ -449,7 +462,7 @@ impl StuckIn {
         let weaving = player
             .survival
             .effects
-            .has(crate::effect::MobEffect::WEAVING);
+            .has(soulshale_item::effect::MobEffect::WEAVING);
         Self {
             web: if weaving {
                 Vec3::new(0.5, 0.25, 0.5)
@@ -511,7 +524,7 @@ pub(super) fn apply_block_effects(
     let stuck_in = StuckIn::new(player, env, pos);
     let mut stuck = None;
     // `Player.onInsideBlock`: `enter_block` for every block the box is inside on its way.
-    let enter_block = crate::advancements::trigger::TriggerKind::ENTER_BLOCK;
+    let enter_block = crate::state::advancements::trigger::TriggerKind::ENTER_BLOCK;
     let listens = player.advancements.listens(enter_block);
     let mut entered = Vec::new();
     let each = |cell: &crate::survival::inside::Cell| {
@@ -548,6 +561,7 @@ pub(super) fn apply_block_effects(
         let veto: Option<fn(&crate::survival::inside::Cell) -> bool> = None;
         blocks::inside_walk(access, facts, way, &path, ahead, veto, each)
     };
+    player.survival.water_touched_while_moving |= inside.water_visited;
     // `BubbleColumnBlock.entityInside` of a player that does not fly: the particles at the
     // top of the column (the drag is the client's), the fall distance reset inside it.
     if !player.survival.flying {
@@ -557,10 +571,9 @@ pub(super) fn apply_block_effects(
                 .block_state(BlockPos::new(column.x, column.y + 1, column.z))
                 .unwrap_or(soulshale_data::block::BlockState::AIR);
             if above.collision_shape().is_empty() && above.fluid_state().is_empty() {
-                player
-                    .survival
-                    .world_actions
-                    .push(crate::mob::WorldAction::BubbleColumnParticles(column));
+                player.survival.world_actions.push(
+                    crate::state::mob::world_action::WorldAction::BubbleColumnParticles(column),
+                );
             } else {
                 crate::advancements::tracking::reset_fall_distance(player);
             }
@@ -569,12 +582,14 @@ pub(super) fn apply_block_effects(
     for state in entered {
         player
             .advancements
-            .trigger(crate::advancements::trigger::Event::EnterBlock(state));
+            .trigger(crate::state::advancements::trigger::Event::EnterBlock(
+                state,
+            ));
     }
     path.clear();
     player.connection.movement.path = path;
-    for (block, state) in honey {
-        honey_slide(entity, player, env, block, state);
+    for cell in honey {
+        honey_slide(entity, player, env, cell, pos);
     }
     // `Player.makeStuckInBlock`: the fall so far does not count, unless flying.
     if let Some(stuck) = stuck
@@ -630,26 +645,34 @@ pub(super) fn apply_block_effects(
     if was_on_fire && player.survival.fire_ticks <= 0
         || was_freezing && player.survival.ticks_frozen <= 0
     {
-        // `playEntityOnFireExtinguishedSound`: the player's own random.
-        let r = &mut player.survival.random;
-        let pitch = 1.6 + (r.next_float() - r.next_float()) * 0.4;
-        let seed = crate::survival::sound_seed();
-        play_sound(
-            env.out,
-            Some(id),
-            pos,
-            "minecraft:entity.generic.extinguish_fire",
-            SoundSource::Players,
-            0.7,
-            pitch,
-            seed,
-        );
+        extinguish_sound(player, env, id, pos);
     }
     let ignited = player.survival.fire_ticks > previous;
     let s = &mut player.survival;
     if s.fire_ticks <= 0 && !ignited {
         s.fire_ticks = -FIRE_IMMUNE_TICKS;
     }
+}
+
+fn extinguish_sound(player: &mut PlayerData, env: &mut Env<'_>, id: EntityId, pos: Vec3) {
+    if player.survival.extinguish_sound_cooldown != 0 {
+        return;
+    }
+    player.survival.extinguish_sound_cooldown = 20;
+    // `playEntityOnFireExtinguishedSound`: the player's own random.
+    let r = &mut player.survival.random;
+    let pitch = 1.6 + (r.next_float() - r.next_float()) * 0.4;
+    let seed = crate::output::sound_seed(env.seeds);
+    play_sound(
+        env.out,
+        Some(id),
+        pos,
+        "minecraft:entity.generic.extinguish_fire",
+        SoundSource::Players,
+        0.7,
+        pitch,
+        seed,
+    );
 }
 
 /// `igniteForTicks` behind Bukkit's `EntityCombustEvent` (`by`; the world lent with the
@@ -670,15 +693,18 @@ fn combust(
         Some(ticks)
     };
     if let Some(ticks) = ticks {
-        ignite_for_ticks(player, ticks);
+        ignite_for_ticks(env.data, player, ticks);
     }
 }
 
 /// `igniteForTicks`.
-fn ignite_for_ticks(player: &mut PlayerData, ticks: i32) {
-    let burning =
-        crate::player::play::equipment_attribute(&player.inventory, "minecraft:burning_time", 1.0);
-    let ticks = crate::mob::attack::burning_ticks(ticks, burning);
+fn ignite_for_ticks(
+    data: Option<&soulshale_gamedata::GameData>,
+    player: &mut PlayerData,
+    ticks: i32,
+) {
+    let burning = Game::equipment_attribute(data, &player.inventory, "minecraft:burning_time", 1.0);
+    let ticks = Game::burning_ticks(ticks, burning);
     let s = &mut player.survival;
     if s.fire_ticks < ticks {
         s.set_fire_ticks(ticks);

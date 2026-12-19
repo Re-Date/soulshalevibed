@@ -22,6 +22,11 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{
+    DecorationActions, EffectActions, Game, ItemEntityActions, MinecartActions, MobActions,
+    MobMissile, MobNbt, MobProjectile, RaidActions, Spawn, VehicleActions,
+};
+
 use std::sync::Arc;
 
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
@@ -31,9 +36,9 @@ use soulshale_world::chunks::Visibility;
 use soulshale_world::entity::{EntityFlags, EntityId, NetworkIds, NewEntity, Rotation};
 
 use super::Level;
-use crate::entities::PERSISTENT_DATA;
-use crate::entities::{FallingBlockData, PrimedTntData};
-use crate::item_entity::ItemData;
+use crate::state::entities::PERSISTENT_DATA;
+use crate::state::entities::{FallingBlockData, PrimedTntData};
+use crate::state::item_entity::ItemData;
 
 impl Level {
     /// Applies the visibility changes of the chunk runtime
@@ -96,7 +101,7 @@ impl Level {
             &mut self.entity_loads_next_tick,
         );
         self.chunks.set_sync_loads_in_tick(false);
-        crate::effect::living::update_dirty_flags(&mut self.entities);
+        Game::update_dirty_flags(&mut self.entities);
     }
 
     /// Completes every queued entity load at once, those of this tick too: a flushing save
@@ -160,8 +165,8 @@ impl Level {
             let Tag::Compound(mut nbt) = tag else {
                 continue;
             };
-            if uuid_of(&nbt, "UUID").is_none() {
-                nbt.insert("UUID", crate::mob::nbt::uuid_tag(crate::mob::new_uuid()));
+            if nbt.get_uuid("UUID").is_none() {
+                nbt.insert("UUID", Tag::uuid(crate::seeds::new_uuid(&self.seeds)));
             }
             if loaded {
                 self.load_entity(nbt);
@@ -284,26 +289,54 @@ impl Level {
     }
 
     /// The spawn event of an entity just added to this level's entities
-    /// ([`crate::entities::Entities::spawned`]); plugins read the whole level. A cancelled spawn
+    /// ([`crate::state::Entities::spawned`]); plugins read the whole level. A cancelled spawn
     /// removes the entity again. Returns whether it stays. Without listeners one branch.
     pub fn spawned(&mut self, id: EntityId, reason: u32, parent: u128) -> bool {
-        if self
-            .entities
-            .spawn_event(crate::hooks::HookWorld::of(self), id, reason, parent)
+        if reason == crate::hooks::codes::spawn_reason::PLUGIN
+            && self.entities.mob(id).is_some()
+            && let Some(hooks) = self
+                .entities
+                .hooks_for(crate::hooks::EventKind::EntitySpawn)
         {
-            self.entities.added_fresh(id, reason);
-            return true;
+            let Some(entity) = self.entities.store.get(id) else {
+                return false;
+            };
+            let mut event = crate::state::Entities::spawn_notification(&entity, reason, parent);
+            hooks.event_level(
+                &mut crate::hooks::LentLevel::with_entities(self),
+                &mut event,
+            );
+            if self.entities.store.get(id).is_none() {
+                return false;
+            }
+            if event.cancelled {
+                self.entities.despawn_unspawned(id);
+                return false;
+            }
+        } else if self.entities.has_hooks() {
+            let mut data = self.entities.take_spawn_data(id);
+            let keep = self.entities.spawn_event(
+                crate::hooks::HookWorld::of(self),
+                id,
+                reason,
+                parent,
+                0,
+                &mut data,
+            );
+            if !self.entities.finish_spawn_event(id, data, keep) {
+                return false;
+            }
         }
-        self.entities.despawn_unspawned(id);
-        false
+        self.entities.added_fresh(id, reason);
+        true
     }
 
     /// Runs `f` with this level's entities and their network ids. While a plugin listens to
     /// spawn or launch events the entities are taken out and `f` gets the level for the
-    /// plugins' reads ([`crate::entities::Entities::spawned`]); else `None`, at no cost.
+    /// plugins' reads ([`crate::state::Entities::spawned`]); else `None`, at no cost.
     pub fn with_spawn_world<R>(
         &mut self,
-        f: impl FnOnce(&mut crate::entities::Entities, Option<&Level>, &NetworkIds) -> R,
+        f: impl FnOnce(&mut crate::state::Entities, Option<&Level>, &NetworkIds) -> R,
     ) -> R {
         let ents = &self.entities;
         if ents
@@ -353,7 +386,7 @@ impl Level {
     }
 
     /// [`Self::load_entity`] of an entity whose constructor already took `seed` from the
-    /// entity seed stream (`/summon`): an arrow's own random starts from it instead of taking
+    /// entity seed stream (`/summon`): a projectile's own random starts from it instead of taking
     /// another seed.
     pub fn load_entity_seeded(&mut self, nbt: Compound, seed: Option<i64>) -> bool {
         self.next_entity_seed = seed;
@@ -367,7 +400,7 @@ impl Level {
     /// stream and whose data has its `UUID`: the plugins' spawn event fires with `reason`.
     /// Returns the new entity unless it is not modelled or a plugin cancelled it.
     pub fn add_fresh_entity(&mut self, nbt: Compound, seed: i64, reason: u32) -> Option<EntityId> {
-        let uuid = uuid_of(&nbt, "UUID")?;
+        let uuid = nbt.get_uuid("UUID")?;
         self.next_entity_seed = Some(seed);
         let ok = self.load_new_entity(nbt, reason);
         self.next_entity_seed = None;
@@ -381,8 +414,8 @@ impl Level {
     /// passengers: `EntityType.create` (a new entity: its random takes the next entity seed)
     /// and `restoreFrom` the stored data. Returns the new entity.
     pub fn load_travelled_entity(&mut self, nbt: Compound) -> Option<EntityId> {
-        let uuid = uuid_of(&nbt, "UUID")?;
-        self.next_entity_seed = Some(crate::mob::new_entity_seed());
+        let uuid = nbt.get_uuid("UUID")?;
+        self.next_entity_seed = Some(crate::seeds::new_entity_seed(&self.seeds));
         let loaded = self.load_entity(nbt);
         self.next_entity_seed = None;
         if !loaded {
@@ -458,11 +491,21 @@ impl Level {
         };
         let next = self.next_entity_seed.take();
         let seed = next.unwrap_or_else(|| {
-            uuid_of(&nbt, "UUID").map_or(0, |uuid| uuid as i64) ^ self.game_time()
+            nbt.get_uuid("UUID").map_or(0, |uuid| uuid as i64) ^ self.game_time()
         });
         let network_ids = Arc::clone(self.network_ids_arc());
+        let data = self.game_data_arc().cloned();
         let mut raw = None;
-        let Some(vehicle) = load_one(&mut self.entities, &network_ids, nbt, seed, next, &mut raw)?
+        let Some(vehicle) = load_one(
+            &self.seeds,
+            data.as_deref(),
+            &mut self.entities,
+            &network_ids,
+            nbt,
+            seed,
+            next,
+            &mut raw,
+        )?
         else {
             return Some(None);
         };
@@ -578,7 +621,10 @@ impl Level {
         }
         let entity = self.save_with_passengers(root)?;
         let mut out = Compound::with_capacity(2);
-        out.insert("Attach", uuid_tag(self.entities.store.get(vehicle)?.uuid()));
+        out.insert(
+            "Attach",
+            Tag::uuid(self.entities.store.get(vehicle)?.uuid()),
+        );
         out.insert("Entity", Tag::Compound(entity));
         Some(out)
     }
@@ -613,7 +659,7 @@ impl Level {
         let Some(Tag::Compound(entity)) = data.get("Entity") else {
             return;
         };
-        let attach = uuid_of(data, "Attach");
+        let attach = data.get_uuid("Attach");
         let mut loaded = Vec::new();
         let result = self.load_with_passengers(entity.clone(), &mut loaded, false);
         // `addWithUUID`: a vehicle that is in the world already is not added again.
@@ -646,7 +692,7 @@ impl Level {
     /// and kinds that are not saved. Its tags are saved with it.
     pub fn save_entity(&self, id: EntityId) -> Option<Compound> {
         let mut nbt = self.save_entity_kind(id)?;
-        crate::mob::entity_nbt::save_base(&self.entities, id, &mut nbt);
+        crate::entity_nbt::save_base(&self.entities, id, &mut nbt);
         match self.entities.tags_nbt(id) {
             Some(tags) => nbt.insert("Tags", tags),
             None => {
@@ -673,49 +719,49 @@ impl Level {
         let entity = self.entities.store.get(id)?;
         let kind = entity.kind();
         let ents = &self.entities;
-        if crate::entities::is_mob_kind(kind) {
+        if crate::mob_kind::is_mob_kind(kind) {
             let leash = self.leash_of(id);
             return ents.mob(id).filter(|m| m.is_alive()).map(|m| {
                 if leash.is_some() {
                     let mut m = m.clone();
                     m.pending_leash = leash;
-                    crate::mob::nbt::save_mob(&entity, &m)
+                    Game::save_mob(self.game_data(), &entity, &m)
                 } else {
-                    crate::mob::nbt::save_mob(&entity, m)
+                    Game::save_mob(self.game_data(), &entity, m)
                 }
             });
         }
         if let Some(b) = ents.boat(id) {
             let leash = self.leash_of(id).or(b.pending_leash);
-            return Some(crate::mob::nbt::save_boat(&entity, b, leash));
+            return Some(Game::save_boat(&entity, b, leash));
         }
         if let Some(m) = ents.minecart(id) {
-            return Some(crate::mob::nbt::save_minecart(&entity, m));
+            return Some(Game::save_minecart(&entity, m));
         }
-        if crate::mob::projectile::is_arrow_kind(kind) {
+        if Game::is_arrow_kind(kind) {
             return ents.arrow(id).map(|a| {
                 let owner = a.owner.and_then(|o| ents.store.get(o)).map(|o| o.uuid());
-                crate::mob::nbt::save_arrow(&entity, a, owner)
+                Game::save_arrow(&entity, a, owner)
             });
         }
         if let Some(d) = ents.missile(id) {
             let owner = d.owner.and_then(|o| ents.store.get(o)).map(|o| o.uuid());
-            return Some(crate::mob::missile::save(&entity, d, owner));
+            return Some(Game::missile_save(&entity, d, owner));
         }
         if kind == ids::EXPERIENCE_ORB {
             return self
                 .entities
                 .experience_orb(id)
-                .map(|o| crate::mob::nbt::save_orb(&entity, o));
+                .map(|o| Game::save_orb(&entity, o));
         }
         if let Some(s) = ents.special(id) {
-            return crate::mob::nbt::save_special(&entity, s);
+            return Game::save_special(&entity, s);
         }
         if let Some(c) = ents.cloud(id) {
-            return Some(crate::mob::nbt::save_cloud(&entity, c));
+            return Some(Game::save_cloud(&entity, c));
         }
         if ents.decor(id).is_some() {
-            return crate::decoration::save(ents, id);
+            return Game::decoration_save(ents, id);
         }
         if kind != ids::ITEM && kind != ids::FALLING_BLOCK && kind != ids::TNT {
             return None;
@@ -740,7 +786,7 @@ impl Level {
         } else {
             nbt.remove("NoGravity");
         }
-        nbt.insert("UUID", uuid_tag(entity.uuid()));
+        nbt.insert("UUID", Tag::uuid(entity.uuid()));
         // Fields the game does not model keep their loaded value, else Vanilla's default.
         or_default(&mut nbt, "fall_distance", Tag::Double(0.0));
         or_default(&mut nbt, "Fire", Tag::Short(0));
@@ -757,7 +803,7 @@ impl Level {
             match data
                 .custom_name
                 .as_deref()
-                .and_then(crate::mob::nbt::component_tag)
+                .and_then(crate::entity_nbt::component_tag)
             {
                 Some(name) => nbt.insert("CustomName", name),
                 None => {
@@ -765,13 +811,13 @@ impl Level {
                 }
             }
             match data.thrower {
-                Some(thrower) => nbt.insert("Thrower", uuid_tag(thrower)),
+                Some(thrower) => nbt.insert("Thrower", Tag::uuid(thrower)),
                 None => {
                     nbt.remove("Thrower");
                 }
             }
             match data.target {
-                Some(target) => nbt.insert("Owner", uuid_tag(target)),
+                Some(target) => nbt.insert("Owner", Tag::uuid(target)),
                 None => {
                     nbt.remove("Owner");
                 }
@@ -797,20 +843,20 @@ impl Level {
                 nbt.insert("explosion_power", data.explosion_power);
             }
             if let Some(owner) = data.owner.and_then(|o| self.entities.store.get(o)) {
-                nbt.insert("owner", uuid_tag(owner.uuid()));
+                nbt.insert("owner", Tag::uuid(owner.uuid()));
             }
         }
         Some(nbt)
     }
 
     /// The leash holder of a mob or boat as stored: a knot by its block, else the holder's UUID.
-    fn leash_of(&self, id: EntityId) -> Option<crate::mob::LeashRef> {
+    fn leash_of(&self, id: EntityId) -> Option<crate::state::motion::LeashRef> {
         let ents = &self.entities;
         let holder_id = ents.leash_holder(id)?;
         if let Some(k) = ents.knot(holder_id) {
-            return Some(crate::mob::LeashRef::Knot(k.pos));
+            return Some(crate::state::motion::LeashRef::Knot(k.pos));
         }
-        Some(crate::mob::LeashRef::Entity(
+        Some(crate::state::motion::LeashRef::Entity(
             ents.store.get(holder_id)?.uuid(),
         ))
     }
@@ -944,7 +990,7 @@ impl Level {
             return;
         }
         if !self.chunks.is_loaded_full(chunk) {
-            self.chunks.load_now(chunk);
+            self.load_chunk(chunk);
             if !self.chunks.is_loaded_full(chunk) {
                 return;
             }
@@ -1022,9 +1068,9 @@ impl Base {
                 x_rot,
                 y_head_rot: y_rot,
             },
-            on_ground: flag(nbt, "OnGround").unwrap_or(false),
-            no_gravity: flag(nbt, "NoGravity").unwrap_or(false),
-            uuid: uuid_of(nbt, "UUID"),
+            on_ground: nbt.get_bool_or("OnGround", false),
+            no_gravity: nbt.get_bool_or("NoGravity", false),
+            uuid: nbt.get_uuid("UUID"),
         }
     }
 }
@@ -1036,8 +1082,11 @@ impl Base {
     clippy::option_option,
     reason = "three outcomes like `EntityType.create`: not modelled, no entity, an entity"
 )]
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 fn load_one(
-    ents: &mut crate::entities::Entities,
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut crate::state::Entities,
     network_ids: &NetworkIds,
     nbt: Compound,
     seed: i64,
@@ -1056,12 +1105,13 @@ fn load_one(
         Some(Tag::Compound(c)) => Some(c.clone()),
         _ => None,
     };
-    let foreign = crate::entities::foreign_entity_data(&nbt);
-    let base = crate::mob::entity_nbt::base_keys(&nbt);
-    let Some(vehicle) = create_entity_in(ents, network_ids, nbt, seed, next, raw)? else {
+    let foreign = crate::state::entities::foreign_entity_data(&nbt);
+    let base = crate::entity_nbt::base_keys(&nbt);
+    let Some(vehicle) = create_entity_in(seeds, data, ents, network_ids, nbt, seed, next, raw)?
+    else {
         return Some(None);
     };
-    crate::mob::entity_nbt::load_base(ents, vehicle, &base, false);
+    crate::entity_nbt::load_base(ents, vehicle, &base, false);
     ents.set_tags(vehicle, tags);
     ents.set_persistent_data(vehicle, persistent);
     ents.set_foreign_data(vehicle, foreign);
@@ -1073,12 +1123,24 @@ fn load_one(
 /// type). Its constructor takes the next entity seed. `None` when the kind is not modelled or
 /// the data makes no entity.
 pub fn load_detached(
-    ents: &mut crate::entities::Entities,
+    seeds: &crate::seeds::Seeds,
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut crate::state::Entities,
     network_ids: &NetworkIds,
     nbt: Compound,
 ) -> Option<EntityId> {
-    let seed = crate::mob::new_entity_seed();
-    load_one(ents, network_ids, nbt, seed, Some(seed), &mut None).flatten()
+    let seed = crate::seeds::new_entity_seed(seeds);
+    load_one(
+        seeds,
+        data,
+        ents,
+        network_ids,
+        nbt,
+        seed,
+        Some(seed),
+        &mut None,
+    )
+    .flatten()
 }
 
 /// `EntityType.create` of a stored entity: `None` for kinds the game does not model,
@@ -1091,16 +1153,19 @@ pub fn load_detached(
     clippy::option_option,
     reason = "None: absent; Some(None): present but empty, like Vanilla's optional of an optional"
 )]
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 fn create_entity_in(
-    ents: &mut crate::entities::Entities,
+    seeds: &crate::seeds::Seeds,
+    game_data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut crate::state::Entities,
     network_ids: &NetworkIds,
     nbt: Compound,
     seed: i64,
     next: Option<i64>,
     raw: &mut Option<Compound>,
 ) -> Option<Option<EntityId>> {
-    if let Some(loaded) = crate::mob::nbt::load_mob(&nbt, seed) {
-        let id = crate::mob::spawn(
+    if let Some(loaded) = Game::load_mob(&nbt, seed) {
+        let id = Game::spawn_mob(
             ents,
             network_ids,
             loaded.uuid,
@@ -1113,19 +1178,19 @@ fn create_entity_in(
             e.set_flags(EntityFlags::ON_GROUND, loaded.on_ground);
         }
         // `Raider.readAdditionalSaveData`: back into its raid.
-        crate::raid::rejoin_loaded(ents, id);
-        crate::mob::common::target_anger_on_load(ents, id);
+        Game::rejoin_loaded(ents, id);
+        Game::target_anger_on_load(ents, id);
         return Some(Some(id));
     }
-    if let Some((kind, pos, velocity, rot, uuid, data)) = crate::mob::nbt::load_special(&nbt, seed)
-    {
+    if let Some((kind, pos, velocity, rot, uuid, data)) = Game::load_special(&nbt, seed) {
         let mut new = NewEntity::new(kind, network_ids.next(), uuid, pos);
         new.velocity = velocity;
         new.rot = rot;
         return Some(Some(ents.spawn_special(new, data)));
     }
-    if let Some((kind, base, decor, flags)) = crate::decoration::load(&nbt) {
-        let id = crate::decoration::spawn(
+    if let Some((kind, base, decor, flags)) = Game::decoration_load(seeds, &nbt) {
+        let id = Game::decoration_spawn(
+            game_data,
             ents,
             network_ids,
             kind,
@@ -1147,7 +1212,7 @@ fn create_entity_in(
         }
         return Some(Some(id));
     }
-    if let Some((pos, uuid, cloud)) = crate::mob::nbt::load_cloud(&nbt) {
+    if let Some((pos, uuid, cloud)) = Game::load_cloud(&nbt) {
         let radius = cloud.radius;
         let new = NewEntity::new(ids::AREA_EFFECT_CLOUD, network_ids.next(), uuid, pos);
         let id = ents.spawn_cloud(new, cloud);
@@ -1159,33 +1224,34 @@ fn create_entity_in(
         }
         return Some(Some(id));
     }
-    if let Some((pos, velocity, uuid, orb)) = crate::mob::nbt::load_orb(&nbt) {
+    if let Some((pos, velocity, uuid, orb)) = Game::load_orb(seeds, &nbt) {
         let mut new = NewEntity::new(ids::EXPERIENCE_ORB, network_ids.next(), uuid, pos);
         new.velocity = velocity;
         return Some(Some(ents.spawn_experience_orb(new, orb)));
     }
-    if let Some((e, data)) = crate::mob::nbt::load_arrow(&nbt, next) {
-        let kind = crate::mob::projectile::arrow_of(&data.item).0;
+    if let Some((e, data)) = Game::load_arrow(seeds, &nbt, next) {
+        let kind = Game::arrow_of(&data.item).0;
         let mut new = NewEntity::new(kind, network_ids.next(), e.uuid, e.pos);
         new.velocity = e.velocity;
         new.rot = e.rot;
         return Some(Some(ents.spawn_arrow(new, data)));
     }
-    if let Some((e, data)) = crate::mob::missile::load(&nbt) {
+    if let Some((e, mut data)) = Game::missile_load(seeds, game_data, &nbt) {
+        data.random_state = soulshale_base::random::LegacyRandom::new(seed).state();
         let mut new = NewEntity::new(data.kind.type_id(), network_ids.next(), e.uuid, e.pos);
         new.velocity = e.velocity;
         new.rot = e.rot;
         return Some(Some(ents.spawn_missile(new, data)));
     }
-    if let Some((e, data)) = crate::mob::nbt::load_boat(&nbt, seed) {
-        let id = crate::vehicle::spawn_boat(ents, network_ids, e.uuid, e.pos, e.rot.y_rot, data);
+    if let Some((e, data)) = Game::load_boat(&nbt, seed) {
+        let id = Game::spawn_boat(ents, network_ids, e.uuid, e.pos, e.rot.y_rot, data);
         if let Some(mut ent) = ents.store.get_mut(id) {
             ent.set_velocity(e.velocity);
         }
         return Some(Some(id));
     }
-    if let Some((e, data)) = crate::mob::nbt::load_minecart(&nbt, seed) {
-        let id = crate::minecart::spawn(ents, network_ids, e.uuid, e.pos, e.rot, data);
+    if let Some((e, data)) = Game::load_minecart(&nbt, seed) {
+        let id = Game::minecart_spawn(ents, network_ids, e.uuid, e.pos, e.rot, data);
         if let Some(mut ent) = ents.store.get_mut(id) {
             ent.set_velocity(e.velocity);
             ent.set_flags(EntityFlags::ON_GROUND, e.on_ground);
@@ -1206,8 +1272,8 @@ fn create_entity_in(
     let base = Base::load(&nbt);
     let network_id = network_ids.next();
     let uuid = base.uuid.unwrap_or_else(|| {
-        crate::mob::new_entity_seed();
-        crate::mob::new_uuid()
+        crate::seeds::new_entity_seed(seeds);
+        crate::seeds::new_uuid(seeds)
     });
     let mut new = NewEntity::new(kind, network_id, uuid, base.pos);
     new.velocity = base.motion;
@@ -1215,7 +1281,7 @@ fn create_entity_in(
     new.flags.set(EntityFlags::ON_GROUND, base.on_ground);
     new.flags.set(EntityFlags::NO_GRAVITY, base.no_gravity);
     let short = |name: &str, default: i16| {
-        crate::mob::entity_nbt::get_int(&nbt, name).map_or(default, |v| v as i16)
+        crate::entity_nbt::get_int(&nbt, name).map_or(default, |v| v as i16)
     };
     let id = if kind == ids::ITEM {
         let stack = match nbt.get("Item") {
@@ -1229,18 +1295,17 @@ fn create_entity_in(
         let mut data = ItemData::new(
             stack,
             short("PickupDelay", 0),
-            uuid_of(&nbt, "Thrower"),
-            crate::item_entity::loaded_random(seed),
+            nbt.get_uuid("Thrower"),
+            Game::loaded_random(seed),
         );
         data.age = short("Age", 0);
         data.health = short("Health", 5);
         data.fire_ticks = i32::from(short("Fire", 0)).max(0);
-        data.target = uuid_of(&nbt, "Owner");
+        data.target = nbt.get_uuid("Owner");
         data.custom_name = nbt
             .get("CustomName")
-            .and_then(crate::mob::nbt::tag_component);
-        data.fall_distance =
-            crate::mob::entity_nbt::get_double(&nbt, "fall_distance").unwrap_or(0.0);
+            .and_then(crate::entity_nbt::tag_component);
+        data.fall_distance = crate::entity_nbt::get_double(&nbt, "fall_distance").unwrap_or(0.0);
         ents.spawn_with(new, |kinds, id| kinds.items.push(id, data))
     } else if kind == ids::FALLING_BLOCK {
         let state = nbt
@@ -1251,23 +1316,23 @@ fn create_entity_in(
             state,
             true,
             BlockPos::containing(base.pos.x, base.pos.y, base.pos.z),
-            crate::mob::new_entity_seed(),
+            crate::seeds::new_entity_seed(seeds),
         );
-        crate::block::falling::load_data(&mut data, &nbt);
+        crate::block::falling::load_data(game_data, &mut data, &nbt);
         ents.spawn_falling_block(new, data)
     } else {
         let state = nbt
             .get("block_state")
             .and_then(super::block_entity::read_state_codec)
             .unwrap_or_else(|| soulshale_data::block::ids::TNT.default_state());
-        let power = crate::mob::entity_nbt::get_float(&nbt, "explosion_power")
+        let power = crate::entity_nbt::get_float(&nbt, "explosion_power")
             .map_or(4.0, |v| v.clamp(0.0, 128.0));
         let data = PrimedTntData {
             fuse: i32::from(short("fuse", 80)),
             state,
             owner: None,
             explosion_power: power,
-            fall_distance: crate::mob::entity_nbt::get_double(&nbt, "fall_distance").unwrap_or(0.0),
+            fall_distance: crate::entity_nbt::get_double(&nbt, "fall_distance").unwrap_or(0.0),
             fluid_tracked: false,
             stuck: soulshale_base::Vec3::ZERO,
             used_portal: false,
@@ -1286,31 +1351,8 @@ fn or_default(nbt: &mut Compound, name: &str, value: Tag) {
     }
 }
 
-fn flag(nbt: &Compound, name: &str) -> Option<bool> {
-    crate::mob::entity_nbt::get_bool(nbt, name)
-}
-
 fn doubles(v: Vec3) -> List {
     List(vec![Tag::Double(v.x), Tag::Double(v.y), Tag::Double(v.z)])
-}
-
-/// `UUIDUtil.CODEC`: four ints, most significant first.
-fn uuid_tag(uuid: u128) -> Tag {
-    Tag::IntArray(
-        (0..4)
-            .map(|i| (uuid >> (96 - 32 * i)) as u32 as i32)
-            .collect(),
-    )
-}
-
-fn uuid_of(nbt: &Compound, name: &str) -> Option<u128> {
-    match nbt.get(name) {
-        Some(Tag::IntArray(v)) if v.len() == 4 => Some(
-            v.iter()
-                .fold(0u128, |acc, &part| acc << 32 | u128::from(part as u32)),
-        ),
-        _ => None,
-    }
 }
 
 /// A chunk section as the POI manager scans it.

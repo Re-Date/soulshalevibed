@@ -1,5 +1,7 @@
 //! The arrow tick: flight, hits, sticking and pickup state.
 
+use crate::actions::{DecorationActions, Game};
+
 use super::super::physics::{self, Blocks};
 use super::super::{MobContext, atan2_deg, combat};
 use super::ArrowData;
@@ -7,11 +9,11 @@ use super::{
     aabb_clip, add_stuck_arrow, can_hit_entity, fire_effects, fire_ticks, hit_sound, in_rain,
     inside_blocks, lerp_rotation, outside_owner_range, weapon_hit_values,
 };
-use crate::entities::Entities;
-use crate::level::Level;
-use crate::survival::damage::DamageSource;
-use crate::survival::play_sound;
-use crate::survival::player::Env;
+use crate::output::play_sound;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
+use crate::state::damage::DamageSource;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{Aabb, BlockPos, Vec3, math::ceil};
 use soulshale_data::block::BlockState;
@@ -107,9 +109,7 @@ pub fn tick_arrow(
         // `stepMoveAndHit`: the entities on the way, nearest first, are hit one after the
         // other until one stops the arrow; a piercing arrow then flies on.
         hits.sort_by(|x, y| x.1.total_cmp(&y.1));
-        if let Some(&(_, _, first, _)) = hits.first() {
-            pos = first;
-        }
+        pos = hits.first().map_or(end, |hit| hit.2);
         let mut h = ArrowHit {
             id,
             kind,
@@ -119,11 +119,16 @@ pub fn tick_arrow(
             rot: &mut rot,
             random: &mut random,
         };
+        step_effects(level, ents, env, cx, &mut h, (start_box, start));
         let (hit_any, dropped, deflected) = hit_entities(level, ents, env, cx, &mut h, &hits);
         discard |= dropped;
         // A piercing arrow that went through everything on its way: no entity it has not
         // pierced is left, so it goes on to the block or the end of its step.
         let flies_on = !hit_any || (!discard && !deflected && h.a.pierce_level > 0);
+        if flies_on && !hits.is_empty() {
+            h.pos = end;
+            step_effects(level, ents, env, cx, &mut h, (start_box, pos));
+        }
         let block_hit = block_hit.filter(|&(hit_pos, at)| {
             !flies_on
                 || super::super::missile::hit_event(
@@ -139,7 +144,7 @@ pub fn tick_arrow(
         } else if flies_on {
             h.pos = to;
         }
-        after_step(level, ents, env, cx, &mut h, (start_box, start), in_water);
+        after_step(level, env, &mut h, (start_box, start), in_water);
         pos = h.pos;
     }
     a.random_state = random.state();
@@ -235,7 +240,15 @@ fn tick_in_ground(
     if !discard {
         inside_blocks(level, cx, id, start_box, start, pos);
         let veto = crate::gameplay_actions::inside_veto_of(level, ents, id);
-        fire_effects(level, a, random, env, (start_box, start, pos), veto);
+        fire_effects(
+            level,
+            a,
+            random,
+            env,
+            cx,
+            (start_box, start, pos, *velocity),
+            veto,
+        );
     }
     discard
 }
@@ -430,7 +443,7 @@ fn arrow_hit_block(
         );
     }
     let pitch = 1.2 / (random.next_float() * 0.2 + 0.9);
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(
         env.out,
         None,
@@ -452,25 +465,40 @@ fn arrow_hit_block(
     a.pierced_killed.clear();
 }
 
-/// The end of the step in the air: the blocks the arrow passed react, inertia and gravity,
-/// the first tick's `PROJECTILE_SHOOT` and `baseTick`.
-#[inline]
-fn after_step(
+/// Block effects see the incoming velocity, before a hit can stop or deflect the arrow.
+fn step_effects(
     level: &Level,
     ents: &Entities,
     env: &mut Env<'_>,
     cx: &mut MobContext,
     h: &mut ArrowHit<'_>,
     (start_box, start): (Aabb, Vec3),
+) {
+    inside_blocks(level, cx, h.id, start_box, start, h.pos);
+    let veto = crate::gameplay_actions::inside_veto_of(level, ents, h.id);
+    fire_effects(
+        level,
+        h.a,
+        h.random,
+        env,
+        cx,
+        (start_box, start, h.pos, *h.velocity),
+        veto,
+    );
+}
+
+/// Apply inertia and gravity, the first tick's shoot event and base tick.
+#[inline]
+fn after_step(
+    level: &Level,
+    env: &mut Env<'_>,
+    h: &mut ArrowHit<'_>,
+    (start_box, start): (Aabb, Vec3),
     in_water: bool,
 ) {
-    let (id, pos) = (h.id, h.pos);
+    let pos = h.pos;
     let a = &mut *h.a;
     let velocity = &mut *h.velocity;
-    let random = &mut *h.random;
-    inside_blocks(level, cx, id, start_box, start, pos);
-    let veto = crate::gameplay_actions::inside_veto_of(level, ents, id);
-    fire_effects(level, a, random, env, (start_box, start, pos), veto);
     if !in_water {
         // `applyInertia(0.99F)`.
         *velocity = *velocity * f64::from(0.99_f32);
@@ -487,13 +515,14 @@ fn after_step(
     // `baseTick`: the water contact (`updateFluidInteraction`), then the
     // fire burns down while the arrow flies.
     let moved_box = start_box.offset(pos.x - start.x, pos.y - start.y, pos.z - start.z);
-    a.touching_water = crate::survival::blocks::fluid_contact(
-        &level.view(),
-        crate::survival::blocks::fluid_facts(),
+    (a.touching_water, a.fluid_tracked) = super::flight_fluids(
+        level,
         moved_box,
         pos,
-    )
-    .in_water();
+        velocity,
+        a.fluid_tracked,
+        !a.in_ground,
+    );
     if a.fire > 0 {
         a.fire -= 1;
     }
@@ -503,7 +532,7 @@ fn after_step(
 /// arrow becomes a plain one.
 #[inline]
 fn lose_potion(env: &mut Env<'_>, a: &mut ArrowData, id: EntityId, network_id: i32) {
-    env.out.push(crate::survival::Effect::Tracking {
+    env.out.push(crate::output::Effect::Tracking {
         entity: id,
         with_self: false,
         packet: soulshale_protocol::SharedPacket::of(
@@ -606,7 +635,7 @@ fn hit_entity(
 ) -> HitEnd {
     let (id, kind, pos) = (h.id, h.kind, h.pos);
     // `hitTargetOrDeflectSelf`: a breeze turns the arrow back, once in a row.
-    if part.is_none() && super::super::missile::deflects(ents, target, kind) {
+    if part.is_none() && super::super::missile::deflects(env.data, ents, target, kind) {
         if h.a.last_deflected != Some(target) {
             (*h.velocity, *h.rot) = super::super::missile::reverse(
                 ents,
@@ -664,7 +693,7 @@ fn hit_entity(
     // A burning arrow sets the target on fire for 5 seconds before the hurt.
     let fire_before = fire_ticks(ents, target);
     if h.a.fire > 0 {
-        super::super::living::ignite_by(ents, target, 100, Some(id));
+        super::super::living::ignite_by(env.data, ents, target, 100, Some(id));
     }
     let hurt = combat::hurt(level, ents, env, cx, target, source, damage as f32);
     // A perched dragon sets the arrow burning (`AbstractDragonSittingPhase.onHurt`).
@@ -708,7 +737,7 @@ fn hit_entity(
         // Stopped: it drops as an item if it may be picked up
         // (`spawnAtLocation(pickupItem, 0.1F)`).
         if h.a.pickup == 1 {
-            crate::decoration::spawn_item(
+            Game::spawn_item(
                 env,
                 Vec3::new(pos.x, pos.y + f64::from(0.1_f32), pos.z),
                 h.a.item.clone(),
@@ -723,7 +752,7 @@ fn hit_entity(
 /// The arrow's hit sound where it is.
 fn play_hit_sound(env: &mut Env<'_>, h: &mut ArrowHit<'_>) {
     let pitch = 1.2 / (h.random.next_float() * 0.2 + 0.9);
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(
         env.out,
         None,
@@ -770,8 +799,8 @@ fn hit_living(
     // `doPostHurtEffects`: the potion of an arrow, the glowing of a spectral one.
     super::super::attack::post_attack(level, ents, env, cx, target, source, None);
     if h.kind == entity_ids::SPECTRAL_ARROW {
-        let glowing = crate::effect::EffectInstance::new(
-            crate::effect::MobEffect::GLOWING,
+        let glowing = soulshale_item::effect::EffectInstance::new(
+            soulshale_item::effect::MobEffect::GLOWING,
             h.a.spectral_duration,
             0,
         );
@@ -789,14 +818,14 @@ fn hit_living(
     } else {
         crate::effect::cloud::arrow_hit(level, ents, env, cx, target, &h.a.item, owner);
     }
-    arrow_kills(ents, h.a, target);
+    arrow_kills(env.data, ents, h.a, target);
     // `PLAY_ARROW_HIT_SOUND` to a player who shot another player.
     if let Some(owner) = h.a.owner
         && owner != target
         && ents.player(target).is_some()
         && ents.player(owner).is_some()
     {
-        env.out.push(crate::survival::Effect::To {
+        env.out.push(crate::output::Effect::To {
             player: owner,
             packet: soulshale_protocol::SharedPacket::of(
                 &soulshale_protocol::packets::play::clientbound::GameEvent {
@@ -817,7 +846,12 @@ fn hit_living(
 /// `KILLED_BY_ARROW`: a piercing arrow keeps what it killed (`piercedAndKilledEntities`); a
 /// player's arrow fires the trigger with that list on every hit, else with what it hit if
 /// that died.
-fn arrow_kills(ents: &mut Entities, a: &mut ArrowData, target: EntityId) {
+fn arrow_kills(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    a: &mut ArrowData,
+    target: EntityId,
+) {
     let dead = ents.mob(target).map_or_else(
         || {
             ents.player(target)
@@ -855,7 +889,8 @@ fn arrow_kills(ents: &mut Entities, a: &mut ArrowData, target: EntityId) {
                 let views = victims
                     .iter()
                     .map(|&(id, kind, pos)| {
-                        view::snapshot(ents, id).map_or_else(|| EntityView::new(kind, pos), |v| *v)
+                        view::snapshot(data, ents, id)
+                            .map_or_else(|| EntityView::new(kind, pos), |v| *v)
                     })
                     .collect();
                 trigger::Event::KilledByArrow(

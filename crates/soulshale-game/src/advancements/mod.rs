@@ -12,16 +12,20 @@
     clippy::as_conversions
 )]
 
-pub mod award;
-pub mod predicate;
+pub(crate) mod award;
+pub use soulshale_gamedata::advancements::predicate;
 mod progress;
-pub mod tracking;
-pub mod trigger;
+pub(crate) mod tracking;
+pub(crate) mod trigger;
 #[cfg(test)]
 mod vanilla_tests;
-pub mod view;
+pub(crate) mod view;
 
-use std::collections::{BTreeMap, HashMap};
+pub use tracking::tick as tracking_tick;
+pub use trigger::{Event, Snapshot, TriggerContext, TriggerKind, WithProgress};
+pub use view::{fire, listens, looked_at, resolve_combat, snapshot};
+
+use std::collections::BTreeMap;
 
 pub use progress::{Grant, GrantFn, GrantGate, PlayerAdvancements};
 use serde_json::Value;
@@ -29,16 +33,13 @@ use soulshale_protocol::packets::play::clientbound::{AdvancementDisplay, Advance
 use soulshale_protocol::text::{Color, Component, HoverEvent, NamedColor};
 use soulshale_protocol::types::Identifier;
 
-use predicate::{Res, object, qualify, string};
-use trigger::{Conditions, TriggerKind};
+use predicate::{Res, object, string};
+use soulshale_data::registry::qualify;
+use trigger::Conditions;
 
-/// `AdvancementType`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Frame {
-    Task,
-    Challenge,
-    Goal,
-}
+pub use crate::state::advancements::{
+    Advancement, Advancements, Criterion, Display, Frame, Rewards,
+};
 
 impl Frame {
     /// The serialized name.
@@ -65,63 +66,6 @@ impl Frame {
             _ => NamedColor::Green,
         })
     }
-}
-
-/// `DisplayInfo`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Display {
-    pub title: Component,
-    pub description: Component,
-    /// Icon item id and count (component changes of icons are not kept).
-    pub icon: (u16, i32),
-    pub background: Option<String>,
-    pub frame: Frame,
-    pub show_toast: bool,
-    pub announce_to_chat: bool,
-    pub hidden: bool,
-}
-
-/// `AdvancementRewards`.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Rewards {
-    pub experience: i32,
-    /// Loot table ids.
-    pub loot: Vec<String>,
-    /// Recipe ids.
-    pub recipes: Vec<String>,
-    /// The function id.
-    pub function: Option<String>,
-}
-
-/// A named criterion.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Criterion {
-    pub name: String,
-    pub trigger: TriggerKind,
-    pub conditions: Conditions,
-}
-
-/// An advancement with its place in the tree.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Advancement {
-    pub id: String,
-    /// The parent's index; `None` for roots and advancements outside the tree.
-    pub parent: Option<u32>,
-    /// Boxed: most advancements (the recipe ones) have none.
-    pub display: Option<Box<Display>>,
-    pub rewards: Rewards,
-    /// The criteria, sorted by name.
-    pub criteria: Vec<Criterion>,
-    /// `AdvancementRequirements`: all lists, any criterion (index) of each list.
-    pub requirements: Vec<Vec<u16>>,
-    pub sends_telemetry_event: bool,
-    /// Whether it is in the tree (its parents exist).
-    pub in_tree: bool,
-    /// Children in insertion order.
-    pub children: Vec<u32>,
-    parent_id: Option<String>,
-    x: f32,
-    y: f32,
 }
 
 impl Advancement {
@@ -179,24 +123,13 @@ impl Advancement {
     }
 }
 
-/// The advancements of the data packs (`ServerAdvancementManager` with its tree).
-#[derive(Debug, Default)]
-pub struct Advancements {
-    list: Vec<Advancement>,
-    by_id: HashMap<String, u32>,
-    /// Indices in tree insertion order.
-    tree_order: Vec<u32>,
-    /// The files that failed to parse (registry loading errors: the caller fails the load).
-    errors: Vec<crate::registry_errors::ElementError>,
-}
-
 /// `DisplayInfo.CODEC`.
 fn parse_display(v: &Value) -> Res<Display> {
     let o = object(v)?;
     let icon = object(o.get("icon").ok_or("display without icon")?)?;
-    let item_name = qualify(string(icon.get("id").ok_or("icon without id")?)?);
+    let item_name = string(icon.get("id").ok_or("icon without id")?)?;
     let item = soulshale_data::registry::ITEM
-        .id(&item_name)
+        .id(item_name)
         .ok_or_else(|| format!("unknown item {item_name}"))?;
     let count = icon
         .get("count")
@@ -221,7 +154,11 @@ fn parse_display(v: &Value) -> Res<Display> {
         title: component("title")?,
         description: component("description")?,
         icon: (item, count),
-        background: o.get("background").map(string).transpose()?.map(qualify),
+        background: o
+            .get("background")
+            .map(string)
+            .transpose()?
+            .map(|s| qualify(s).into_owned()),
         frame,
         show_toast: flag("show_toast", true)?,
         announce_to_chat: flag("announce_to_chat", true)?,
@@ -238,8 +175,11 @@ fn parse_rewards(v: Option<&Value>) -> Res<Rewards> {
     let ids = |key: &str| -> Res<Vec<String>> {
         match o.get(key) {
             None => Ok(Vec::new()),
-            Some(Value::String(s)) => Ok(vec![qualify(s)]),
-            Some(Value::Array(list)) => list.iter().map(|e| string(e).map(qualify)).collect(),
+            Some(Value::String(s)) => Ok(vec![qualify(s).into_owned()]),
+            Some(Value::Array(list)) => list
+                .iter()
+                .map(|e| string(e).map(|s| qualify(s).into_owned()))
+                .collect(),
             Some(other) => Err(format!("{key}: not a list {other}")),
         }
     };
@@ -250,7 +190,11 @@ fn parse_rewards(v: Option<&Value>) -> Res<Rewards> {
             .ok_or("bad experience")?,
         loot: ids("loot")?,
         recipes: ids("recipes")?,
-        function: o.get("function").map(string).transpose()?.map(qualify),
+        function: o
+            .get("function")
+            .map(string)
+            .transpose()?
+            .map(|s| qualify(s).into_owned()),
     })
 }
 
@@ -273,7 +217,11 @@ fn decorate_name(d: &Display) -> Component {
 fn parse(id: &str, text: &str) -> Res<Advancement> {
     let root: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let o = object(&root)?;
-    let parent_id = o.get("parent").map(string).transpose()?.map(qualify);
+    let parent_id = o
+        .get("parent")
+        .map(string)
+        .transpose()?
+        .map(|s| qualify(s).into_owned());
     let display = o
         .get("display")
         .map(parse_display)
@@ -372,11 +320,13 @@ impl Advancements {
                     set.by_id.insert(id.clone(), index);
                     set.list.push(a);
                 }
-                Err(e) => set.errors.push(crate::registry_errors::ElementError::new(
-                    "minecraft:advancement",
-                    id,
-                    e,
-                )),
+                Err(e) => set
+                    .errors
+                    .push(soulshale_gamedata::registry_errors::ElementError::new(
+                        "minecraft:advancement",
+                        id,
+                        e,
+                    )),
             }
         }
         set.list.shrink_to_fit();
@@ -387,7 +337,7 @@ impl Advancements {
     }
 
     /// The files [`Advancements::load`] could not parse, with the reason.
-    pub fn errors(&self) -> &[crate::registry_errors::ElementError] {
+    pub fn errors(&self) -> &[soulshale_gamedata::registry_errors::ElementError] {
         &self.errors
     }
 
@@ -886,11 +836,12 @@ mod tests {
             }
         }
         struct Nowhere;
-        use crate::advancements::predicate::{EntityView, World};
         use crate::advancements::trigger::{TriggerContext, TriggerKind};
         use crate::inventory::PlayerInventory;
         use crate::item::ItemStack;
+        use soulshale_gamedata::advancements::predicate::{EntityView, World};
 
+        let game_data: Option<&soulshale_gamedata::GameData> = None;
         let cache = std::env::var_os("SOULSHALE_CACHE").map_or_else(
             || {
                 std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -929,7 +880,11 @@ mod tests {
         );
         progress.check_inventory(&inventory, None);
         let view = EntityView::new("minecraft:player", soulshale_base::Vec3::ZERO);
-        progress.process([], &TriggerContext::new(&Nowhere, &view, &inventory));
+        progress.process(
+            game_data,
+            [],
+            &TriggerContext::new(&Nowhere, &view, &inventory),
+        );
         assert!(progress.is_done(root));
         assert!(progress.take_completed().contains(&root));
         let packet = progress.flush(true).unwrap();

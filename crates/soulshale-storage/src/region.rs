@@ -111,7 +111,7 @@ impl RegionFile {
     }
 
     /// Opens a region file only for reading: the file is never written, not even a short
-    /// header padded (it reads as empty); `None` when it does not exist. Writes through it
+    /// header padded; `None` when it does not exist. Writes through it
     /// fail.
     pub fn open_read_only(path: &Path) -> io::Result<Option<RegionFile>> {
         Self::open_with(path, false, false)
@@ -146,10 +146,13 @@ impl RegionFile {
         };
         let len = region.file.metadata()?.len() as usize;
         if len < HEADER_SECTORS * SECTOR {
+            if len != 0 {
+                return Err(invalid(format!("{}: truncated region header", region.name)));
+            }
             if !writable {
                 return Ok(Some(region));
             }
-            // New or truncated: start with an empty header (Vanilla pads the same way).
+            // New: start with an empty header (Vanilla pads the same way).
             region.file.set_len((HEADER_SECTORS * SECTOR) as u64)?;
             fs::write_all_at(&region.file, &[0; HEADER_SECTORS * SECTOR], 0)?;
             return Ok(Some(region));
@@ -166,18 +169,21 @@ impl RegionFile {
                     .unwrap_or_default(),
             );
             let (start, count) = ((offset >> 8) as usize, (offset & 255) as usize);
-            // Vanilla drops entries that point into the header or past the file end.
-            if offset == 0
-                || start < HEADER_SECTORS
-                || count == 0
-                || start + count > sectors_in_file
-            {
+            if offset == 0 {
                 continue;
             }
-            if region.is_free(start, count) {
-                region.mark(start, count, true);
-                region.offsets[i] = offset;
+            if start < HEADER_SECTORS
+                || count == 0
+                || start + count > sectors_in_file
+                || !region.is_free(start, count)
+            {
+                return Err(invalid(format!(
+                    "{}: invalid or overlapping slot {i}",
+                    region.name
+                )));
             }
+            region.mark(start, count, true);
+            region.offsets[i] = offset;
         }
         Ok(Some(region))
     }
@@ -312,7 +318,7 @@ impl RegionFile {
             buffer.resize((run_end - run_start) * SECTOR, 0);
             reads += 1;
             bytes += buffer.len();
-            let result = fs::read_exact_at(&self.file, &mut buffer, (run_start * SECTOR) as u64);
+            let result = read_sectors(&self.file, &mut buffer, run_start * SECTOR);
             for &(start, count, slot, ahead) in run {
                 let record = match &result {
                     Ok(()) => {
@@ -513,6 +519,24 @@ impl Drop for RegionFile {
     }
 }
 
+/// Reads whole sectors at `offset`. The file may end inside its last sector: Vanilla pads the
+/// last sector of a region file only when it closes the file cleanly, and its reader takes
+/// such a record anyway. The missing tail stays zero; a file shorter by more than that fails.
+fn read_sectors(file: &File, buf: &mut [u8], offset: usize) -> io::Result<()> {
+    match fs::read_exact_at(file, buf, offset as u64) {
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+            let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+            let have = len.saturating_sub(offset).min(buf.len());
+            if have + SECTOR <= buf.len() {
+                return Err(e);
+            }
+            buf[have..].fill(0);
+            fs::read_exact_at(file, &mut buf[..have], offset as u64)
+        }
+        other => other,
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cast_possible_truncation,
@@ -599,6 +623,37 @@ mod tests {
             slots,
             [(0, false), (1, false), (2, false), (3, true), (5, true)]
         );
+        for read in &out {
+            let record = read.record.as_ref().unwrap().as_ref().unwrap();
+            assert_eq!(record.len(), 5001);
+            assert_eq!(record[1], read.slot as u8);
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A file that ends inside its last sector (Vanilla pads it only on a clean close) reads
+    /// all its records, also those read in one run with the last one.
+    #[test]
+    fn unpadded_last_sector_reads() {
+        let dir = std::env::temp_dir().join(format!("soulshale-region-u-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("r.0.0.mca");
+        let _ = fs::remove_file(&path);
+        let mut region = RegionFile::open(&path, true).unwrap().unwrap();
+        for x in 0..4 {
+            region
+                .write(ChunkPos::new(x, 0), Compression::None, &vec![x as u8; 5000])
+                .unwrap();
+        }
+        drop(region);
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        let len = file.metadata().unwrap().len();
+        file.set_len(len - (2 * SECTOR as u64 - 5005)).unwrap();
+        drop(file);
+        let region = RegionFile::open(&path, false).unwrap().unwrap();
+        let mut out = Vec::new();
+        region.read_many((0, 0), &[0, 1, 2, 3], &[], &mut out);
+        assert_eq!(out.len(), 4);
         for read in &out {
             let record = read.record.as_ref().unwrap().as_ref().unwrap();
             assert_eq!(record.len(), 5001);

@@ -5,8 +5,8 @@ use super::super::kinds::{self, FarmClimate, Kind};
 use super::super::nearby::NearbyPlayers;
 use super::super::{Environment, MobData};
 use super::SpawnTable;
-use crate::level::Level;
-use crate::survival::rules::Difficulty;
+use crate::rules::Difficulty;
+use crate::state::Level;
 use soulshale_base::random::LegacyRandom;
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
 use soulshale_world::entity::{EntityId, Rotation};
@@ -74,6 +74,7 @@ pub fn finalize_in_group(
         ..crate::level::difficulty::at(level, pos)
     };
     let mut ctx = SpawnContext {
+        seeds: level.seeds.clone(),
         difficulty,
         special_multiplier: instance.special_multiplier(),
         effective_difficulty: instance.effective,
@@ -89,7 +90,7 @@ pub fn finalize_in_group(
         ride: None,
         own_state: 0,
     };
-    kinds::finalize_spawn(mob, &mut ctx, random);
+    kinds::finalize_spawn(level.game_data(), mob, &mut ctx, random);
     *group = ctx.group;
     if let Some(vehicle) = ctx.ride {
         ctx.extra.push(ExtraMob {
@@ -102,7 +103,7 @@ pub fn finalize_in_group(
 }
 
 /// Adds a finished mob and the mobs spawned with it (`addFreshEntityWithPassengers`) for
-/// `reason`. A plugin may cancel the spawn ([`Entities::spawned`](crate::entities::Entities::spawned)):
+/// `reason`. A plugin may cancel the spawn ([`Entities::spawned`](crate::state::Entities::spawned)):
 /// the returned mob is then gone and nothing spawns with it.
 pub fn add_mob_with(
     level: &mut Level,
@@ -242,7 +243,7 @@ fn add_mob_raw_looking(
     head: f32,
     body: f32,
 ) -> EntityId {
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(&level.seeds);
     mob.y_body_rot = body;
     let rot = Rotation {
         y_rot,

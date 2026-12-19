@@ -5,7 +5,7 @@ use super::{
     Digging, LevelReader, PlayContext, Swing, after_item_use, any_block_use, block_effects,
     block_update, build_limit_message, can_light, dig_events, direction_wrapped, events_ids,
     hand_index, has_use_action, is_game_master_block, item_use, open_menu, relative, use_ender_eye,
-    was_block_placement_attempt, wear, wire,
+    was_block_placement_attempt, wear,
 };
 use crate::advancements::trigger::{Event, TriggerKind};
 use crate::block::place::{self, PlaceContext};
@@ -19,6 +19,7 @@ use dig_events::spawn_protection_message;
 use soulshale_base::{BlockPos, Direction, Vec3};
 use soulshale_config::GameMode;
 use soulshale_data::block::BlockState;
+use soulshale_data::block::property::LIT;
 use soulshale_protocol::packets::play::serverbound::Hand;
 use std::ops::ControlFlow;
 use wear::hurt_and_break;
@@ -31,12 +32,25 @@ impl Digging {
         p: &soulshale_protocol::packets::play::serverbound::UseItemOn,
         sink: &dyn PacketSink,
     ) {
+        self.handle_use_item_on(ctx, p, sink, false, None);
+    }
+
+    pub(crate) fn handle_use_item_on(
+        &mut self,
+        ctx: &mut PlayContext<'_>,
+        p: &soulshale_protocol::packets::play::serverbound::UseItemOn,
+        sink: &dyn PacketSink,
+        awaiting_teleport: bool,
+        motion: Option<super::PacketMotion<'_>>,
+    ) {
+        #[cfg(feature = "test-support")]
+        let awaiting_teleport = awaiting_teleport && !self.direct_block_use;
         self.ack(p.sequence.max(0));
         self.entity_item_use = false;
         self.bind_fence = None;
         self.start_using = None;
         self.plugin_denied = false;
-        let pos = BlockPos::new(p.pos.x, p.pos.y, p.pos.z);
+        let pos = p.pos;
         let face = direction_wrapped(p.face);
         if !ctx.actor.within_block_range(pos, 1.0) {
             return;
@@ -69,10 +83,10 @@ impl Digging {
                 spawn_protection_message(sink, pos);
             } else if !ctx.level.is_loaded(pos) {
                 // Not loaded yet: nothing happens.
-            } else if !ctx.level.within_border(pos) {
+            } else if awaiting_teleport || !ctx.level.within_border(pos) {
                 // `mayInteract` refuses: Vanilla answers with the build limit message.
                 build_limit_message(sink, true, max_y);
-            } else if !ctx.interact_event(
+            } else if !ctx.interact_in_packet(
                 crate::hooks::codes::interact::USE_ON_BLOCK,
                 p.hand,
                 Some((
@@ -89,6 +103,7 @@ impl Digging {
                         f64::from(p.cursor_z),
                     )),
                 )),
+                motion,
             ) {
                 // A plugin cancelled the use: the block updates below correct the client.
                 self.plugin_denied = true;
@@ -180,9 +195,9 @@ impl Digging {
         }
         // `useItemOn`: an item on cooldown is not used on the block.
         if ctx
-            .cooldowns
+            .survival
             .as_deref()
-            .is_some_and(|c| c.is_on_cooldown(&stack))
+            .is_some_and(|s| s.cooldowns.is_on_cooldown(&stack))
         {
             return false;
         }
@@ -292,7 +307,7 @@ impl Digging {
             self.use_shelf(ctx, click, hit, state)
         } else if hand == Hand::MainHand
             && ctx.actor.leads_mobs
-            && crate::mob::tame::is_knot_block(state)
+            && crate::mob::tame::is_knot_block(Some(ctx.data), state)
             && let Some(player) = ctx.actor.entity
             && ctx
                 .level
@@ -411,10 +426,7 @@ impl Digging {
                 infinite: ctx.actor.creative(),
                 // `canEat(false)`: creative players are invulnerable.
                 can_eat: ctx.actor.creative()
-                    || ctx
-                        .food
-                        .as_deref()
-                        .is_some_and(crate::survival::food::FoodData::needs_food),
+                    || ctx.survival.as_deref().is_some_and(|s| s.food.needs_food()),
                 game_master: ctx.actor.creative() && ctx.actor.permission_level >= 2,
                 main_hand: hand == Hand::MainHand,
                 off_hand_item: ctx.inventory.offhand.item,
@@ -576,7 +588,7 @@ impl Digging {
                     f64::from(pos.z) + 0.5,
                 ),
                 u16::try_from(
-                    crate::survival::sound_event("minecraft:item.lodestone_compass.lock").0,
+                    crate::output::sound_event("minecraft:item.lodestone_compass.lock").0,
                 )
                 .unwrap_or(0),
                 crate::player::world::SoundSource::Players,
@@ -705,19 +717,16 @@ impl Digging {
         stack: &ItemStack,
         pos: BlockPos,
     ) {
-        if !crate::consumable::is_consumable(stack) {
+        if !soulshale_item::consumable::is_consumable(stack) {
             return;
         }
-        let can = crate::consumable::food(stack).is_none_or(|food| {
+        let can = soulshale_item::consumable::food(stack).is_none_or(|food| {
             food.can_always_eat
                 || matches!(
                     ctx.actor.game_mode,
                     GameMode::Creative | GameMode::Spectator
                 )
-                || ctx
-                    .food
-                    .as_deref()
-                    .is_some_and(crate::survival::food::FoodData::needs_food)
+                || ctx.survival.as_deref().is_some_and(|s| s.food.needs_food())
         });
         if !can {
             return;
@@ -846,10 +855,7 @@ impl Digging {
         for (player, pos, front) in editors {
             if Some(player) == ctx.actor.entity {
                 sink.send(
-                    &soulshale_protocol::packets::play::clientbound::OpenSignEditor {
-                        pos: wire(pos),
-                        front,
-                    },
+                    &soulshale_protocol::packets::play::clientbound::OpenSignEditor { pos, front },
                 );
             }
         }
@@ -870,10 +876,10 @@ impl Digging {
         if !lightable {
             // `BaseFireBlock.canBePlacedAt`.
             let reader = LevelReader(&*ctx.level);
-            let fire = place::fire_state(&reader, target);
+            let fire = place::fire_state(Some(ctx.data), &reader, target);
             let forward = place::horizontal_direction_of(ctx.actor.y_rot);
             let placeable = ctx.level.block(target).is_air()
-                && (place::can_survive(fire, target, &reader)
+                && (place::can_survive(Some(ctx.data), fire, target, &reader)
                     || ctx.level.lights_portal(target, forward));
             if !placeable {
                 return false;
@@ -898,7 +904,7 @@ impl Digging {
         // Bukkit's `BlockPlaceEvent` of the fire (Paper's placement capture of `useOn`):
         // cancelled, no fire.
         if !lightable {
-            let fire = place::fire_state(&LevelReader(&*ctx.level), target);
+            let fire = place::fire_state(Some(ctx.data), &LevelReader(&*ctx.level), target);
             let item = match hand {
                 Hand::MainHand => ctx.inventory.selected_item().clone(),
                 Hand::OffHand => ctx.inventory.offhand.clone(),
@@ -908,10 +914,7 @@ impl Digging {
                 hand: hand_index(hand),
                 item: &item,
             };
-            if !ctx
-                .hooks
-                .block_place(ctx.hook_world(), ctx.actor.uuid, target, fire, &placed)
-            {
+            if !ctx.allow_place(hand, target, fire, &placed) {
                 self.plugin_denied = true;
                 return false;
             }
@@ -940,9 +943,9 @@ impl Digging {
             play_use_sound(ctx);
         }
         let new_state = if lightable {
-            state.with("lit", "true").unwrap_or(state)
+            state.with(LIT, true).unwrap_or(state)
         } else {
-            place::fire_state(&LevelReader(&*ctx.level), target)
+            place::fire_state(Some(ctx.data), &LevelReader(&*ctx.level), target)
         };
         ctx.level
             .set_block(target, new_state, update::ALL_IMMEDIATE);

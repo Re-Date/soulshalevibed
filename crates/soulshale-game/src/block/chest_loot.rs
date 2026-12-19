@@ -19,8 +19,9 @@ use soulshale_nbt::{Compound, Tag};
 use soulshale_world::entity::EntityId;
 
 use crate::item::ItemStack;
-use crate::level::{BlockEntity, Level};
 use crate::loot::{LootContext, LootRandom};
+use crate::state::level::Level;
+use crate::state::level::block_entity::BlockEntity;
 
 /// `tryLoadLootTable`: `LootTable` and `LootTableSeed`.
 pub fn load(nbt: &Compound) -> (Option<String>, i64) {
@@ -234,7 +235,7 @@ pub fn generated_loot(level: &mut Level, player: Option<EntityId>, table: &str) 
             .is_some_and(|e| e.kind() == soulshale_data::entity::ids::PLAYER)
     };
     if let Some(player) = player.filter(is_player) {
-        let event = crate::advancements::trigger::Event::GenerateLoot(table.to_owned());
+        let event = crate::state::advancements::trigger::Event::GenerateLoot(table.to_owned());
         level.trigger(player, event);
     }
 }
@@ -246,7 +247,7 @@ fn player_luck(level: &Level, player: Option<EntityId>) -> f32 {
         .map_or(0.0, |p| {
             p.survival
                 .effects
-                .attribute(crate::effect::attribute::Attribute::LUCK, 0.0) as f32
+                .attribute(crate::status::attribute::Attribute::LUCK, 0.0) as f32
         })
 }
 
@@ -260,6 +261,7 @@ pub fn fill(
     player: Option<EntityId>,
     items: &mut [ItemStack],
 ) {
+    let level_data = level.game_data_arc().cloned();
     with_context(
         level,
         table,
@@ -269,7 +271,8 @@ pub fn fill(
         player,
         None,
         |data, ctx, rng| {
-            data.loot.fill(table, ctx, rng, items);
+            data.loot
+                .fill(level_data.as_deref(), table, ctx, rng, items);
         },
     );
 }
@@ -285,6 +288,7 @@ pub fn roll(
     player: Option<EntityId>,
     tool: Option<&ItemStack>,
 ) -> Vec<ItemStack> {
+    let level_data = level.game_data_arc().cloned();
     let mut out = Vec::new();
     with_context(
         level,
@@ -295,7 +299,8 @@ pub fn roll(
         player,
         tool,
         |data, ctx, rng| {
-            data.loot.roll(table, ctx, rng, &mut out);
+            data.loot
+                .roll(level_data.as_deref(), table, ctx, rng, &mut out);
         },
     );
     out
@@ -312,9 +317,10 @@ fn with_context(
     luck: f32,
     player: Option<EntityId>,
     tool: Option<&ItemStack>,
-    f: impl FnOnce(&crate::player::play::GameData, &LootContext<'_>, &mut dyn LootRandom),
+    f: impl FnOnce(&soulshale_gamedata::GameData, &LootContext<'_>, &mut dyn LootRandom),
 ) {
-    let Some(data) = crate::player::play::game_data() else {
+    let level_data = level.game_data_arc().cloned();
+    let Some(data) = level_data.as_deref() else {
         return;
     };
     // `BlockPos.containing(origin)`.
@@ -372,11 +378,11 @@ fn with_context(
         };
         if seed != 0 {
             let mut rng = LegacyRandom::new(seed);
-            f(&data, &ctx, &mut rng);
+            f(data, &ctx, &mut rng);
         } else if let Some(key) = data.loot.random_sequence(table) {
-            level.with_random_sequence(key, |r| f(&data, &ctx, r));
+            level.with_random_sequence(key, |r| f(data, &ctx, r));
         } else {
-            f(&data, &ctx, &mut random);
+            f(data, &ctx, &mut random);
         }
     }
     level.restore_random(random);

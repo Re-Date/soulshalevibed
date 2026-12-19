@@ -55,10 +55,12 @@ impl Affliction {
     }
 
     /// `isAfflicted`.
-    pub fn afflicted(self, m: &MobData) -> bool {
+    pub fn afflicted(self, data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> bool {
         match self {
             Affliction::Drowning => m.fluids.eye_in_water,
-            Affliction::Freezing => m.in_powder_snow && !crate::mob::living::wears_freeze_immune(m),
+            Affliction::Freezing => {
+                m.in_powder_snow && !crate::mob::living::wears_freeze_immune(data, m)
+            }
         }
     }
 
@@ -89,14 +91,7 @@ impl Affliction {
     }
 }
 
-/// The state of a `ConversionTracker`: the affliction time, the conversion countdown and
-/// whether it converts (its synched boolean).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Conversion {
-    pub affliction: i32,
-    pub time: i32,
-    pub converting: bool,
-}
+pub use crate::state::mob::fam::undead::zombies::conversion::Conversion;
 
 /// `Zombie.tick`'s trackers after `Monster.tick`: drowning, then freezing.
 pub fn conversion_tick(t: &mut Tick<'_, '_>) {
@@ -112,7 +107,7 @@ fn tracker_tick(t: &mut Tick<'_, '_>, which: Affliction) {
     if !t.mob_ref().is_alive() || t.mob_ref().removed || t.mob_ref().no_ai {
         return;
     }
-    let afflicted = which.afflicted(t.mob_ref());
+    let afflicted = which.afflicted(t.level.game_data(), t.mob_ref());
     let (total_affliction, total_conversion) = which.times();
     let c = which.state_mut(zs_mut(t.mob()));
     if afflicted {
@@ -192,7 +187,9 @@ fn conversion_progress(t: &mut Tick<'_, '_>) -> i32 {
                         break 'out;
                     }
                     let state = t.level.block(BlockPos::new(xx, yy, zz));
-                    if crate::block::place::tags::SPEEDS_UP_ZOMBIE_VILLAGER_CURING.has(state) {
+                    if crate::block::place::tags::SPEEDS_UP_ZOMBIE_VILLAGER_CURING
+                        .has(t.level.game_data(), state)
+                    {
                         if t.mob().random.next_float() < 0.3 {
                             amount += 1;
                         }
@@ -208,6 +205,7 @@ fn conversion_progress(t: &mut Tick<'_, '_>) -> i32 {
 /// `finishConversion`: the zombie villager becomes a villager with its data, gossip, offers
 /// and experience; the player who cured it gains reputation.
 fn finish_curing(t: &mut Tick<'_, '_>) {
+    let level_data = t.level.game_data();
     let Some(z) = zs(t.mob_ref()).cloned() else {
         return;
     };
@@ -224,8 +222,7 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
             if stack.is_empty() {
                 continue;
             }
-            let bound =
-                crate::player::play::game_data().is_some_and(|d| d.prevents_armor_change(stack));
+            let bound = level_data.is_some_and(|d| d.prevents_armor_change(stack));
             if bound {
                 let index = match slot {
                     EquipmentSlot::OffHand | EquipmentSlot::Legs => 1,
@@ -250,10 +247,10 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
             crate::advancements::view::listens(
                 t.ents,
                 player,
-                crate::advancements::trigger::TriggerKind::CURED_ZOMBIE_VILLAGER,
+                crate::state::advancements::trigger::TriggerKind::CURED_ZOMBIE_VILLAGER,
             )
         })
-        .and_then(|_| crate::advancements::view::snapshot(t.ents, t.id));
+        .and_then(|_| crate::advancements::view::snapshot(t.level.game_data(), t.ents, t.id));
     let Some(id) = super::super::convert_to(
         t,
         Kind::Villager,
@@ -262,6 +259,7 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
         crate::hooks::codes::transform_reason::CURED,
         |v| {
             crate::mob::fam::village::villager::cured(
+                t.level.game_data(),
                 v,
                 z.villager_type,
                 z.profession,
@@ -283,8 +281,8 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
     };
     // The dropped equipment (`spawnAtLocation`, created after the villager).
     for stack in dropped {
-        let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
-        t.env.out.push(crate::survival::Effect::DropItem {
+        let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(&t.level.seeds);
+        t.env.out.push(crate::output::Effect::DropItem {
             dropper: None,
             random: item_random,
             uuid,
@@ -319,13 +317,13 @@ fn finish_curing(t: &mut Tick<'_, '_>) {
         && let Some(player) = t.ents.player_by_uuid(starter)
     {
         if let Some(zombie) = zombie
-            && let Some(villager) = crate::advancements::view::snapshot(t.ents, id)
+            && let Some(villager) =
+                crate::advancements::view::snapshot(t.level.game_data(), t.ents, id)
             && let Some(p) = t.ents.player_mut(player)
         {
-            p.advancements
-                .trigger(crate::advancements::trigger::Event::CuredZombieVillager(
-                    zombie, villager,
-                ));
+            p.advancements.trigger(
+                crate::state::advancements::trigger::Event::CuredZombieVillager(zombie, villager),
+            );
         }
         crate::mob::fam::village::villager::reputation_event(
             t.ents,

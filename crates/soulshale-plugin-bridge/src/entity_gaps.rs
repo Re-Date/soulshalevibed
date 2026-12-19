@@ -5,17 +5,17 @@
 //! vehicle's damage, a dragon's podium, a merchant's customer and the per-player settings
 //! (experience cooldown, idle time, transfer, death score, flying fall damage, view and
 //! simulation distance, fishing hook). The game keeps them where Vanilla or Paper does; see
-//! [`soulshale_game::paper_extra`].
+//! `soulshale_game::plugin_state::extra`.
 
 use soulshale_abi::entities::prop;
 use soulshale_abi::status;
 use soulshale_abi::{Str, Uuid, Value, Vec3, key, value_tag};
 use soulshale_base::{BlockPos, Vec3 as GameVec3};
 use soulshale_game::entities::Entities;
-use soulshale_game::mob::fam::companion::panda::{self, PandaState};
-use soulshale_game::mob::fam::plugin_state::{self, Flag};
-use soulshale_game::mob::missile::MissileKind;
-use soulshale_game::mob::{Kind, MobData};
+use soulshale_game::mob::{
+    self, Kind, MissileKind, MobData, PandaState,
+    plugin_state::{self, Flag},
+};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 use super::goals::with_mob;
@@ -211,7 +211,7 @@ fn read(w: &impl ReadWorld, entity: u128, p: u32) -> Result<Value> {
             .ok_or(status::INVALID_ARGUMENT);
     }
     if (prop::PLAYER_EXP_COOLDOWN..=prop::PLAYER_FISHING).contains(&p) {
-        return read_player(w, ents, id, p);
+        return read_player(w, ents, id, entity, p);
     }
     Ok(match p {
         prop::SPAWN_REASON => int(ents.spawn_info(id).map_or(0, |i| i64::from(i.reason))),
@@ -256,12 +256,11 @@ fn default_gravity(w: &impl ReadWorld, ents: &Entities, id: EntityId, entity: u1
         return super::entity_props::attribute(w, entity, "minecraft:gravity").map(|(_, v)| v);
     }
     let kind = ents.store.get(id).ok_or(status::NOT_FOUND)?.kind();
-    Ok(soulshale_game::paper_extra::default_gravity(kind))
+    Ok(soulshale_game::plugin_state::default_gravity(kind))
 }
 
 /// The properties of single kinds.
 fn read_kind(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Result<Value> {
-    use soulshale_game::mob::fam::{mount, undead, village};
     Ok(match p {
         prop::HEAD_ROT_SPEED => {
             #[allow(clippy::cast_possible_truncation, reason = "whole degrees")]
@@ -270,11 +269,11 @@ fn read_kind(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Resul
         }
         prop::MAX_HEAD_PITCH => {
             #[allow(clippy::cast_possible_truncation, reason = "whole degrees")]
-            let n = soulshale_game::mob::kinds::max_head_x_rot(mob(ents, id)?) as i64;
+            let n = soulshale_game::mob::max_head_x_rot(mob(ents, id)?) as i64;
             int(n)
         }
         prop::PANDA_SCARED => flag(
-            panda::is_scared(mob(ents, id)?, w.level()?.is_thundering())
+            mob::panda_is_scared(mob(ents, id)?, w.level()?.is_thundering())
                 .ok_or(status::INVALID_ARGUMENT)?,
         ),
         prop::DANCING => {
@@ -287,7 +286,7 @@ fn read_kind(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Resul
         prop::ALLAY_JUKEBOX => {
             let m = mob(ents, id)?;
             require(m, Kind::Allay)?;
-            mount::allay::allay(m)
+            mob::allay(m)
                 .jukebox_pos
                 .map_or_else(|| value(value_tag::NONE), block)
         }
@@ -319,7 +318,7 @@ fn read_kind(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Resul
                 .or_else(|| ents.boat(id).map(|b| b.damage))
                 .ok_or(status::INVALID_ARGUMENT)?,
         )),
-        prop::DRAGON_PODIUM => block(soulshale_game::mob::boss::dragon::podium_origin(
+        prop::DRAGON_PODIUM => block(soulshale_game::mob::podium_origin(
             mob(ents, id)?
                 .boss
                 .dragon()
@@ -330,12 +329,17 @@ fn read_kind(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Resul
             if !matches!(m.kind, Kind::Villager | Kind::WanderingTrader) {
                 return Err(status::INVALID_ARGUMENT);
             }
-            uuid_of(ents, village::state(m).merchant.trading_player)
+            let trade = &mob::village_state(m).merchant;
+            if trade.remote_trade.is_some() {
+                uuid(trade.trading_uuid)
+            } else {
+                uuid_of(ents, trade.trading_player)
+            }
         }
         prop::CAN_EXPLODE => {
             let m = mob(ents, id)?;
             require(m, Kind::SulfurCube)?;
-            flag(undead::cubes::can_explode(m))
+            flag(mob::can_explode(m))
         }
         _ => return Err(status::INVALID_ARGUMENT),
     })
@@ -349,10 +353,41 @@ fn require(m: &MobData, kind: Kind) -> Result<()> {
     }
 }
 
-fn read_player(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Result<Value> {
+fn read_player(
+    w: &impl ReadWorld,
+    ents: &Entities,
+    id: EntityId,
+    uuid: u128,
+    p: u32,
+) -> Result<Value> {
+    if matches!(
+        p,
+        prop::PLAYER_VIEW_DISTANCE | prop::PLAYER_SIMULATION_DISTANCE
+    ) {
+        let (view, simulation) = if let Some(player) = ents.player(id) {
+            let paper = &player.connection.paper;
+            (paper.view_distance, paper.simulation_distance)
+        } else {
+            let c = w
+                .lent_attributes(uuid)
+                .ok_or(status::INVALID_ARGUMENT)?
+                .connection;
+            (c.view_distance, c.simulation_distance)
+        };
+        let own = if p == prop::PLAYER_VIEW_DISTANCE {
+            view
+        } else {
+            simulation
+        };
+        let distance = match own {
+            Some(d) => i32::from(d),
+            None if p == prop::PLAYER_VIEW_DISTANCE => w.level()?.chunks.settings().view_distance,
+            None => w.level()?.chunks.settings().simulation_distance,
+        };
+        return Ok(int(i64::from(distance)));
+    }
     let player = ents.player(id).ok_or(status::INVALID_ARGUMENT)?;
     let paper = &player.connection.paper;
-    let distance = |own: Option<u8>, world: i32| int(i64::from(own.map_or(world, i32::from)));
     Ok(match p {
         prop::PLAYER_EXP_COOLDOWN => int(i64::from(player.survival.take_xp_delay)),
         prop::PLAYER_IDLE_MILLIS => int(i64::try_from(
@@ -362,14 +397,6 @@ fn read_player(w: &impl ReadWorld, ents: &Entities, id: EntityId, p: u32) -> Res
         prop::PLAYER_TRANSFERRED => flag(paper.transferred),
         prop::PLAYER_DEATH_SCORE => int(i64::from(player.survival.score)),
         prop::PLAYER_FLYING_FALL_DAMAGE => int(paper.flying_fall_damage.map_or(-1, i64::from)),
-        prop::PLAYER_VIEW_DISTANCE => distance(
-            paper.view_distance,
-            w.level()?.chunks.settings().view_distance,
-        ),
-        prop::PLAYER_SIMULATION_DISTANCE => distance(
-            paper.simulation_distance,
-            w.level()?.chunks.settings().simulation_distance,
-        ),
         prop::PLAYER_FISHING => uuid_of(ents, player.survival.fishing),
         _ => return Err(status::INVALID_ARGUMENT),
     })
@@ -468,15 +495,14 @@ fn set_killer(ents: &mut Entities, id: EntityId, v: &Value) -> Result<()> {
 }
 
 fn write_kind(ents: &mut Entities, id: EntityId, p: u32, v: &Value) -> Result<()> {
-    use soulshale_game::mob::fam::mount::allay;
     match p {
         prop::ALLAY_JUKEBOX => {
             let to = block_of(v)?;
             let m = ents.mob_mut(id).ok_or(status::INVALID_ARGUMENT)?;
             require(m, Kind::Allay)?;
-            match (to, allay::allay(m).jukebox_pos) {
-                (Some(pos), _) => allay::set_jukebox_playing(m, pos, true),
-                (None, Some(old)) => allay::set_jukebox_playing(m, old, false),
+            match (to, mob::allay(m).jukebox_pos) {
+                (Some(pos), _) => mob::set_jukebox_playing(m, pos, true),
+                (None, Some(old)) => mob::set_jukebox_playing(m, old, false),
                 (None, None) => {}
             }
             return dirty(ents, id);
@@ -555,7 +581,6 @@ fn write_kind(ents: &mut Entities, id: EntityId, p: u32, v: &Value) -> Result<()
 
 /// A piglin's or allay's dance (`DANCING`, `DANCE_TICKS`).
 fn dance(w: &mut PluginWorld<'_>, entity: u128, p: u32, v: &Value) -> Result<()> {
-    use soulshale_game::mob::fam::mount::allay;
     let ents = w.0.entities_mut();
     let id = any_entity(ents, entity)?;
     let kind = mob(ents, id)?.kind;
@@ -563,7 +588,7 @@ fn dance(w: &mut PluginWorld<'_>, entity: u128, p: u32, v: &Value) -> Result<()>
         (Kind::Allay, prop::DANCING) => {
             let on = boolean(v)?;
             if let Some(m) = ents.mob_mut(id) {
-                allay::force_dancing(m, on);
+                mob::force_dancing(m, on);
             }
             dirty(ents, id)
         }

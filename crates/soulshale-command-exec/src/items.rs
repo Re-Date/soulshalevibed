@@ -11,7 +11,7 @@ use soulshale_command::error::CommandError;
 
 use soulshale_command::{Arg as ErrArg, Args, GameValue, ItemArg};
 use soulshale_data::entity::ids as entity_ids;
-use soulshale_data::registry::{DATA_COMPONENT_TYPE, ITEM};
+use soulshale_data::registry::{DATA_COMPONENT_TYPE, ITEM, qualify};
 use soulshale_game::entities::Entities;
 use soulshale_game::item::{self, ItemStack};
 use soulshale_game::level::Level;
@@ -109,24 +109,16 @@ pub fn sync_inventory(entities: &mut Entities, id: EntityId) {
 // --- Item stacks ------------------------------------------------------------------------------
 
 /// The translation key of an item's default name (`Item.getDescriptionId`).
-pub use soulshale_game::item_name::description_id as item_name_key;
-pub use soulshale_game::item_name::hover_name;
+pub use soulshale_item::item_name::description_id as item_name_key;
+pub use soulshale_item::item_name::hover_name;
 
 /// `ItemStack.getDisplayName`: the name in brackets in the rarity colour, showing the item on
 /// hover; `components` is the component patch as NBT when known.
 pub fn item_display(stack: &ItemStack, components: Option<&Compound>) -> Component {
-    soulshale_game::item_name::display_name(
+    soulshale_item::item_name::display_name(
         stack,
         components.map(|c| OpaqueNbt(Tag::Compound(c.clone()))),
     )
-}
-
-fn qualify(id: &str) -> String {
-    if id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
-    }
 }
 
 /// The wire value of a component written in an item argument (`ItemParser.readComponent`: the
@@ -202,9 +194,8 @@ pub fn encode_component(
             for (enchantment, level) in levels.iter() {
                 let key = qualify(enchantment);
                 let id = game
-                    .enchantments
-                    .get(&key)
-                    .and_then(|id| i32::try_from(*id).ok())
+                    .enchantment_id(&key)
+                    .and_then(|id| i32::try_from(id).ok())
                     .ok_or_else(|| {
                         missed(format!(
                             "Failed to get element {key} from registry minecraft:enchantment"
@@ -259,12 +250,12 @@ pub fn encode_component(
 /// The registry names of this server: its enchantments (data packs can add some), the
 /// installed registries otherwise. The installed ones are the first server's of the process,
 /// which differ from this one's when parity scenarios load other packs.
-struct ServerNames(std::sync::Arc<soulshale_game::player::play::GameData>);
+struct ServerNames(std::sync::Arc<soulshale_gamedata::GameData>);
 
 impl soulshale_protocol::components::Registries for ServerNames {
     fn size(&self, registry: &str) -> Option<usize> {
         if registry == "minecraft:enchantment" {
-            return Some(self.0.enchantments.len());
+            return Some(self.0.enchanting.list.len());
         }
         if registry == "minecraft:block_transformer" {
             return Some(self.0.block_transformers.entries.len());
@@ -278,14 +269,13 @@ impl soulshale_protocol::components::Registries for ServerNames {
 }
 
 impl components_nbt::RegistryNames for ServerNames {
-    fn entry_name(&self, registry: &str, id: usize) -> Option<&str> {
+    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>> {
         if registry == "minecraft:enchantment" {
             return self
                 .0
-                .enchantments
-                .iter()
-                .find(|(_, e)| usize::try_from(**e).ok() == Some(id))
-                .map(|(name, _)| name.as_str());
+                .enchanting
+                .get(u32::try_from(id).ok()?)
+                .map(|e| e.name.as_str().into());
         }
         if registry == "minecraft:block_transformer" {
             return self
@@ -293,7 +283,7 @@ impl components_nbt::RegistryNames for ServerNames {
                 .block_transformers
                 .entries
                 .get(id)
-                .map(|(name, _)| name.as_str());
+                .map(|(name, _)| name.as_str().into());
         }
         InstalledRegistries.entry_name(registry, id)
     }
@@ -302,9 +292,8 @@ impl components_nbt::RegistryNames for ServerNames {
         if registry == "minecraft:enchantment" {
             return self
                 .0
-                .enchantments
-                .get(name)
-                .and_then(|e| usize::try_from(*e).ok());
+                .enchantment_id(name)
+                .and_then(|e| usize::try_from(e).ok());
         }
         if registry == "minecraft:block_transformer" {
             return self.0.block_transformers.id_of(name);
@@ -422,8 +411,8 @@ fn spawn_drop(level: &mut Level, id: EntityId, stack: ItemStack) -> Option<Entit
         .player_mut(id)
         .map(|p| &mut p.survival.random)?;
     let (at, velocity) =
-        soulshale_game::player::play::throw_motion(pos, eye, rot.y_rot, rot.x_rot, random);
-    soulshale_game::block::drops::spawn_item(level, at, stack, velocity, 0, None)
+        soulshale_game::player::throw_motion(pos, eye, rot.y_rot, rot.x_rot, random);
+    soulshale_game::block::spawn_item(level, at, stack, velocity, 0, None)
 }
 
 /// `GiveCommand.giveItem` for one player: stacks into the inventory, the rest dropped.

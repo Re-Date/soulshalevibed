@@ -15,12 +15,11 @@ use soulshale_base::{Aabb, BlockPos};
 use soulshale_config::GameMode;
 use soulshale_game::entities::{Entities, PERSISTENT_DATA};
 use soulshale_game::gameplay_actions::remove_cause::PICKUP as PICKED_UP;
-use soulshale_game::hooks::GameHooks;
+use soulshale_game::hooks::{GameHooks, StatEventsExt as _};
 use soulshale_game::item::ItemStack;
 use soulshale_game::item_obfuscation::ItemObfuscation;
 use soulshale_game::level::Level;
-use soulshale_game::player::play::{Actor, PlayContext, throw_item};
-use soulshale_game::player::{PlayerData, join};
+use soulshale_game::player::{self, Actor, PlayContext, PlayerData, throw_item};
 use soulshale_game::stats::{Stat, StatType, custom};
 use soulshale_nbt::{List, Tag};
 use soulshale_protocol::SharedPacket;
@@ -28,7 +27,7 @@ use soulshale_protocol::packets::play::clientbound::{
     BlockChangedAck, SetEquipment, TakeItemEntity, UpdateAttributes,
 };
 use soulshale_protocol::text::{Component, style};
-use soulshale_storage::player_data::JsonFile;
+use soulshale_storage::player_data::{JsonFile, MenuReturn, PlayerData as SavedPlayer};
 use soulshale_world::entity::{EntityFlags, EntityId};
 
 impl WorldPlayers {
@@ -113,10 +112,11 @@ impl WorldPlayers {
                 );
             }
             // Bukkit's `PrepareItemCraftEvent` of a 2 × 2 grid a plugin changed.
-            player.inventory.craft_prepare_event(&hooks, uuid);
-            equipment_updates(&ctx, player, &me, network_id, &mut lists);
-            if let Some(update) =
-                soulshale_game::effect::living::player_speed_instance(network_id, player)
+            player
+                .inventory
+                .craft_prepare_event(level.game_data(), &hooks, uuid);
+            equipment_updates(level.game_data(), &ctx, player, &me, network_id, &mut lists);
+            if let Some(update) = soulshale_game::effect::player_speed_instance(network_id, player)
             {
                 lists.attributes.push((id, update));
             }
@@ -125,27 +125,8 @@ impl WorldPlayers {
             // `player_ai_step_end`).
             // A passenger touches the box spanning it and its vehicle, grown by (1, 0, 1); a
             // dead player touches nothing.
-            let step = player.survival.server_step;
-            let own = aabb.offset(step.x, step.y, step.z);
-            let reach = match level
-                .entities
-                .vehicle_of(id)
-                .and_then(|v| level.entities.store.get(v))
-            {
-                Some(v) => {
-                    let b = v.aabb();
-                    soulshale_base::Aabb::new(
-                        own.min_x.min(b.min_x),
-                        own.min_y.min(b.min_y),
-                        own.min_z.min(b.min_z),
-                        own.max_x.max(b.max_x),
-                        own.max_y.max(b.max_y),
-                        own.max_z.max(b.max_z),
-                    )
-                    .inflate(1.0, 0.0, 1.0)
-                }
-                None => own.inflate(1.0, 0.5, 1.0),
-            };
+            let own = player.survival.touch_box(aabb);
+            let reach = soulshale_game::mob::player_touch_area(&level.entities, id, own);
             if !player.unseen()
                 && player.survival.health > 0.0
                 && !player.connection.auth.locked
@@ -206,6 +187,7 @@ impl WorldPlayers {
         blocks: &WorldBlocks<'_>,
         lists: TickLists,
     ) {
+        let level_data = level.game_data_arc().cloned();
         let TickLists {
             taken,
             equipment,
@@ -220,7 +202,13 @@ impl WorldPlayers {
         takers.extend(taken.iter().map(|&(_, p, _)| p));
         let entities = &mut level.entities;
         for (picker, thrower, stack) in thrown {
-            soulshale_game::mob::animal::item_picked_up(entities, picker, thrower, &stack);
+            soulshale_game::mob::item_picked_up(
+                level_data.as_deref(),
+                entities,
+                picker,
+                thrower,
+                &stack,
+            );
         }
         // `detectEquipmentUpdates` changed the attributes in the player's tick; the tracking
         // of the next tick sends them.
@@ -320,7 +308,7 @@ impl WorldPlayers {
                 let Some(mut events) = level
                     .entities
                     .player_mut(picker)
-                    .and_then(|p| p.stats.prepare_new(&hooks))
+                    .and_then(|p| p.stats.prepare_new(soulshale_game::hooks::listened(&hooks)))
                 else {
                     continue;
                 };
@@ -375,7 +363,7 @@ impl WorldPlayers {
     ) {
         // `ServerPlayer.disconnect`: out of bed before the player is saved.
         let hooks = crate::plugins::hooks(global, self.level.dimension.as_str());
-        soulshale_game::survival::sleep::stop_sleep_in_bed(level, id, true, false, &hooks);
+        soulshale_game::survival::stop_sleep_in_bed(level, id, true, false, &hooks);
         let Some(uuid) = level.entities.store.get(id).map(|e| e.uuid()) else {
             return;
         };
@@ -384,7 +372,10 @@ impl WorldPlayers {
         };
         player.stats.award(custom::LEAVE_GAME, 1);
         let mut changes = player.stats.take_score_changes();
-        if let Some(mut events) = player.stats.prepare_increases(&mut changes, &hooks) {
+        if let Some(mut events) = player
+            .stats
+            .prepare_increases(&mut changes, soulshale_game::hooks::listened(&hooks))
+        {
             events.fire(&hooks, soulshale_game::hooks::HookWorld::of(level), uuid);
             if let Some(player) = level.entities.player_mut(id) {
                 changes.append(&mut player.stats.apply(events));
@@ -409,32 +400,19 @@ impl WorldPlayers {
             ),
             Leave::Reconfigure => log::debug!("{name} goes back to configuration"),
         }
-        // Bukkit's `PlayerQuitEvent` while the player is still in the world (read-only), before
-        // it is saved and removed, as Paper's `PlayerList.remove` fires it.
-        let hooks = crate::plugins::hooks(global, self.level.dimension.as_str());
-        let message = join::left_message(crate::scoreboard::display_name(
+        drop_menus_on_leave(level, id);
+        // The player and its persistent data are still live until the save below.
+        let message = player::left_message(crate::scoreboard::display_name(
             &global.parts(),
             &name,
             uuid,
         ));
-        // The player's persistent data stays writable for the event (saved with the player).
-        let mut data = level
-            .entities
-            .persistent_data_mut(id)
-            .map(std::mem::take)
-            .unwrap_or_default();
         let message = crate::plugins::player_message(&**frame, message, |json| {
-            let mut view = hooks
-                .view(soulshale_game::hooks::HookWorld::of(level))
-                .with_leaving(uuid, &mut data);
             global
                 .plugin
                 .plugins
-                .player_leave(&mut view, uuid, &name, json)
+                .player_leave(&mut hooks.player_view(level), uuid, &name, json)
         });
-        if let Some(d) = level.entities.persistent_data_mut(id) {
-            *d = data;
-        }
         if !global.roster.online_mode {
             let locked = level
                 .entities
@@ -476,7 +454,6 @@ impl WorldPlayers {
                 }
             }
         }
-        drop_menus_on_leave(level, id);
         let entities = &mut level.entities;
         entities.despawn(id);
         // Vanilla's order: the message, the entity removal (sent by the tracker this tick),
@@ -511,16 +488,85 @@ impl WorldPlayers {
         self.save_data(level, global, id);
     }
 
-    /// Queues the write of a player's data file alone (`PlayerDataStorage.save`, Paper's
-    /// `Player.saveData`); [`save_player`](Self::save_player) also writes its statistics and
+    /// Queues the write of a player's data file alone.
+    /// [`save_player`](Self::save_player) also writes its statistics and
     /// advancements. A later [`PlayerDataStore::load`] of the player reads what it wrote.
     ///
     /// [`PlayerDataStore::load`]: soulshale_storage::player_data::PlayerDataStore::load
     pub(crate) fn save_data(&self, level: &Level, global: Option<&Global>, id: EntityId) {
-        let entities = &level.entities;
-        let (Some(entity), Some(player)) = (entities.store.get(id), entities.player(id)) else {
-            return;
+        if let Some((uuid, change)) = self.data_change(level, global, id, None) {
+            self.store.update(uuid, change);
+        }
+    }
+
+    pub(crate) fn save_data_now(
+        &self,
+        level: &Level,
+        global: &Global,
+        id: EntityId,
+    ) -> std::io::Result<bool> {
+        let Some((uuid, change)) = self.data_change(level, Some(global), id, None) else {
+            return Ok(false);
         };
+        self.store.update_now(uuid, change)?;
+        Ok(true)
+    }
+
+    /// Keep the inventory private until the writer confirms the snapshot and receipt.
+    pub(crate) fn restore_saved(
+        &self,
+        level: &mut Level,
+        global: &Global,
+        player: u128,
+        stack: ItemStack,
+        receipt: u128,
+    ) -> std::io::Result<bool> {
+        let id = level
+            .entities
+            .player_by_uuid(player)
+            .ok_or_else(|| std::io::Error::other("missing player"))?;
+        let mut inventory = level
+            .entities
+            .player(id)
+            .ok_or_else(|| std::io::Error::other("missing inventory"))?
+            .inventory
+            .clone();
+        let fits = inventory.restore_deposit(stack);
+        let change = if fits {
+            Some(
+                self.data_change(level, Some(global), id, Some(&inventory))
+                    .ok_or_else(|| std::io::Error::other("missing player snapshot"))?
+                    .1,
+            )
+        } else {
+            None
+        };
+        match self.store.commit_menu_return(player, receipt, change)? {
+            MenuReturn::AlreadyCommitted => Ok(true),
+            MenuReturn::NoRoom => Ok(false),
+            MenuReturn::Committed => {
+                let entities = &mut level.entities;
+                let live = entities
+                    .player_mut(id)
+                    .ok_or_else(|| std::io::Error::other("missing inventory"))?;
+                live.inventory.items = inventory.items;
+                live.inventory.offhand = inventory.offhand;
+                soulshale_game::player::send_inventory(entities, id);
+                Ok(true)
+            }
+        }
+    }
+
+    fn data_change(
+        &self,
+        level: &Level,
+        global: Option<&Global>,
+        id: EntityId,
+        inventory: Option<&soulshale_game::inventory::PlayerInventory>,
+    ) -> Option<(u128, impl FnOnce(&mut SavedPlayer) + Send + use<>)> {
+        let entities = &level.entities;
+        let entity = entities.store.get(id)?;
+        let player = entities.player(id)?;
         let pos = entity.pos();
         let pos = [pos.x, pos.y, pos.z];
         let rotation = [entity.rot().y_rot, entity.rot().x_rot];
@@ -530,10 +576,7 @@ impl WorldPlayers {
         let game_mode = game_mode_id(player.game_mode);
         let uuid = entity.uuid();
         let mut live = soulshale_nbt::Compound::new();
-        live.insert(
-            "UUID",
-            Tag::IntArray(soulshale_nbt::snbt::uuid_to_ints(uuid).to_vec()),
-        );
+        live.insert("UUID", Tag::uuid(uuid));
         let motion = entity.velocity();
         live.insert(
             "Motion",
@@ -549,7 +592,7 @@ impl WorldPlayers {
         if let Some(data) = entities.persistent_data(id) {
             live.insert(PERSISTENT_DATA, data.clone());
         }
-        player.inventory.save(&mut live);
+        inventory.unwrap_or(&player.inventory).save(&mut live);
         player.survival.save(&mut live);
         live.insert(
             "post_effects",
@@ -575,12 +618,9 @@ impl WorldPlayers {
         live.insert("spawn_extra_particles_on_fall", Tag::Byte(0));
         if let Some((attacker, tick)) = player.survival.last_hurt_by_mob
             && let Some(uuid) =
-                soulshale_game::mob::entity_nbt::last_hurt_by_mob_uuid(player, entities, attacker)
+                soulshale_game::mob::last_hurt_by_mob_uuid(player, entities, attacker)
         {
-            live.insert(
-                "last_hurt_by_mob",
-                Tag::IntArray(soulshale_nbt::snbt::uuid_to_ints(uuid).to_vec()),
-            );
+            live.insert("last_hurt_by_mob", Tag::uuid(uuid));
             live.insert(
                 "ticks_since_last_hurt_by_mob",
                 Tag::Int(player.survival.tick_count.wrapping_sub(tick)),
@@ -602,7 +642,7 @@ impl WorldPlayers {
         }
         let (abilities, flying) = (player.survival.abilities, player.survival.flying);
         let icon_is_live = icon.is_some();
-        self.store.update(uuid, move |data| {
+        let change = move |data: &mut SavedPlayer| {
             data.pos = pos;
             data.rotation = rotation;
             data.on_ground = on_ground;
@@ -636,7 +676,43 @@ impl WorldPlayers {
             for (key, tag) in live.iter() {
                 data.other.insert(key, tag.clone());
             }
-        });
+        };
+        Some((uuid, change))
+    }
+
+    pub(crate) fn save_all_now(&self, level: &Level, global: &Global) -> bool {
+        let mut ok = true;
+        for (id, player) in level.entities.all_players() {
+            let Some((uuid, change)) = self.data_change(level, Some(global), id, None) else {
+                log::error!(
+                    "Missing player snapshot during save, records may be partially written"
+                );
+                ok = false;
+                continue;
+            };
+            for (file, result) in [
+                ("data", self.store.update_now(uuid, change)),
+                (
+                    "stats",
+                    self.store
+                        .save_json_now(JsonFile::Stats, uuid, player.stats.to_json()),
+                ),
+                (
+                    "advancements",
+                    self.store.save_json_now(
+                        JsonFile::Advancements,
+                        uuid,
+                        player.advancements.to_json(),
+                    ),
+                ),
+            ] {
+                if let Err(e) = result {
+                    log::error!("Partial player save for {uuid:032x}, {file}: {e}");
+                    ok = false;
+                }
+            }
+        }
+        ok
     }
 
     /// Saves all players of this world.
@@ -695,7 +771,7 @@ impl PlayerWalk<'_> {
             player.connection.play.is_digging() || !player.connection.paper.breaks.is_empty();
         if digging {
             std::mem::swap(&mut level.entities, ents);
-            self.dig(level, id);
+            self.dig(level, id, None);
             std::mem::swap(&mut level.entities, ents);
         } else {
             player.connection.play.tick_counters();
@@ -703,20 +779,21 @@ impl PlayerWalk<'_> {
         let Some(player) = ents.player_mut(id) else {
             return;
         };
-        soulshale_game::block::sculk_shrieker::tick_player_tracker(player);
-        soulshale_game::survival::player::tick_entity(player);
+        soulshale_game::block::tick_player_tracker(player);
+        soulshale_game::survival::tick_entity(player);
         if player.inventory.container.is_some() {
             std::mem::swap(&mut level.entities, ents);
-            soulshale_game::menu::container::broadcast_container_slots(level, id);
+            soulshale_game::menu::broadcast_container_slots(level, id);
             std::mem::swap(&mut level.entities, ents);
         }
-        soulshale_game::player::spectator::tick(ents, id);
+        soulshale_game::player::spectator_tick(ents, id);
     }
 
     /// `ServerPlayerGameMode.tick` of a digging player: the dig progress and delayed breaks,
     /// before the connection tick acknowledges the block changes
     /// ([`WorldPlayers::tick_players`]), so their level events reach the client first.
-    fn dig(&self, level: &mut Level, id: EntityId) {
+    pub(crate) fn dig(&self, level: &mut Level, id: EntityId, target: Option<BlockPos>) -> bool {
+        let mut removed = false;
         let mut players = level.entities.lend_players();
         let player = (level.entities.player_row(id)).and_then(|row| players.get_mut(row));
         if let (Some(player), Some(entity)) = (player, level.entities.store.get(id)) {
@@ -742,9 +819,13 @@ impl PlayerWalk<'_> {
                 protection: self.protection,
                 hide_items: self.hide_items,
             };
-            tick_play(&ctx, level, player, &me);
+            removed = tick_play(&ctx, level, player, &me, target);
         }
         level.entities.restore_players(players);
+        if target.is_some() {
+            broadcast_inventories(level, Some(&[id]));
+        }
+        removed
     }
 }
 
@@ -768,11 +849,17 @@ struct Ticking {
 
 /// The play handlers' tick and the block breaks of Paper's API.
 #[inline]
-fn tick_play(ctx: &TickShared<'_>, level: &mut Level, player: &mut PlayerData, me: &Ticking) {
+fn tick_play(
+    ctx: &TickShared<'_>,
+    level: &mut Level,
+    player: &mut PlayerData,
+    me: &Ticking,
+    target: Option<BlockPos>,
+) -> bool {
     let Ticking {
         id,
         aabb,
-        uuid,
+        uuid: _,
         actor,
     } = *me;
     let sink = &player.connection.sink;
@@ -791,9 +878,11 @@ fn tick_play(ctx: &TickShared<'_>, level: &mut Level, player: &mut PlayerData, m
     let mut play = PlayContext {
         level: &mut level,
         inventory: &mut player.inventory,
-        xp: Some(&mut player.survival.xp),
-        random: Some(&mut player.survival.random),
-        food: Some(&mut player.survival.food),
+        connection: Some(soulshale_game::hooks::LentConnection::new(
+            &player.connection,
+            player.survival.flying,
+        )),
+        survival: Some(&mut player.survival),
         recipe_book: Some(&mut player.recipe_book),
         actor,
         data: &ctx.global.world.game(),
@@ -801,28 +890,24 @@ fn tick_play(ctx: &TickShared<'_>, level: &mut Level, player: &mut PlayerData, m
         drops: &mut drops,
         swings: &mut hands,
         hooks: &hooks,
-        stats: Some(&mut player.stats),
+        stats: Some(std::cell::RefCell::new(&mut player.stats)),
         advancements: Some(&mut player.advancements),
-        cooldowns: Some(&mut player.survival.cooldowns),
-        attributes: Some(soulshale_game::hooks::LentAttributes {
-            uuid,
-            own: &player.survival.effects.modifiers,
-            equipment: &player.survival.equipment_modifiers,
-            input: player.connection.vehicle.input,
-            fall_distance: player.survival.fall_distance,
-        }),
     };
+    if let Some(pos) = target {
+        return play.destroy_block(pos, None);
+    }
     player.connection.play.tick(&mut play, sink.as_ref());
     for pos in std::mem::take(&mut player.connection.paper.breaks) {
-        let dig = &mut player.connection.play;
-        dig.destroy_block(&mut play, pos, sink.as_ref());
+        play.destroy_block(pos, Some(sink.as_ref()));
     }
+    false
 }
 
 /// `LivingEntity.tick`: `detectEquipmentUpdates` (with Paper's armour and equipment change
 /// events) before `aiStep`, so what the player picks up after it counts next tick.
 #[inline]
 fn equipment_updates(
+    data: Option<&soulshale_gamedata::GameData>,
     ctx: &TickShared<'_>,
     player: &mut PlayerData,
     me: &Ticking,
@@ -836,9 +921,8 @@ fn equipment_updates(
     // `collectEquipmentChanges`: the attribute modifiers of the new equipment (and of
     // Frost Walker / Soul Speed) to the client and its trackers.
     if (!changed.is_empty() || player.survival.equipment_dirty)
-        && let Some(update) = soulshale_game::effect::living::player_equipment_update(
-            network_id, player, false, &slots,
-        )
+        && let Some(update) =
+            soulshale_game::effect::player_equipment_update(data, network_id, player, false, &slots)
     {
         lists.attributes.push((id, update));
     }
@@ -888,7 +972,7 @@ fn pick_up_items(
         .filter(|h| h.wants(soulshale_game::hooks::EventKind::InventorySlotChange));
     // `AbstractArrow.playerTouch`: arrows and tridents in the ground.
     let taken_arrows = &mut lists.taken_projectiles;
-    soulshale_game::mob::arrow_pickup::take(level, reach, player, id, taken_arrows);
+    soulshale_game::mob::arrow_pickup_take(level, reach, player, id, taken_arrows);
     for item_id in near {
         let Some(item) = level.entities.item(item_id) else {
             continue;
@@ -994,23 +1078,23 @@ fn tick_inventory(ctx: &TickShared<'_>, level: &mut Level, player: &mut PlayerDa
     if player.inventory.container.is_some() {
         // `doTick`'s `stillValid` (`broadcastChanges` runs in `ServerPlayer.tick`,
         // [`broadcast_inventories`]).
-        use soulshale_game::menu::container as menus;
+        use soulshale_game::menu;
         let in_range = |pos| actor.within_block_range(pos, 4.0);
         let in_entity_range = |b: &soulshale_base::Aabb| actor.within_entity_range(b, 4.0);
-        if !menus::still_valid(
+        if !menu::still_valid(
             &player.inventory,
             level,
             actor.entity,
             &in_range,
             &in_entity_range,
         ) {
-            let who = menus::Opener {
+            let who = menu::Opener {
                 spectator: player.game_mode == GameMode::Spectator,
                 infinite: player.game_mode == GameMode::Creative,
                 disconnected: false,
             };
             let mut drops = Vec::new();
-            menus::close(
+            menu::close(
                 &mut player.inventory,
                 level,
                 who,
@@ -1041,12 +1125,12 @@ pub(crate) fn broadcast_inventories(level: &mut Level, only: Option<&[EntityId]>
 
 /// The rest of `containerMenu.broadcastChanges` of every player in `ServerPlayer.tick`, after
 /// the inventory triggers: the open container's slots went out at the player's place in the
-/// entity walk ([`soulshale_game::menu::container::broadcast_container_slots`]), its other
+/// entity walk ([`soulshale_game::menu::broadcast_container_slots`]), its other
 /// slots, the carried stack and the data slots (or the inventory menu) go out here.
 pub(crate) fn broadcast_inventories_rest(level: &mut Level) {
     broadcast_menus(level, None, |view, sink| {
         view.flush_result_updates(sink);
-        soulshale_game::menu::container::broadcast_rest(view, sink);
+        soulshale_game::menu::broadcast_rest(view, sink);
     });
 }
 
@@ -1056,31 +1140,39 @@ fn broadcast_menus(
     level: &mut Level,
     only: Option<&[EntityId]>,
     container: impl Fn(
-        &mut soulshale_game::menu::container::ContainerView<'_>,
-        &dyn soulshale_game::player::sink::PacketSink,
+        &mut soulshale_game::menu::ContainerView<'_>,
+        &dyn soulshale_game::player::PacketSink,
     ),
 ) {
     let mut players = level.entities.lend_players();
-    for (id, player) in players.iter_mut() {
+    for row in 0..players.len() {
+        let Some(&id) = players.rows().0.get(row) else {
+            continue;
+        };
+        let Ok(index) = u32::try_from(row) else {
+            continue;
+        };
         if only.is_some_and(|ids| !ids.contains(&id)) {
             continue;
         }
         let Some(pos) = level.entities.store.get(id).map(|e| e.pos()) else {
             continue;
         };
-        let sink = &player.connection.sink;
-        if player.inventory.container.is_some() {
-            soulshale_game::menu::container::with_view(
-                &mut player.inventory,
-                level,
-                pos,
-                Some(&mut player.survival.xp),
-                Some(&mut player.survival.random),
-                |view| container(view, sink.as_ref()),
-            );
-        } else {
-            player.inventory.broadcast_changes(sink.as_ref());
-        }
+        soulshale_game::menu::with_menu_owner(level, &mut players, index, |player, level| {
+            let sink = &player.connection.sink;
+            if player.inventory.container.is_some() {
+                soulshale_game::menu::with_view(
+                    &mut player.inventory,
+                    level,
+                    pos,
+                    Some(&mut player.survival.xp),
+                    Some(&mut player.survival.random),
+                    |view| container(view, sink.as_ref()),
+                );
+            } else {
+                player.inventory.broadcast_changes(sink.as_ref());
+            }
+        });
     }
     level.entities.restore_players(players);
 }

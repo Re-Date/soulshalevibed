@@ -8,12 +8,10 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::syntax::{CommandId, FetchProfileOp, RandomOp, StopwatchOp, TestOp, WaypointOp};
 use soulshale_base::random::RandomSource;
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, GameValue, Parsed};
-use soulshale_game::commands::{
-    CommandId, FetchProfileOp, RandomOp, StopwatchOp, TestOp, WaypointOp,
-};
 use soulshale_game::scoreboard::{COLOR_NAMES, named_color};
 use soulshale_nbt::{Compound, Tag};
 use soulshale_protocol::packets::play::clientbound::{SetCamera, Transfer};
@@ -217,10 +215,7 @@ pub fn profile_nbt(global: &crate::Parts<'_>, uuid: u128) -> Option<Tag> {
         .into_iter()
         .find(|p| p.uuid.0 == uuid)?;
     let mut profile = Compound::default();
-    profile.insert(
-        "id",
-        Tag::IntArray(soulshale_nbt::snbt::uuid_to_ints(uuid).to_vec()),
-    );
+    profile.insert("id", Tag::uuid(uuid));
     profile.insert("name", Tag::String(entry.name.clone()));
     let properties: Vec<Tag> = entry
         .info
@@ -476,12 +471,7 @@ fn spectate(
     // `ServerPlayer.setCamera`: the spectator moves along with its camera.
     if let Some(id) = player.entity {
         let camera = target.as_ref().and_then(|t| t.entity);
-        soulshale_game::player::spectator::set_camera(
-            &mut env.level.entities,
-            id,
-            camera,
-            camera.is_some(),
-        );
+        soulshale_game::player::set_camera(&mut env.level.entities, id, camera, camera.is_some());
     } else {
         let camera = target.as_ref().map_or(player.entity, |t| t.entity);
         let network_id = camera

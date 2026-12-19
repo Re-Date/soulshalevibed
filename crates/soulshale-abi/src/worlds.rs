@@ -542,7 +542,7 @@ output_by_pointer!(
 
 interface! {
     /// The worlds.
-    pub interface Worlds = "soulshale.worlds" (1, 17), export soulshale_worlds {
+    pub interface Worlds = "soulshale.worlds" (1, 19), export soulshale_worlds {
         /// The worlds, loaded or not, in index order.
         fn list(plugin: PluginId) -> Each<WorldHandle> [global];
         /// What a world is (one element).
@@ -728,6 +728,17 @@ interface! {
         /// any thread (Bukkit's `World.playSound`), placed as `players.positions` publishes
         /// them.
         fn play_sound(plugin: PluginId, world: WorldHandle, sound: In<SoundSpec>, to: In<Broadcast>) [global];
+        /// Since 1.18. Plans a seeded feature on a generator's 3 by 3 chunk area, without
+        /// touching the live world. `min` is the lowest block corner. `states` contains the
+        /// numeric block states in generator order (X fastest, then Z, then Y). Returns
+        /// each position once with its final state, or no blocks if placement failed.
+        fn plan_feature(plugin: PluginId, spec: In<FeatureSpec>, min: BlockPos, states: Items<u32>) -> Each<FeatureBlock> [global];
+        /// Since 1.19. Exclusive global callbacks only. Saves this generation without players.
+        /// Without flush, success confirms acceptance. With flush, it confirms the writes.
+        fn save_now(ctx: Ctx, world: WorldHandle, flush: Bool) [host];
+        /// Since 1.19. Removes this extra world during an exclusive global callback.
+        /// With save, all writes must succeed first. Failure leaves the world loaded.
+        fn unload_now(ctx: Ctx, world: WorldHandle, save: Bool) [host];
     }
 }
 

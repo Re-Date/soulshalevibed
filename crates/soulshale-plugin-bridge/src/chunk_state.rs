@@ -9,8 +9,7 @@ use super::ReadWorld;
 use soulshale_abi::{chunks::chunk_state, status};
 use soulshale_base::ChunkPos;
 use soulshale_base::hash::FxHashMap;
-use soulshale_game::level::Level;
-use soulshale_game::level::forced::FORCED_TICKET_LEVEL;
+use soulshale_game::level::{FORCED_TICKET_LEVEL, Level};
 use soulshale_world::chunks::{
     BLOCK_TICKING_LEVEL, Chunks, ENTITY_TICKING_LEVEL, TicketId, Visibility,
 };
@@ -67,7 +66,8 @@ impl soulshale_plugin_host::api::chunks::ChunkCaptured for Captured {
             } => match soulshale_storage::blocking::load(&*store, &*codec, dimension, &[pos]).pop()
             {
                 Some(Ok(Some(chunk))) => std::sync::Arc::new(chunk),
-                Some(Ok(None)) | None => return Ok(None),
+                Some(Ok(None)) => return Ok(None),
+                None => return Err(status::ERROR),
                 Some(Err(e)) => {
                     log::warn!("A plugin's chunk read of {}, {} failed: {e}", pos.x, pos.z);
                     return Err(status::ERROR);

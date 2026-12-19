@@ -4,7 +4,7 @@ use super::{
     Banner, Carrier, Decoration, Frame, Holder, MAX_SCALE, MapData, TRACKED_DECORATION_LIMIT,
     decoration_type, frame_key, player_types, track_count,
 };
-use crate::level::Level;
+use crate::state::Level;
 use soulshale_base::BlockPos;
 use soulshale_base::jcast;
 use soulshale_nbt::{Compound, List, Tag};
@@ -48,10 +48,6 @@ impl MapData {
             Some(Tag::Int(v)) => Some(*v),
             _ => None,
         };
-        let flag = |k: &str, default: bool| match c.get(k) {
-            Some(Tag::Byte(v)) => *v != 0,
-            _ => default,
-        };
         let dimension = match c.get("dimension") {
             Some(Tag::String(s)) => s.clone(),
             _ => return None,
@@ -64,9 +60,9 @@ impl MapData {
                 Some(Tag::Byte(v)) => (*v).clamp(0, MAX_SCALE),
                 _ => 0,
             },
-            flag("trackingPosition", true),
-            flag("unlimitedTracking", false),
-            flag("locked", false),
+            c.get_bool_or("trackingPosition", true),
+            c.get_bool_or("unlimitedTracking", false),
+            c.get_bool_or("locked", false),
         );
         if let Some(Tag::ByteArray(b)) = c.get("colors")
             && b.len() == 16384

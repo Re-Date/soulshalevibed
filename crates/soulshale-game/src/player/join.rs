@@ -90,6 +90,7 @@ pub fn set_game_mode(
     }
     player.previous_game_mode = Some(player.game_mode);
     player.game_mode = mode;
+    player.connection.movement.dropped_position_ticks = 0;
     // `updatePlayerAbilities`: creative keeps the flying state, unless the player is close
     // above the ground (`changeGameModeForPlayer`).
     player.survival.update_abilities(mode);
@@ -119,7 +120,7 @@ pub fn set_game_mode(
 /// than a block above one (`getAvailableSpaceBelow(1.0) < 1.0`). Entity colliders (boats,
 /// shulkers) and the world border are not counted.
 pub fn in_range_of_ground(
-    level: &crate::level::Level,
+    level: &crate::state::Level,
     id: soulshale_world::entity::EntityId,
 ) -> bool {
     use crate::mob::physics;
@@ -165,9 +166,9 @@ pub fn send_login(
     entity_id: i32,
     player: &PlayerData,
     enforces_secure_chat: bool,
-    rules: &crate::survival::rules::GameRules,
+    rules: &crate::rules::GameRules,
 ) {
-    use crate::survival::rules::Rule;
+    use crate::rules::Rule;
     sink.send_login(soulshale_protocol::frame::encode_body(&Login {
         entity_id,
         hardcore: level.hardcore,
@@ -195,11 +196,7 @@ pub fn spawn_info(level: &LevelInfo, player: &PlayerData) -> SpawnInfo {
         last_death_location: player.survival.last_death.as_ref().and_then(|(dim, pos)| {
             Some(GlobalPos {
                 dimension: Identifier::new(dim).ok()?,
-                pos: BlockPos {
-                    x: pos.x,
-                    y: pos.y,
-                    z: pos.z,
-                },
+                pos: *pos,
             })
         }),
         portal_cooldown: player.survival.portal.cooldown,

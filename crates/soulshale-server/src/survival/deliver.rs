@@ -13,8 +13,7 @@ use soulshale_base::{ChunkPos, Vec3};
 use soulshale_data::entity::ids;
 use soulshale_game::entities::Entities;
 use soulshale_game::player::PacketSink;
-use soulshale_game::survival::Effect;
-use soulshale_game::survival::rules::Rule;
+use soulshale_game::survival::{Effect, Rule};
 use soulshale_protocol::tap::BatchMark;
 use soulshale_world::entity::{EntityFlags, EntityId};
 use std::sync::Arc;
@@ -73,7 +72,7 @@ impl WorldSurvival {
                 if let Effect::Died { victim, .. } = effect
                     && entities.player(*victim).is_some()
                 {
-                    soulshale_game::mob::common::tell_neutral_mobs_player_died(entities, *victim);
+                    soulshale_game::mob::tell_neutral_mobs_player_died(entities, *victim);
                 }
             }
         }
@@ -97,8 +96,18 @@ impl WorldSurvival {
         });
         collect_game_events(&fresh, &mut self.game_events);
         let mut random = world.lend_random();
+        let seeds = world.seeds.clone();
         world.with_spawn_world(|entities, level, ids| {
-            spawn_drops(&fresh, entities, level, ids, &mut random, global, frame);
+            spawn_drops(
+                &seeds,
+                &fresh,
+                entities,
+                level,
+                ids,
+                &mut random,
+                global,
+                frame,
+            );
         });
         world.restore_random(random);
         self.effects.append(&mut fresh);
@@ -460,6 +469,7 @@ impl WorldSurvival {
                 }
                 Effect::Died {
                     victim,
+                    removed_victim,
                     killer,
                     killer_kind,
                     message,
@@ -471,8 +481,8 @@ impl WorldSurvival {
                         &|m| log::info!("System chat: {}", global.edge.english(m)),
                         entities,
                         *victim,
-                        *killer,
-                        *killer_kind,
+                        *removed_victim,
+                        (*killer, *killer_kind),
                         message.as_ref(),
                     );
                 }
@@ -541,7 +551,9 @@ fn tracking(entities: &Entities, effect: &Effect) -> Option<(EntityId, Vec3, boo
 
 /// Effects of a command, delivered by looking at all players of the world.
 /// `random` is the level random.
+#[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub(super) fn deliver_simple(
+    seeds: &soulshale_game::seeds::Seeds,
     effects: &[Effect],
     entities: &mut Entities,
     level: Option<&soulshale_game::level::Level>,
@@ -596,6 +608,7 @@ pub(super) fn deliver_simple(
             }
             Effect::Died {
                 victim,
+                removed_victim,
                 killer,
                 killer_kind,
                 message,
@@ -604,15 +617,15 @@ pub(super) fn deliver_simple(
                 if entities.player(*victim).is_some()
                     && global.world.level.rules().bool(Rule::FORGIVE_DEAD_PLAYERS)
                 {
-                    soulshale_game::mob::common::tell_neutral_mobs_player_died(entities, *victim);
+                    soulshale_game::mob::tell_neutral_mobs_player_died(entities, *victim);
                 }
                 crate::scoreboard::died(
                     &global.parts(),
                     &|m| log::info!("System chat: {}", global.edge.english(m)),
                     entities,
                     *victim,
-                    *killer,
-                    *killer_kind,
+                    *removed_victim,
+                    (*killer, *killer_kind),
                     message.as_ref(),
                 );
             }
@@ -634,5 +647,14 @@ pub(super) fn deliver_simple(
             | Effect::DyingVelocity { .. } => {}
         }
     }
-    spawn_drops(effects, entities, level, network_ids, random, global, frame);
+    spawn_drops(
+        seeds,
+        effects,
+        entities,
+        level,
+        network_ids,
+        random,
+        global,
+        frame,
+    );
 }

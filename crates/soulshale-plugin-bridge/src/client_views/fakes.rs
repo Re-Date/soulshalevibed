@@ -109,10 +109,7 @@ fn owned<'a>(by_id: &'a mut HashMap<i32, Fake>, owner: &str, id: i32) -> Result<
 fn saved_data(kind: EntityTypeId, uuid: u128, place: &Place, mut nbt: Compound) -> Compound {
     nbt.remove("Passengers");
     nbt.insert("id", Tag::String(kind.name().to_owned()));
-    nbt.insert(
-        "UUID",
-        Tag::IntArray(soulshale_nbt::snbt::uuid_to_ints(uuid).to_vec()),
-    );
+    nbt.insert("UUID", Tag::uuid(uuid));
     nbt.insert(
         "Pos",
         Tag::List(List(vec![
@@ -130,6 +127,8 @@ fn saved_data(kind: EntityTypeId, uuid: u128, place: &Place, mut nbt: Compound) 
 
 /// Makes the fake's entity in the stage under `network_id`; none for a fake player.
 fn make(
+    seeds: &soulshale_game::seeds::Seeds,
+    game_data: Option<&soulshale_gamedata::GameData>,
     stage: &mut Entities,
     kind: EntityTypeId,
     network_id: i32,
@@ -138,14 +137,20 @@ fn make(
     if kind == ids::PLAYER {
         return Ok(None);
     }
-    soulshale_game::level::load_detached(stage, &NetworkIds::starting_at(network_id), nbt)
-        .map(Some)
-        .ok_or_else(|| {
-            Error::new(
-                soulshale_abi::status::UNSUPPORTED,
-                "the server does not model this entity type, or the data makes no entity",
-            )
-        })
+    soulshale_game::level::load_detached(
+        seeds,
+        game_data,
+        stage,
+        &NetworkIds::starting_at(network_id),
+        nbt,
+    )
+    .map(Some)
+    .ok_or_else(|| {
+        Error::new(
+            soulshale_abi::status::UNSUPPORTED,
+            "the server does not model this entity type, or the data makes no entity",
+        )
+    })
 }
 
 /// Takes the fake's entity out of the stage.
@@ -160,17 +165,27 @@ fn unmake(stage: &mut Entities, entity: Option<EntityId>) {
 
 /// `fake_spawn`.
 pub(super) fn spawn(
+    seeds: &soulshale_game::seeds::Seeds,
     state: &mut Locked<'_>,
     global: &dyn PluginFrame,
     owner: &str,
     spec: FakeSpec,
 ) -> Result<i32> {
+    let game = global.parts().world.game();
+    let data = Some(&*game);
     let fakes = &mut state.fakes;
     check_limit(fakes.by_id.values().map(|f| f.owner.as_str()), owner)?;
     let uuid = spec.uuid.unwrap_or_else(super::new_uuid);
     let nbt = saved_data(spec.kind, uuid, &spec.place, spec.nbt);
     let network_id = global.parts().roster.network_ids.next().0;
-    let entity = make(&mut fakes.stage, spec.kind, network_id, nbt.clone())?;
+    let entity = make(
+        seeds,
+        data,
+        &mut fakes.stage,
+        spec.kind,
+        network_id,
+        nbt.clone(),
+    )?;
     let range = if spec.range > 0.0 {
         spec.range
     } else {
@@ -234,8 +249,7 @@ fn spawn_packets(stage: &Entities, fake: &Fake) -> Vec<Arc<SharedPacket>> {
             y_head_rot: pack_degrees(p.yaw),
         },
     );
-    let mut packets =
-        soulshale_game::player::encode::encode_update(&spawn, stage).unwrap_or_default();
+    let mut packets = soulshale_game::player::encode_update(&spawn, stage).unwrap_or_default();
     equipment_packet(fake, &mut packets);
     packets
 }
@@ -411,12 +425,15 @@ fn merge(into: &mut Compound, from: &Compound) {
 /// `fake_data`: the fake is made again of its merged data under its id; its viewers get all
 /// its data.
 pub(super) fn merge_data(
+    seeds: &soulshale_game::seeds::Seeds,
     state: &mut Locked<'_>,
     global: &dyn PluginFrame,
     owner: &str,
     id: i32,
     nbt: &Compound,
 ) -> Result<()> {
+    let game = global.parts().world.game();
+    let game_data = Some(&*game);
     let fakes = &mut state.fakes;
     let fake = owned(&mut fakes.by_id, owner, id)?;
     if fake.kind == ids::PLAYER {
@@ -429,11 +446,20 @@ pub(super) fn merge_data(
     merge(&mut merged, nbt);
     let merged = saved_data(fake.kind, fake.uuid, &fake.place, merged);
     unmake(&mut fakes.stage, fake.entity);
-    let entity = match make(&mut fakes.stage, fake.kind, fake.network_id, merged.clone()) {
+    let entity = match make(
+        seeds,
+        game_data,
+        &mut fakes.stage,
+        fake.kind,
+        fake.network_id,
+        merged.clone(),
+    ) {
         Ok(entity) => entity,
         Err(e) => {
             // The old data made an entity before: it does again.
             fake.entity = make(
+                seeds,
+                game_data,
                 &mut fakes.stage,
                 fake.kind,
                 fake.network_id,
@@ -448,7 +474,7 @@ pub(super) fn merge_data(
     fake.entity = entity;
     fake.nbt = merged;
     if let Some(items) =
-        entity.and_then(|e| soulshale_game::player::encode::all_entity_data(&fakes.stage, e))
+        entity.and_then(|e| soulshale_game::player::all_entity_data(&fakes.stage, e))
     {
         let packet = SharedPacket::of(&SetEntityData {
             entity_id: fake.network_id,

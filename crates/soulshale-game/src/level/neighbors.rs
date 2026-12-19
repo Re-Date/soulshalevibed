@@ -24,35 +24,8 @@ pub const UPDATE_ORDER: [Direction; 6] = [
     Direction::South,
 ];
 
-/// One queued update (`CollectingNeighborUpdater.NeighborUpdates`).
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Update {
-    /// `ShapeUpdate`.
-    Shape {
-        direction: Direction,
-        neighbour_state: BlockState,
-        pos: BlockPos,
-        neighbour_pos: BlockPos,
-        flags: u32,
-        limit: i32,
-    },
-    /// `SimpleNeighborUpdate`.
-    Simple { pos: BlockPos, source: BlockId },
-    /// `FullNeighborUpdate`: the update of a given state.
-    Full {
-        state: BlockState,
-        pos: BlockPos,
-        source: BlockId,
-        moved: bool,
-    },
-    /// `MultiNeighborUpdate`: the neighbours of `source_pos` except `skip`, one per step.
-    Multi {
-        source_pos: BlockPos,
-        source: BlockId,
-        skip: Option<Direction>,
-        index: usize,
-    },
-}
+pub use crate::state::level::neighbors::NeighborUpdater;
+pub(super) use crate::state::level::neighbors::Update;
 
 impl Update {
     /// A multi-neighbour update starting at the first direction that is not skipped.
@@ -96,15 +69,6 @@ enum Step {
         source: BlockId,
         moved: bool,
     },
-}
-
-/// The updater state of a level.
-#[derive(Debug)]
-pub struct NeighborUpdater {
-    max_chained: i32,
-    stack: Vec<Update>,
-    added_this_layer: Vec<Update>,
-    count: i32,
 }
 
 impl NeighborUpdater {
@@ -649,10 +613,10 @@ impl Level {
         {
             return false;
         }
-        let wire = soulshale_worldgen::behaviour::wire_properties();
+        let wire = soulshale_block::wire_properties();
         let side = wire.side_of(direction).index(state);
         side == wire.side
-            && !soulshale_worldgen::behaviour::HORIZONTAL
+            && !soulshale_block::HORIZONTAL
                 .into_iter()
                 .all(|d| wire.connected(state, d))
             && self.is_wire_at(pos.relative(direction))
@@ -677,7 +641,7 @@ impl Level {
 /// (`BlockBehaviour.updateShape` without override; the level's extra work for beehives and
 /// potent sulfur aside).
 fn is_plain(state: BlockState) -> bool {
-    use soulshale_worldgen::behaviour::{Class, class_of};
+    use soulshale_block::{Class, class_of};
     class_of(state) == Class::Plain
         && state.block() != ids::POTENT_SULFUR
         && !crate::block::beehive::is_beehive(state.block())

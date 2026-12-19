@@ -14,6 +14,10 @@ use super::system::{Adopted, LivePort};
 use super::{Chunks, Holder, LightChange, finished};
 
 impl LivePort for Chunks {
+    fn pregen(&self) -> Option<&super::TicketLevels> {
+        (self.player_tickets == 0 && !self.pregen.is_empty()).then_some(&self.pregen)
+    }
+
     fn tick(&self) -> u64 {
         self.tick
     }
@@ -58,7 +62,7 @@ impl LivePort for Chunks {
             accessible: self.visibility.contains_key(&pos),
             ..Holder::default()
         };
-        let old = self.holders.map_mut().insert(pos, holder);
+        let old = self.holders.insert(pos, holder);
         self.ticking_epoch += 1;
         debug_assert!(old.is_none(), "chunk {pos:?} adopted twice");
         if unload_at.is_some() {
@@ -189,6 +193,19 @@ impl LivePort for Chunks {
             .and_then(|h| h.chunk.as_mut())
         {
             Arc::make_mut(chunk).retrogen_noise_biomes = None;
+        }
+    }
+
+    fn forget_sky_sources(&mut self, pos: ChunkPos) {
+        if let Some(chunk) = self
+            .holders
+            .map_mut()
+            .get_mut(&pos)
+            .and_then(|h| h.chunk.as_mut())
+            .filter(|chunk| chunk.chunk.sky_sources().get().is_some())
+            .and_then(Arc::get_mut)
+        {
+            chunk.chunk.forget_sky_sources();
         }
     }
 }

@@ -6,9 +6,9 @@ use soulshale_protocol::text::Component;
 
 use super::{HERO_DURATION, MAX_CELEBRATION_TICKS, Raid, RaidStatus, RaidTick, raid_name};
 use crate::effect::{EffectInstance, MobEffect};
-use crate::level::Level;
+use crate::output::Effect;
 use crate::raid::snapshot::RaidSnapshot;
-use crate::survival::Effect;
+use crate::state::Level;
 
 impl Raid {
     /// The wave cooldown of `Raid.tick` (no raider alive, more waves to come): whether the
@@ -84,6 +84,7 @@ impl Raid {
     /// The victory of `Raid.tick`: the raid is won and its heroes get Hero of the Village.
     #[inline]
     pub(super) fn tick_victory(&mut self, level: &mut Level, raid_id: i32) {
+        let level_data = level.game_data_arc().cloned();
         self.status = RaidStatus::Victory;
         self.finish_event(&level.entities, raid_id);
         for &hero in &self.heroes {
@@ -98,6 +99,7 @@ impl Raid {
                 continue;
             }
             crate::effect::living::add_detached(
+                level_data.as_deref(),
                 &mut level.entities,
                 pid,
                 EffectInstance::with_flags(
@@ -111,8 +113,9 @@ impl Raid {
             );
             if let Some(p) = level.entities.player_mut(pid) {
                 p.stats.award(crate::stats::custom::RAID_WIN, 1);
-                p.advancements
-                    .trigger_player(crate::advancements::trigger::TriggerKind::HERO_OF_THE_VILLAGE);
+                p.advancements.trigger_player(
+                    crate::state::advancements::trigger::TriggerKind::HERO_OF_THE_VILLAGE,
+                );
             }
         }
     }

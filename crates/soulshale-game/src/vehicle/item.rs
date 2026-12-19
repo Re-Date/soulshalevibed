@@ -1,5 +1,7 @@
 //! Boat items: placing a boat (`BoatItem.use`) and the entity data a vehicle item carries.
 
+use crate::actions::{Game, PlayerUse};
+
 #[allow(clippy::wildcard_imports, reason = "split out of the boat module")]
 use super::*;
 
@@ -26,10 +28,10 @@ pub fn use_boat_item(
     };
     // `blockInteractionRange()` with the creative mode modifier.
     let reach = ents.player(player).map_or(4.5, |p| {
-        crate::player::play::interaction_ranges(&p.inventory, p.game_mode).0
+        Game::interaction_ranges(env.data, &p.inventory, p.game_mode).0
     });
     // `getEyePosition()`: the eye height of the player's pose and scale (0.4 while swimming).
-    let eye_height = crate::player::player_eye_height(ents, player);
+    let eye_height = crate::player_size::player_eye_height(ents, player);
     let Some(e) = ents.store.get(player) else {
         return false;
     };
@@ -91,20 +93,20 @@ pub fn use_boat_item(
     {
         return false;
     }
-    let mut data = BoatData::new(kind, crate::mob::new_entity_seed());
+    let mut data = BoatData::new(kind, crate::seeds::new_entity_seed(env.seeds));
     data.custom_name = stack
         .component(soulshale_protocol::components::ids::CUSTOM_NAME)
         .map(Into::into);
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(env.seeds);
     let id = spawn_boat(ents, network_ids, uuid, hit, rot.y_rot, data);
     apply_stack_entity_data(ents, id, stack, false);
     if !crate::minecart::hooks::created(level, ents, id, player) {
         return false;
     }
     // `gameEvent(player, ENTITY_PLACE, hitLocation)`.
-    crate::survival::game_event(
+    crate::output::game_event(
         env.out,
-        crate::level::game_event::events().entity_place,
+        crate::game_events::events().entity_place,
         hit,
         Some(player),
     );
@@ -130,7 +132,7 @@ pub fn apply_stack_entity_data(ents: &mut Entities, id: EntityId, stack: &ItemSt
     use soulshale_nbt::{Compound, Tag};
     use soulshale_protocol::components::ids;
     if let Some(data) = stack.component(ids::CUSTOM_DATA).and_then(|w| {
-        crate::item_nbt::component_to_nbt(ids::CUSTOM_DATA, w).and_then(|t| match t {
+        soulshale_item::item_nbt::component_to_nbt(ids::CUSTOM_DATA, w).and_then(|t| match t {
             Tag::Compound(c) => Some(c),
             _ => None,
         })
@@ -153,14 +155,7 @@ pub fn apply_stack_entity_data(ents: &mut Entities, id: EntityId, stack: &ItemSt
         return;
     };
     let same = match data.remove("id") {
-        Some(Tag::String(t)) => {
-            let t = if t.contains(':') {
-                t
-            } else {
-                format!("minecraft:{t}")
-            };
-            t == kind.name()
-        }
+        Some(Tag::String(t)) => soulshale_data::registry::is_identifier(kind.name(), &t),
         _ => false,
     };
     let op_only = crate::mob::animal::only_op_can_set_nbt(kind);
@@ -182,7 +177,7 @@ pub fn apply_stack_entity_data(ents: &mut Entities, id: EntityId, stack: &ItemSt
         return;
     };
     crate::mob::entity_nbt::save_base(ents, id, &mut tag);
-    crate::decoration::stand::merge(&mut tag, &data);
+    tag.merge(&data);
     if let Some(b) = ents.boat_mut(id) {
         crate::mob::nbt::apply_boat(b, &tag);
     } else if let Some(m) = ents.minecart_mut(id) {
@@ -236,7 +231,12 @@ mod tests {
         // A player swimming at feet y 60 has its eyes 0.4 up: the boat goes there, whichever
         // way it looks, not 1.62 up where standing eyes would be.
         let feet = Vec3::new(0.5, 60.0, 0.5);
-        let eye = feet + Vec3::new(0.0, crate::player::eye_height(Pose::Swimming, 1.0), 0.0);
+        let eye = feet
+            + Vec3::new(
+                0.0,
+                crate::player_size::eye_height(Pose::Swimming, 1.0),
+                0.0,
+            );
         for x_rot in [-90.0, 0.0, 45.0, 90.0] {
             let hit = boat_hit(&Pool, eye, look(x_rot), 4.5).expect("water hit");
             assert!((hit.y - eye.y).abs() < 0.005, "{x_rot}: {hit:?}");

@@ -198,6 +198,7 @@ impl Chunks {
                 && holder.level > MAX_LEVEL
                 && holder.unload_at.is_some_and(|at| at <= now)
                 && (save_allowed || !holder.unsaved())
+                && !system.relight_reaches(pos, &self.relight)
             {
                 ready.push(pos);
             }
@@ -205,7 +206,7 @@ impl Chunks {
         let mut save = Vec::new();
         for pos in ready {
             self.unload_candidates.remove(&pos);
-            let Some(mut holder) = self.holders.map_mut().remove(&pos) else {
+            let Some(mut holder) = self.holders.remove(pos) else {
                 continue;
             };
             self.ticking_epoch += 1;
@@ -223,8 +224,10 @@ impl Chunks {
                 if holder.dirty {
                     let chunk = Arc::make_mut(chunk);
                     chunk.inhabited_time = chunk.inhabited_time.saturating_add(holder.inhabited);
-                    chunk.block_ticks = blocks;
-                    chunk.fluid_ticks = fluids;
+                    if !holder.unpromoted {
+                        chunk.block_ticks = blocks;
+                        chunk.fluid_ticks = fluids;
+                    }
                     chunk.last_update = self.game_time;
                 }
                 self.post_process.retain(|&(p, _)| p != pos);

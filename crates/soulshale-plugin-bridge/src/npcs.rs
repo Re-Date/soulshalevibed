@@ -4,6 +4,7 @@
 use soulshale_abi::entities::prop as p;
 use soulshale_abi::{ai::npc_flag, status};
 use soulshale_data::entity::EntityTypeId;
+use soulshale_data::registry::qualify;
 use soulshale_game::effect::attribute::Attribute;
 use soulshale_game::entities::Entities;
 use soulshale_game::mob::{Kind, Tick};
@@ -15,7 +16,7 @@ use soulshale_world::tracking::{EntityUpdate, TrackerOutput};
 
 use super::PluginWorld;
 use super::entity_ops::spawn_entity;
-use super::player_props::{any_entity, float, position, qualified, whole};
+use super::player_props::{any_entity, float, position, whole};
 
 type Result<T> = std::result::Result<T, i32>;
 
@@ -110,14 +111,14 @@ fn profile_tag(profile: &GameProfile) -> Tag {
 /// `npc_spawn`: a mob (its kind's behaviour, AI per [`npc_flag::AI`]) or a player NPC (a
 /// mannequin with a player's movement speed and attack damage that clients see as a player).
 pub(super) fn spawn_npc(w: &mut PluginWorld<'_>, npc: &NpcSpawn<'_>) -> Result<u128> {
-    let name = qualified(npc.kind);
+    let name = qualify(npc.kind);
     let player = name == "minecraft:player";
     let kind = if player {
         Kind::Mannequin
     } else {
         Kind::by_name(&name).ok_or(status::INVALID_ARGUMENT)?
     };
-    if kind == Kind::ArmorStand || EntityTypeId::by_name(&qualified(kind.name())).is_none() {
+    if kind == Kind::ArmorStand || EntityTypeId::by_name(kind.name()).is_none() {
         return Err(status::INVALID_ARGUMENT);
     }
     let profile = if player {
@@ -142,7 +143,7 @@ pub(super) fn spawn_npc(w: &mut PluginWorld<'_>, npc: &NpcSpawn<'_>) -> Result<u
     );
     nbt.insert("PersistenceRequired", Tag::Byte(1));
     if let Some(uuid) = npc.uuid {
-        nbt.insert("UUID", soulshale_game::mob::nbt::uuid_tag(uuid));
+        nbt.insert("UUID", Tag::uuid(uuid));
     }
     if let Some(profile) = &profile {
         nbt.insert("profile", profile_tag(profile));
@@ -220,7 +221,7 @@ pub(super) fn set_profile(
     }
     player.profile = profile;
     if let Some(m) = entities.mob_mut(id) {
-        soulshale_game::decoration::stand::state_mut(m).profile = tag;
+        soulshale_game::decoration::stand_state_mut(m).profile = tag;
     }
     respawn_for_viewers(w, id);
     Ok(())
@@ -252,7 +253,7 @@ fn respawn_for_viewers(w: &mut PluginWorld<'_>, id: EntityId) {
     out.push(id, e.network_id(), EntityUpdate::Remove, span);
     out.push(id, e.network_id(), spawn, span);
     for message in out.messages() {
-        let Some(packets) = soulshale_game::player::encode::encode_update(message, entities) else {
+        let Some(packets) = soulshale_game::player::encode_update(message, entities) else {
             continue;
         };
         for &viewer in &viewers {
@@ -287,6 +288,7 @@ pub(super) fn move_to(w: &mut PluginWorld<'_>, mob: u128, to: [f64; 3], speed: f
 
 /// `entity_attack`: `Mob.doHurtTarget` with the swing of the main hand.
 pub(super) fn attack(w: &mut PluginWorld<'_>, mob: u128, target: u128) -> Result<bool> {
+    let w_data = crate::game_data_of(&*w);
     let id = mob_id(w.0.entities(), mob)?;
     let target = any_entity(w.0.entities(), target)?;
     let dimension = w.0.dimension().to_owned();
@@ -303,8 +305,8 @@ pub(super) fn attack(w: &mut PluginWorld<'_>, mob: u128, target: u128) -> Result
             if !t.exists() {
                 return false;
             }
-            soulshale_game::mob::brain::behavior::swing(&mut t, false);
-            t.exists() && soulshale_game::mob::combat::mob_attack(&mut t, target)
+            soulshale_game::mob::behavior_swing(&mut t, false);
+            t.exists() && soulshale_game::mob::mob_attack(w_data.as_deref(), &mut t, target)
         }),
     )
 }
@@ -324,7 +326,7 @@ pub(super) fn get(entities: &Entities, id: EntityId, prop: u32) -> Option<Result
                 None => Err(status::INVALID_ARGUMENT),
             },
         },
-        p::POSE => Ok(f64::from(soulshale_game::player::encode::pose_id(e.pose()))),
+        p::POSE => Ok(f64::from(soulshale_game::player::pose_id(e.pose()))),
         p::NPC_AI => entities
             .npc(id)
             .map(|n| f64::from(u8::from(n.ai)))
@@ -345,9 +347,7 @@ pub(super) fn get(entities: &Entities, id: EntityId, prop: u32) -> Option<Result
 /// Paper's `setPose(pose, true)` of any entity whose pose a plugin fixed: the pose, and a
 /// mob's dimensions with it.
 fn set_fixed_pose(entities: &mut Entities, id: EntityId, pose: Pose) -> Result<()> {
-    let dims = entities
-        .mob(id)
-        .map(soulshale_game::mob::kinds::mob_dimensions);
+    let dims = entities.mob(id).map(soulshale_game::mob::mob_dimensions);
     let mut e = entities.store.get_mut(id).ok_or(status::NOT_FOUND)?;
     e.set_fixed_pose(pose);
     if let Some(dims) = dims
@@ -437,8 +437,8 @@ fn set_known(w: &mut PluginWorld<'_>, id: EntityId, prop: u32, value: f64) -> Re
                     return Err(status::INVALID_ARGUMENT);
                 }
                 let m = entities.mob_mut(id).ok_or(status::NOT_FOUND)?;
-                soulshale_game::decoration::stand::state_mut(m).mannequin_pose = pose;
-                let dims = soulshale_game::mob::kinds::mob_dimensions(m);
+                soulshale_game::decoration::stand_state_mut(m).mannequin_pose = pose;
+                let dims = soulshale_game::mob::mob_dimensions(m);
                 let mut e = entities.store.get_mut(id).ok_or(status::NOT_FOUND)?;
                 e.set_pose(pose);
                 if e.as_ref().dims() != dims {

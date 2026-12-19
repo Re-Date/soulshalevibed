@@ -7,25 +7,18 @@ use soulshale_world::entity::{Dimensions, EntityId};
 
 use super::{Goal, State, goal, state, state_mut};
 use crate::effect as effects;
-use crate::effect::EffectInstance;
-use crate::level::Level;
+use crate::entity_data::DataWriter;
 use crate::mob::animal::Interaction;
 use crate::mob::common::{self, CommonGoal};
 use crate::mob::fam::{Hurt, Interact, SpawnContext, SpawnReason};
 use crate::mob::goals::{self, MeleeKind};
 use crate::mob::nav::{self, NavKind};
 use crate::mob::{Environment, Kind, MobData, Tick, WorldAction, kinds, randompos};
-use crate::player::encode::DataWriter;
-use crate::survival::rules::{Difficulty, Rule};
+use crate::rules::{Difficulty, Rule};
+use crate::state::Level;
+use soulshale_item::effect::EffectInstance;
 
-/// The state of a silverfish or endermite.
-#[derive(Clone, Debug, Default)]
-pub struct ArthropodState {
-    /// `SilverfishWakeUpFriendsGoal.lookForFriends`.
-    pub look_for_friends: i32,
-    /// `Endermite.life`.
-    pub life: i32,
-}
+pub use crate::state::mob::fam::undead::arthropods::ArthropodState;
 
 fn st_mut(m: &mut MobData) -> &mut ArthropodState {
     let s = state_mut(m);
@@ -55,7 +48,7 @@ pub fn ambient_sound(m: &MobData) -> Option<&'static str> {
     })
 }
 
-pub fn hurt_sound(m: &MobData) -> &'static str {
+pub fn hurt_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
         Kind::CaveSpider => "minecraft:entity.spider.hurt",
         Kind::Silverfish => "minecraft:entity.silverfish.hurt",
@@ -63,7 +56,7 @@ pub fn hurt_sound(m: &MobData) -> &'static str {
     }
 }
 
-pub fn death_sound(m: &MobData) -> &'static str {
+pub fn death_sound(_data: Option<&soulshale_gamedata::GameData>, m: &MobData) -> &'static str {
     match m.kind {
         Kind::CaveSpider => "minecraft:entity.spider.death",
         Kind::Silverfish => "minecraft:entity.silverfish.death",
@@ -236,7 +229,12 @@ pub fn register_goals(m: &mut MobData) {
 
 /// `CaveSpider.finalizeSpawn` does nothing (not even `Mob.finalizeSpawn`; `kinds.rs` skips
 /// it); silverfish and endermites only have `Mob.finalizeSpawn`.
-pub fn finalize_spawn(_m: &mut MobData, _ctx: &mut SpawnContext<'_>) {}
+pub fn finalize_spawn(
+    _data: Option<&soulshale_gamedata::GameData>,
+    _m: &mut MobData,
+    _ctx: &mut SpawnContext<'_>,
+) {
+}
 
 // --- Tick -------------------------------------------------------------------------------
 
@@ -289,7 +287,7 @@ pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
     if t.mob_ref().kind != Kind::CaveSpider {
         return None;
     }
-    let hit = crate::mob::combat::base_mob_attack(t, target);
+    let hit = crate::mob::combat::base_mob_attack(t.level.game_data(), t, target);
     if hit {
         let seconds = match t.env.difficulty {
             Difficulty::Normal => 7,
@@ -299,6 +297,7 @@ pub fn do_hurt_target(t: &mut Tick<'_, '_>, target: EntityId) -> Option<bool> {
         if seconds > 0 {
             let me = t.id;
             super::add_effect(
+                t.level.game_data(),
                 t.ents,
                 target,
                 EffectInstance::new(effects::MobEffect::POISON, seconds * 20, 0),
@@ -320,7 +319,7 @@ pub fn hurt_filter(h: &mut Hurt<'_, '_>, amount: f32) -> Option<f32> {
         && (source.cause.is_some()
             || h.env.types.is(
                 source.kind,
-                crate::survival::damage::tag::ALWAYS_TRIGGERS_SILVERFISH,
+                crate::state::damage::tag::ALWAYS_TRIGGERS_SILVERFISH,
             ))
     {
         let s = st_mut(m);
@@ -352,7 +351,7 @@ pub fn encode_data(w: &mut DataWriter<'_>, m: &MobData) {
     }
 }
 
-pub fn save(m: &MobData, out: &mut Compound) {
+pub fn save(_data: Option<&soulshale_gamedata::GameData>, m: &MobData, out: &mut Compound) {
     if m.kind == Kind::Endermite {
         out.insert("Lifetime", st(m).map_or(0, |s| s.life));
     }
@@ -510,8 +509,7 @@ pub fn goal_tick(t: &mut Tick<'_, '_>, g: &mut Goal) {
                 let pos = BlockPos::new(base.x + x, base.y + y, base.z + z);
                 let state = t.level.block(pos);
                 if let Some(host) = state.block().name().strip_prefix("minecraft:infested_") {
-                    let host =
-                        soulshale_data::block::BlockId::by_name(&format!("minecraft:{host}"));
+                    let host = soulshale_data::block::BlockId::by_name(host);
                     let to = if griefing {
                         soulshale_data::block::BlockState::AIR
                     } else {
@@ -556,10 +554,11 @@ mod tests {
 
     #[test]
     fn endermite_lifetime_round_trip() {
+        let data: Option<&soulshale_gamedata::GameData> = None;
         let mut m = MobData::new(Kind::Endermite, 3);
         st_mut(&mut m).life = 1234;
         let mut out = Compound::new();
-        save(&m, &mut out);
+        save(data, &m, &mut out);
         let mut n = MobData::new(Kind::Endermite, 4);
         load(&mut n, &out);
         assert_eq!(st(&n).map(|s| s.life), Some(1234));

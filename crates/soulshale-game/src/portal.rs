@@ -15,30 +15,22 @@
 )]
 
 use soulshale_base::{BlockPos, ChunkPos, Direction, Vec3};
+use soulshale_block::{HorizontalAxis, StateExt, relative_n};
 use soulshale_chunk::HeightmapKind;
+use soulshale_data::block::property::{AXIS, FACING};
 use soulshale_data::block::{BlockState, ids};
 use soulshale_nbt::{Compound, Tag};
-use soulshale_worldgen::behaviour::{HorizontalAxis, StateExt, relative_n};
 
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::EntityId;
 
-use crate::entities::Entities;
-use crate::level::Level;
+use crate::state::Entities;
+use crate::state::Level;
 
-/// The portal a player stands in.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PortalKind {
-    /// `NetherPortalBlock`.
-    Nether,
-    /// `EndPortalBlock`.
-    End,
-    /// `EndGatewayBlock`.
-    Gateway,
-}
+use crate::state::portal::Process;
+pub use crate::state::portal::{PearlArrival, PortalKind, PortalState, TravelRequest};
 
-/// `Player.getDimensionChangingDelay`: the portal cooldown after a teleport, in ticks.
-pub const PLAYER_PORTAL_COOLDOWN: i32 = 10;
+pub use crate::state::portal::PLAYER_PORTAL_COOLDOWN;
 
 /// `Entity.getDimensionChangingDelay` of every other entity.
 pub const ENTITY_PORTAL_COOLDOWN: i32 = 300;
@@ -48,31 +40,6 @@ pub const PORTAL_TICKET_RADIUS: i32 = 3;
 
 /// `ServerLevel.END_SPAWN_POINT`: where players arrive in the End.
 pub const END_SPAWN_POINT: BlockPos = BlockPos::new(100, 50, 0);
-
-/// `PortalProcessor`: the portal an entity is in and for how long.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Process {
-    kind: PortalKind,
-    entry: BlockPos,
-    time: i32,
-    inside_this_tick: bool,
-}
-
-/// The portal state of a player (`portalProcess`, `portalCooldown`, `seenCredits`, `wonGame`,
-/// `enteredNetherPosition`); other entities use the process and the cooldown with
-/// [`ENTITY_PORTAL_COOLDOWN`].
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct PortalState {
-    /// `portalCooldown`.
-    pub cooldown: i32,
-    process: Option<Process>,
-    /// `seenCredits`: the player saw the end credits.
-    pub seen_credits: bool,
-    /// `wonGame`: the credits are showing; the player waits for its respawn.
-    pub won_game: bool,
-    /// `enteredNetherPosition`: where the player left the overworld for the Nether.
-    pub entered_nether_pos: Option<Vec3>,
-}
 
 impl PortalState {
     /// `setAsInsidePortal(portal, pos)` of a player.
@@ -185,7 +152,7 @@ impl PortalState {
                 _ => 0,
             },
             process: None,
-            seen_credits: matches!(data.get("seenCredits"), Some(Tag::Byte(v)) if *v != 0),
+            seen_credits: data.get_bool_or("seenCredits", false),
             won_game: false,
         }
     }
@@ -210,49 +177,6 @@ impl PortalState {
             }
         }
     }
-}
-
-// --- Entities besides players -----------------------------------------------------------
-
-/// What an entity's tick asks of its world beyond the level: chunk tickets, exits that need
-/// chunks first, and ender pearl owners in other worlds. The world handles them after the
-/// entities' tick.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum TravelRequest {
-    /// `placePortalTicket`: the chunks within [`PORTAL_TICKET_RADIUS`] of the position stay
-    /// loaded and ticking for 300 ticks.
-    PortalTicket(BlockPos),
-    /// `ServerPlayer.placeEnderPearlTicket`: the chunks within 2 of the chunk stay loaded and
-    /// ticking for 40 ticks (`TicketType.ENDER_PEARL`).
-    PearlTicket(ChunkPos),
-    /// The entity goes through the End gateway at `entry` once the gateway's exit exists and
-    /// its chunks are loaded (Vanilla loads them on the spot).
-    Gateway { entity: EntityId, entry: BlockPos },
-    /// An ender pearl landed at `pos` and its owner, a player of another world, comes over
-    /// (`ThrownEnderpearl.onHit` with a cross-dimension teleport): the owner's world sends it
-    /// with [`PearlArrival`].
-    PearlOwner { owner: u128, arrival: PearlArrival },
-    /// The entity goes through the nether or end portal at `entry` into another world
-    /// (`teleportCrossDimension`): it left this world's tick; the world moves it.
-    Portal {
-        entity: EntityId,
-        kind: PortalKind,
-        entry: BlockPos,
-        /// A falling block kept ticking here after the teleport
-        /// (`forceTickAfterTeleportToDuplicate`) and that tick removed it (it landed, broke or
-        /// dropped): if the teleport does not happen, it is gone all the same.
-        removed_here: bool,
-    },
-}
-
-/// What happens to a player an ender pearl brings to its world: where it lands, whether an
-/// endermite spawns where it was (the 5 % roll of the pearl's random came up) and whether the
-/// pearl was on portal cooldown (`setPortalCooldown` of the owner).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PearlArrival {
-    pub pos: Vec3,
-    pub endermite: bool,
-    pub cooldown: bool,
 }
 
 /// `canUsePortal(false)` of an entity besides players: not riding, alive, and not one of the
@@ -596,7 +520,7 @@ pub fn teleport_through_gateway(ents: &mut Entities, id: EntityId, exit: BlockPo
 /// Blocks of a level for [`crate::survival::blocks::inside_portals`].
 struct LevelBlocks<'a>(&'a Level);
 
-impl crate::survival::blocks::BlockAccess for LevelBlocks<'_> {
+impl crate::state::survival::blocks::BlockAccess for LevelBlocks<'_> {
     fn block_state(&self, pos: BlockPos) -> Option<BlockState> {
         self.0.is_loaded(pos).then(|| self.0.block(pos))
     }
@@ -815,7 +739,11 @@ pub fn exit_position(
 /// `DimensionType.getTeleportationScale` (the coordinate scale of the old dimension over the
 /// new one), clamped to the world border.
 #[cfg(test)]
-fn scaled_exit(border: &crate::level::border::WorldBorder, pos: Vec3, scale: f64) -> BlockPos {
+fn scaled_exit(
+    border: &crate::state::level::border::WorldBorder,
+    pos: Vec3,
+    scale: f64,
+) -> BlockPos {
     border.clamp_to_bounds(pos.x * scale, pos.y, pos.z * scale)
 }
 
@@ -936,7 +864,7 @@ pub fn height_at(level: &Level, kind: HeightmapKind, x: i32, z: i32) -> i32 {
 /// `canPortalReplaceBlock`.
 fn can_portal_replace(level: &Level, pos: BlockPos) -> bool {
     let state = level.block(pos);
-    crate::block::can_be_replaced(state) && state.fluid_state().is_empty()
+    crate::block_types::can_be_replaced(state) && state.fluid_state().is_empty()
 }
 
 /// `canHostFrame`.
@@ -947,7 +875,7 @@ fn can_host_frame(level: &Level, origin: BlockPos, direction: Direction, offset:
     for width in -1..3 {
         for height in -1..4 {
             let pos = origin.offset(dx * width + sx * offset, height, dz * width + sz * offset);
-            if height < 0 && !crate::block::is_solid(level.block(pos)) {
+            if height < 0 && !crate::block_types::is_solid(level.block(pos)) {
                 return false;
             }
             if height >= 0 && !can_portal_replace(level, pos) {
@@ -1085,7 +1013,7 @@ pub fn create_portal_by(
             }
         }
     }
-    let portal = ids::NETHER_PORTAL.default_state().set("axis", axis.name());
+    let portal = ids::NETHER_PORTAL.default_state().set(AXIS, axis.axis());
     for width in 0..2 {
         for height in 0..3 {
             level.set_block(
@@ -1173,9 +1101,7 @@ pub fn place_exit_portal(level: &mut Level, origin: BlockPos, active: bool) {
         Direction::South,
         Direction::West,
     ] {
-        let torch = ids::WALL_TORCH
-            .default_state()
-            .set_direction("facing", facing);
+        let torch = ids::WALL_TORCH.default_state().set(FACING, facing);
         level.set_block_and_update(pillar.relative(facing), torch);
     }
 }
@@ -1220,21 +1146,21 @@ mod tests {
     fn coordinates_scale_by_eight_between_overworld_and_nether() {
         // Overworld (scale 1) to Nether (scale 8): 1 / 8.
         let into = scaled_exit(
-            &crate::level::border::WorldBorder::default(),
+            &crate::state::level::border::WorldBorder::default(),
             Vec3::new(100.7, 64.0, -35.2),
             1.0 / 8.0,
         );
         assert_eq!(into, BlockPos::new(12, 64, -5));
         // Back: 8.
         let out = scaled_exit(
-            &crate::level::border::WorldBorder::default(),
+            &crate::state::level::border::WorldBorder::default(),
             Vec3::new(12.5, 70.0, -4.4),
             8.0,
         );
         assert_eq!(out, BlockPos::new(100, 70, -36));
         // Clamped to the world border.
         let far = scaled_exit(
-            &crate::level::border::WorldBorder::default(),
+            &crate::state::level::border::WorldBorder::default(),
             Vec3::new(4_000_000.0, 80.0, -4_000_000.0),
             8.0,
         );

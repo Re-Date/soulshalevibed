@@ -1,12 +1,12 @@
 //! `/loot` (Vanilla's `LootCommand`) and the loot context commands share: loot tables,
 //! predicates and item modifiers by id or inline.
 
+use crate::syntax::{LootSource, LootTarget, LootTool};
 use soulshale_base::{BlockPos, Vec3};
 use soulshale_command::Args;
 use soulshale_command::error::{Arg as ErrArg, CommandError};
 use soulshale_command::game_values::{GameValue, InlineOrId};
 use soulshale_command::nbt_path::NbtPath;
-use soulshale_game::commands::{LootSource, LootTarget, LootTool};
 use soulshale_game::item::ItemStack;
 use soulshale_game::loot::{BlockLootContext, EntityLootContext, LootContext, LootRandom};
 use soulshale_nbt::Tag;
@@ -19,6 +19,7 @@ use super::items::{self, ItemInput};
 use super::select;
 use super::source::CommandSource;
 use super::tracker::Tracker;
+use soulshale_game::loot::RollLoot as _;
 
 fn missing(name: &str) -> CommandError {
     CommandError::new(
@@ -62,7 +63,7 @@ pub struct Params<'a> {
 pub fn with_context<R>(
     env: &mut Env<'_>,
     params: Params<'_>,
-    f: impl FnOnce(&soulshale_game::player::play::GameData, &LootContext<'_>, &mut dyn LootRandom) -> R,
+    f: impl FnOnce(&soulshale_gamedata::GameData, &LootContext<'_>, &mut dyn LootRandom) -> R,
 ) -> R {
     let data = env.global.world.game();
     let global = env.global;
@@ -85,10 +86,10 @@ pub fn with_context<R>(
     });
     let environment = |attribute: u16, origin: Option<Vec3>| {
         let clocks = global.world.level.clocks();
-        let clock_ticks = |clock: usize| clocks.clocks.get(clock).map_or(0, |c| c.total_ticks);
+        let clock_ticks = |clock: usize| clocks.total_ticks(clock);
         data.environment.float_value(
             attribute,
-            &soulshale_game::environment::Sample {
+            &soulshale_gamedata::environment::Sample {
                 dimension_type,
                 biome: origin.and(noise_biome.as_deref()),
                 clock_ticks: &clock_ticks,
@@ -161,6 +162,7 @@ pub fn apply_modifier(
     modifier: &(Option<String>, Option<serde_json::Value>),
     stack: &ItemStack,
 ) -> Result<ItemStack, CommandError> {
+    let level_data = env.level.game_data_arc().cloned();
     let params = Params {
         origin: Some(source.pos),
         this_entity: own_local(source, env),
@@ -169,6 +171,7 @@ pub fn apply_modifier(
     let mut out = stack.clone();
     with_context(env, params, |data, ctx, rng| {
         data.loot.modify(
+            level_data.as_deref(),
             modifier.0.as_deref(),
             modifier.1.as_ref(),
             &mut out,
@@ -227,6 +230,7 @@ fn stored_number(global: &crate::Parts<'_>, id: &str, path: &NbtPath) -> Option<
 /// `location_check` (without them a block predicate holds).
 #[allow(clippy::too_many_arguments, reason = "split borrows of world state")]
 pub fn test_predicate(
+    game_data: Option<&soulshale_gamedata::GameData>,
     entities: &soulshale_game::entities::Entities,
     level: Option<&soulshale_game::level::Level>,
     global: &crate::Parts<'_>,
@@ -240,7 +244,7 @@ pub fn test_predicate(
     let data = &*global.world.game();
     let no_level = |_: &str| 0;
     let entity = this
-        .and_then(|id| soulshale_game::mob::attack::facts(entities, id))
+        .and_then(|id| soulshale_game::mob::attack_facts(game_data, entities, id))
         .map(|facts| EntityLootContext {
             this: facts,
             attacker: None,
@@ -286,12 +290,21 @@ pub fn test_predicate(
                 world: Some(world),
                 ..ctx
             };
-            data.loot
-                .test_predicate(predicate.0.as_deref(), predicate.1.as_ref(), &ctx, rng)
+            data.loot.test_predicate(
+                game_data,
+                predicate.0.as_deref(),
+                predicate.1.as_ref(),
+                &ctx,
+                rng,
+            )
         }),
-        None => data
-            .loot
-            .test_predicate(predicate.0.as_deref(), predicate.1.as_ref(), &ctx, rng),
+        None => data.loot.test_predicate(
+            game_data,
+            predicate.0.as_deref(),
+            predicate.1.as_ref(),
+            &ctx,
+            rng,
+        ),
     }
 }
 
@@ -363,10 +376,11 @@ fn roll_arg(
     let mut out = Vec::new();
     let result = with_context(env, params, |data, ctx, rng| match (&id, &inline) {
         (Some(id), _) => {
-            data.loot.roll_keeping_empty(id, ctx, rng, &mut out);
+            data.loot
+                .roll_keeping_empty(Some(data), id, ctx, rng, &mut out);
             Ok(())
         }
-        (None, Some(json)) => data.loot.roll_inline(json, ctx, rng, &mut out),
+        (None, Some(json)) => data.loot.roll_inline(Some(data), json, ctx, rng, &mut out),
         (None, None) => Ok(()),
     });
     result.map_err(|e| CommandError::new("command.exception", vec![ErrArg::Str(e)]))?;
@@ -418,7 +432,7 @@ fn mine_drops(
     let tool = tool(t, args, source, env)?;
     let state = env.level.block(pos);
     let name = state.block().info().name;
-    let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
+    let (ns, path) = soulshale_data::registry::split_identifier(name);
     let table = format!("{ns}:blocks/{path}");
     let data = env.global.world.game();
     if state.is_air() || !data.loot.contains(&table) {
@@ -433,14 +447,14 @@ fn mine_drops(
     let entity = env.level.block_entity(pos).cloned();
     let kept = env.level.block_entities.kept_components(pos).cloned();
     let components = |id: u16| {
-        entity.as_ref().and_then(|e| {
-            soulshale_game::level::block_entity::collect_component_with(e, kept.as_ref(), id)
-        })
+        entity
+            .as_ref()
+            .and_then(|e| soulshale_game::level::collect_component_with(e, kept.as_ref(), id))
     };
     let block_entity_nbt = || {
         entity
             .as_ref()
-            .map(|e| soulshale_game::level::block_entity::save_full(e, kept.as_ref(), state, pos))
+            .map(|e| soulshale_game::level::block_entity_save_full(e, kept.as_ref(), state, pos))
     };
     let item_in_tag = |item: u16, tag: &str| data.item_in_tag(item, tag);
     let tool_level = |name: &str| data.enchantment_level(&tool, name);
@@ -490,7 +504,7 @@ fn kill_drops(
         args.selector("target").ok_or_else(|| missing("target"))?,
     )?;
     let name = target.kind.name();
-    let (ns, path) = name.split_once(':').unwrap_or(("minecraft", name));
+    let (ns, path) = soulshale_data::registry::split_identifier(name);
     let table = format!("{ns}:entities/{path}");
     let data = env.global.world.game();
     let Some(id) = target.entity.filter(|_| data.loot.contains(&table)) else {
@@ -500,20 +514,22 @@ fn kill_drops(
         ));
     };
     let ents = &env.level.entities;
-    let Some(this_facts) = soulshale_game::mob::attack::facts(ents, id) else {
+    let Some(this_facts) = soulshale_game::mob::attack_facts(env.level.game_data(), ents, id)
+    else {
         return Err(CommandError::new(
             "commands.drop.no_loot_table.entity",
             vec![ErrArg::Component(Box::new(target.display(env.global)))],
         ));
     };
-    let killer = this.and_then(|k| soulshale_game::mob::attack::facts(ents, k));
+    let killer =
+        this.and_then(|k| soulshale_game::mob::attack_facts(env.level.game_data(), ents, k));
     let player = this
         .filter(|&k| ents.player(k).is_some())
-        .and_then(|k| soulshale_game::mob::attack::facts(ents, k));
+        .and_then(|k| soulshale_game::mob::attack_facts(env.level.game_data(), ents, k));
     let types = &env.global.world.level.damage_types;
     // `ATTACKING_ENTITY` is the command's entity: its Looting counts.
     let killer_equipment = this
-        .map(|k| soulshale_game::mob::attack::equipment(ents, k))
+        .map(|k| soulshale_game::mob::attack_equipment(ents, k))
         .unwrap_or_default();
     let killer_level = |name: &str| data.equipment_enchantment_level(&killer_equipment, name);
     let entity = EntityLootContext {
@@ -521,7 +537,7 @@ fn kill_drops(
         attacker: killer,
         direct_attacker: killer,
         last_damage_player: player,
-        source: Some(soulshale_game::predicate::SourceFacts {
+        source: Some(soulshale_gamedata::predicate::SourceFacts {
             kind: types.magic,
             is_direct: true,
             direct: None,
@@ -546,7 +562,8 @@ fn kill_drops(
     };
     let mut out = Vec::new();
     with_context(env, params, |data, ctx, rng| {
-        data.loot.roll_keeping_empty(&table, ctx, rng, &mut out);
+        data.loot
+            .roll_keeping_empty(Some(data), &table, ctx, rng, &mut out);
     });
     Ok((out, Some(table)))
 }
@@ -569,14 +586,14 @@ fn center(pos: BlockPos) -> Vec3 {
 fn container(
     env: &Env<'_>,
     pos: BlockPos,
-) -> Result<soulshale_game::block::container::ContainerRef, CommandError> {
-    if soulshale_game::block::container::ContainerRef::at(env.level, pos).is_none() {
+) -> Result<soulshale_game::block::ContainerRef, CommandError> {
+    if soulshale_game::block::ContainerRef::at(env.level, pos).is_none() {
         return Err(CommandError::new(
             "commands.item.target.not_a_container",
             vec![ErrArg::Int(pos.x), ErrArg::Int(pos.y), ErrArg::Int(pos.z)],
         ));
     }
-    Ok(soulshale_game::block::container::ContainerRef::Block(pos))
+    Ok(soulshale_game::block::ContainerRef::Block(pos))
 }
 
 /// `canMergeItems`.
@@ -638,13 +655,13 @@ fn output(
             for drop in drops {
                 if drop.is_empty() {
                     // An empty item entity takes its seed and is gone on its first tick.
-                    soulshale_game::mob::new_entity_uuid();
+                    soulshale_game::seeds::new_entity_uuid(&env.level.seeds);
                     used.track(drop, 1);
                     continue;
                 }
                 // `new ItemEntity(level, x, y, z, stack)`: the motion comes from the item's own
                 // random, not the level's.
-                soulshale_game::block::drops::spawn_item_moving(
+                soulshale_game::block::spawn_item_moving(
                     env.level,
                     pos,
                     drop.clone(),

@@ -4,41 +4,16 @@
 
 use soulshale_base::jcast;
 use soulshale_base::{BlockPos, ChunkPos, Vec3};
+use soulshale_block::tags;
 use soulshale_nbt::{Compound, List, Tag};
 use soulshale_world::entity::{EntityFlags, EntityId};
-use soulshale_worldgen::behaviour::tags;
 
-use crate::level::Level;
-use crate::level::game_event::{GameEventContext, frequency};
-use crate::level::signal::DIRECTIONS;
+use crate::game_events::frequency;
+use crate::output::GameEventContext;
+use crate::signal::DIRECTIONS;
+use crate::state::Level;
 
-/// `VibrationInfo`: a vibration on its way.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Vibration {
-    /// The game event.
-    pub event: u16,
-    /// Distance from its origin to the listener.
-    pub distance: f32,
-    /// Where it started.
-    pub pos: Vec3,
-    /// The entity that caused it.
-    pub source: Option<EntityId>,
-    /// The owner of the projectile that caused it (`projectileOwnerUuid`).
-    pub projectile_owner: Option<EntityId>,
-}
-
-/// `VibrationSystem.Data` with its `VibrationSelector`.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct VibrationData {
-    /// `currentVibration`.
-    pub current: Option<Vibration>,
-    /// `travelTimeInTicks`.
-    pub travel_time: i32,
-    /// `VibrationSelector.currentVibrationData`: the candidate and the game time it came.
-    pub candidate: Option<(Vibration, i64)>,
-    /// `reloadVibrationParticle`: loaded data shows its travelling vibration again.
-    pub reload: bool,
-}
+pub use crate::state::block::sculk_vibration::{LoadedUuids, Vibration, VibrationData};
 
 /// Which `getListenableEvents()` tag a listener hears.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,8 +148,8 @@ impl VibrationData {
 /// `eye` above its feet (wardens, allays), after `try_select` (`selected`): the one from the
 /// origin of a newly selected vibration, then `tryReloadVibrationParticle`.
 pub fn entity_listener_particles(
-    ents: &crate::entities::Entities,
-    cx: &mut crate::mob::MobContext,
+    ents: &crate::state::Entities,
+    cx: &mut crate::state::context::MobContext,
     id: EntityId,
     data: &mut VibrationData,
     selected: bool,
@@ -188,7 +163,7 @@ pub fn entity_listener_particles(
     };
     if selected {
         cx.send_particles(
-            crate::level::particles::vibration_to_entity(network_id, eye, data.travel_time),
+            crate::particles::vibration_to_entity(network_id, eye, data.travel_time),
             vibration.pos,
             1,
             Vec3::ZERO,
@@ -198,33 +173,16 @@ pub fn entity_listener_particles(
     let destination = Vec3::new(pos.x, pos.y + f64::from(eye), pos.z);
     if let Some((at, ticks)) = data.reload_particle(Some(destination)) {
         cx.send_particles(
-            crate::level::particles::vibration_to_entity(network_id, eye, ticks),
+            crate::particles::vibration_to_entity(network_id, eye, ticks),
             at,
             1,
             Vec3::ZERO,
             0.0,
         );
-        if crate::level::particles::reaches_a_player(ents, at) {
+        if crate::particles::reaches_a_player(ents, at) {
             data.reload = false;
         }
     }
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    reason = "bit packing: the low bits are meant"
-)]
-fn uuid_ints(uuid: u128) -> Vec<i32> {
-    (0..4)
-        .map(|i| ((uuid >> (96 - 32 * i)) as u32).cast_signed())
-        .collect()
-}
-
-fn ints_uuid(v: &[i32]) -> Option<u128> {
-    (v.len() == 4).then(|| {
-        v.iter()
-            .fold(0u128, |acc, &w| acc << 32 | u128::from(w.cast_unsigned()))
-    })
 }
 
 fn save_info(v: &Vibration, uuids: [Option<u128>; 2]) -> Compound {
@@ -242,10 +200,10 @@ fn save_info(v: &Vibration, uuids: [Option<u128>; 2]) -> Compound {
         ])),
     );
     if let Some(u) = uuids[0] {
-        c.insert("source", Tag::IntArray(uuid_ints(u)));
+        c.insert("source", Tag::uuid(u));
     }
     if let Some(u) = uuids[1] {
-        c.insert("projectile_owner", Tag::IntArray(uuid_ints(u)));
+        c.insert("projectile_owner", Tag::uuid(u));
     }
     c
 }
@@ -266,10 +224,7 @@ fn load_info(c: &Compound, entity: &impl Fn(u128) -> Option<EntityId>) -> Option
         },
         _ => return None,
     };
-    let uuid_of = |key: &str| match c.get(key) {
-        Some(Tag::IntArray(v)) => ints_uuid(v).and_then(entity),
-        _ => None,
-    };
+    let uuid_of = |key: &str| c.get_uuid(key).and_then(entity);
     Some(Vibration {
         event,
         distance,
@@ -279,23 +234,12 @@ fn load_info(c: &Compound, entity: &impl Fn(u128) -> Option<EntityId>) -> Option
     })
 }
 
-/// The entity UUIDs a block listener's `listener` data was loaded with, for the vibrations
-/// they belong to: `VibrationInfo` keeps its `source` and `projectile_owner` UUIDs and finds
-/// the entities when it is used (`getEntity(level)`), so entities that load after the block
-/// (or never) keep them across saves.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct LoadedUuids(Vec<(Vibration, [Option<u128>; 2])>);
-
 impl LoadedUuids {
     /// The UUIDs of the `listener` NBT's vibrations (`None` without any).
     pub fn of(tag: &Compound) -> Option<Box<LoadedUuids>> {
         let mut out = Vec::new();
         let mut add = |c: &Compound| {
-            let uuid = |key: &str| match c.get(key) {
-                Some(Tag::IntArray(v)) => ints_uuid(v),
-                _ => None,
-            };
-            let uuids = [uuid("source"), uuid("projectile_owner")];
+            let uuids = [c.get_uuid("source"), c.get_uuid("projectile_owner")];
             if uuids != [None, None]
                 && let Some(v) = load_info(c, &|_| None)
             {
@@ -380,7 +324,7 @@ pub fn save_entity_listener(data: &VibrationData, uuids: Option<&LoadedUuids>) -
 /// [`LoadedUuids::remember`] of a candidate an entity listener just took: the UUIDs of its
 /// source and projectile owner, from the level's entities.
 pub fn remember_candidate(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     data: &VibrationData,
     uuids: &mut Option<Box<LoadedUuids>>,
 ) {
@@ -394,7 +338,7 @@ pub fn remember_candidate(
 /// `VibrationInfo.getEntity` / `getProjectileOwner` of an entity listener's vibration: its
 /// live entities, else the ones its kept UUIDs name.
 pub fn entity_listener_entities(
-    ents: &crate::entities::Entities,
+    ents: &crate::state::Entities,
     uuids: Option<&LoadedUuids>,
     v: &Vibration,
 ) -> (Option<EntityId>, Option<EntityId>) {
@@ -440,7 +384,7 @@ pub fn is_valid_vibration(
         if level
             .entities
             .player(entity)
-            .is_some_and(crate::player::PlayerData::unseen)
+            .is_some_and(crate::state::PlayerData::unseen)
         {
             return false;
         }
@@ -459,8 +403,8 @@ pub fn is_valid_vibration(
             if listenable != Listenable::Shrieker && is_player {
                 level.trigger(
                     entity,
-                    crate::advancements::trigger::Event::Player(
-                        crate::advancements::trigger::TriggerKind::AVOID_VIBRATION,
+                    crate::state::advancements::trigger::Event::Player(
+                        crate::state::advancements::trigger::TriggerKind::AVOID_VIBRATION,
                     ),
                 );
             }
@@ -474,8 +418,9 @@ pub fn is_valid_vibration(
             .is_some_and(|e| e.kind() == soulshale_data::entity::ids::WARDEN)
             || level.entities.item(entity).is_some_and(|i| {
                 !i.stack.is_empty()
-                    && crate::player::play::game_data().is_some_and(|d| {
-                        d.item_in_tag(i.stack.item, "minecraft:dampens_vibrations")
+                    && level.game_data().is_some_and(|d| {
+                        d.tags
+                            .item(i.stack.item, soulshale_data::tags::item::DAMPENS_VIBRATIONS)
                     })
             })
         {

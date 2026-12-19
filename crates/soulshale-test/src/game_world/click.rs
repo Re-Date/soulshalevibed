@@ -4,8 +4,7 @@ use super::{GameWorld, NoSink};
 use soulshale_base::BlockPos;
 use soulshale_base::Vec3;
 use soulshale_data::block::BlockState;
-use soulshale_game::player::PlayerData;
-use soulshale_game::player::play::Actor;
+use soulshale_game::player::{Actor, PlayerData};
 use soulshale_protocol::packets::play::serverbound::Hand;
 use soulshale_world::entity::{EntityId, Rotation};
 use std::sync::Arc;
@@ -16,13 +15,13 @@ impl GameWorld {
     /// [`ScenarioWorld::player_use`]; `true` when the `use_item` packet handler took the use
     /// of an `air` click.
     pub(super) fn click(&mut self, click: &crate::scenario::PlayerUse) -> Result<bool, String> {
-        use soulshale_game::player::play::PlayContext;
+        use soulshale_game::player::PlayContext;
         use soulshale_protocol::packets::play::serverbound::{DigAction, UseItemOn};
         let id = self.named(&click.entity)?;
         let op = self.ops.contains(&id);
         let face = click_face(&click.face)?;
         let stack = click_stack(click)?;
-        let data = soulshale_game::player::play::game_data().ok_or("no game data")?;
+        let data = self.level.game_data_arc().cloned().ok_or("no game data")?;
         let (pos, rot, row, network_id, uuid, on_ground) = {
             let e = self
                 .level
@@ -77,9 +76,7 @@ impl GameWorld {
             let mut ctx = PlayContext {
                 level: &mut world,
                 inventory: &mut player.inventory,
-                xp: Some(&mut player.survival.xp),
-                random: Some(&mut player.survival.random),
-                food: Some(&mut player.survival.food),
+                survival: Some(&mut player.survival),
                 recipe_book: Some(&mut player.recipe_book),
                 actor,
                 data: &data,
@@ -87,17 +84,11 @@ impl GameWorld {
                 drops: &mut drops,
                 swings: &mut swings,
                 hooks: &hooks,
-                stats: Some(&mut player.stats),
+                stats: Some(std::cell::RefCell::new(&mut player.stats)),
                 advancements: Some(&mut player.advancements),
-                cooldowns: Some(&mut player.survival.cooldowns),
-                attributes: None,
+                connection: None,
             };
             let at = click.pos;
-            let wire = soulshale_protocol::types::BlockPos {
-                x: at.x,
-                y: at.y,
-                z: at.z,
-            };
             if click.air {
                 let hand = click_hand(click);
                 return Ok(player
@@ -117,7 +108,7 @@ impl GameWorld {
                 let [hx, hy, hz] = hit(click, face);
                 let packet = UseItemOn {
                     hand: click_hand(click),
-                    pos: wire,
+                    pos: at,
                     face: i32::from(face),
                     cursor_x: hx as f32,
                     cursor_y: hy as f32,
@@ -137,12 +128,9 @@ impl GameWorld {
             Ok::<bool, String>(false)
         })();
         self.level.entities.restore_players(players);
-        soulshale_game::block::contact::push_up_deferred(&mut self.level);
+        soulshale_game::block::push_up_deferred(&mut self.level);
         let handled = result?;
-        soulshale_game::survival::sleep::run_block_uses(
-            &mut self.level,
-            &soulshale_game::hooks::NoHooks,
-        );
+        soulshale_game::survival::run_block_uses(&mut self.level, &soulshale_game::hooks::NoHooks);
         self.explosion_hurts();
         self.click_entity_actions(id, start_using, hit_block, bind_fence);
         self.entity_use_item_on(click, id, op, face);
@@ -163,6 +151,7 @@ impl GameWorld {
     ) -> Actor {
         Actor {
             entity: Some(id),
+            first_tick: player.survival.first_tick(),
             network_id,
             uuid,
             pos,
@@ -192,7 +181,8 @@ impl GameWorld {
                 .map(|r| r.pos),
             leads_mobs: self.level.entities.all_leashes().any(|(_, h)| h == id),
             ranges: {
-                let ranges = soulshale_game::player::play::interaction_ranges(
+                let ranges = soulshale_game::player::interaction_ranges(
+                    self.level.game_data(),
                     &player.inventory,
                     player.game_mode,
                 );
@@ -204,9 +194,7 @@ impl GameWorld {
                     (10_000.0, ranges.1)
                 }
             },
-            own_mining: soulshale_game::player::play::own_mining(
-                &player.survival.effects.modifiers,
-            ),
+            own_mining: soulshale_game::player::own_mining(&player.survival.effects.modifiers),
             luck: player
                 .survival
                 .effects
@@ -239,7 +227,7 @@ impl GameWorld {
                 else {
                     return;
                 };
-                soulshale_game::mob::attack::hit_block_effects(
+                soulshale_game::mob::hit_block_effects(
                     level,
                     ents,
                     env,
@@ -262,7 +250,7 @@ impl GameWorld {
         if let Some(fence) = bind_fence {
             let network_ids = Arc::clone(&self.network_ids);
             self.with_env(|level, ents, env, _| {
-                soulshale_game::mob::tame::bind_player_mobs(
+                soulshale_game::mob::bind_player_mobs(
                     ents,
                     Some(level),
                     env,
@@ -292,7 +280,7 @@ impl GameWorld {
         });
         if !click.attack
             && !click.air
-            && held.is_some_and(|s| soulshale_game::player::item_use::uses_entities_on_block(&s))
+            && held.is_some_and(|s| soulshale_game::player::uses_entities_on_block(&s))
         {
             let [hx, hy, hz] = hit(click, face);
             let at = click.pos;
@@ -301,10 +289,10 @@ impl GameWorld {
                 f64::from(at.y) + f64::from(hy as f32),
                 f64::from(at.z) + f64::from(hz as f32),
             );
-            let direction = soulshale_game::player::play::direction_wrapped(i32::from(face));
+            let direction = soulshale_game::player::direction_wrapped(i32::from(face));
             let network_ids = Arc::clone(&self.network_ids);
             self.with_env(|level, ents, env, _| {
-                soulshale_game::player::item_use::use_item_on(
+                soulshale_game::player::use_item_on(
                     level,
                     ents,
                     env,
@@ -349,7 +337,7 @@ fn click_stack(
                     soulshale_nbt::snbt::parse_compound(snbt).map_err(|e| e.to_string())?;
                 c.insert("components", soulshale_nbt::Tag::Compound(components));
             }
-            Some(soulshale_game::item_nbt::stack_from_nbt(&c))
+            Some(soulshale_item::item_nbt::stack_from_nbt(&c))
         }
         None => None,
     })

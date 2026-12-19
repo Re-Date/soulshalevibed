@@ -6,6 +6,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MinecartActions, PlayerActions, VehicleActions};
+
 use soulshale_base::Vec3;
 use soulshale_base::random::RandomSource;
 use soulshale_protocol::SharedPacket;
@@ -14,10 +16,10 @@ use soulshale_protocol::types::VarIntList;
 use soulshale_world::entity::{EntityFlags, EntityId, Pose, Rotation, TickCursor};
 
 use crate::advancements::trigger::{Event, TriggerKind};
-use crate::entities::Entities;
 use crate::mob::Kind;
-use crate::survival::Effect;
-use crate::survival::player::Env;
+use crate::output::Effect;
+use crate::state::Entities;
+use crate::state::context::Env;
 
 mod dismount;
 mod steer;
@@ -62,7 +64,7 @@ fn vehicle_attachment(ents: &Entities, passenger: EntityId, vehicle_width: f32) 
 
 /// The y of the vehicle point of a mob's dimensions (`EntityAttachment.VEHICLE`, extracted):
 /// a baby's own `BABY_DIMENSIONS`, else the type's at the age scale.
-fn unscaled_vehicle_attachment(m: &crate::mob::MobData) -> f64 {
+fn unscaled_vehicle_attachment(m: &crate::state::MobData) -> f64 {
     let info = m.kind.type_id().info();
     match (&info.baby, m.baby) {
         (Some(b), true) => b.vehicle_attachment[1],
@@ -72,7 +74,7 @@ fn unscaled_vehicle_attachment(m: &crate::mob::MobData) -> f64 {
 }
 
 /// `getAgeScale` (of the kinds without own `BABY_DIMENSIONS` and of camels).
-fn age_scale(m: &crate::mob::MobData) -> f32 {
+fn age_scale(m: &crate::state::MobData) -> f32 {
     match m.kind {
         _ if !m.baby => 1.0,
         Kind::Camel | Kind::CamelHusk => 0.6,
@@ -84,7 +86,7 @@ fn age_scale(m: &crate::mob::MobData) -> f32 {
 /// `getClamped`), unrotated: the extracted points of a baby's own `BABY_DIMENSIONS`, else the
 /// type's at the age scale, then at the `minecraft:scale` attribute. `height` is the box height
 /// now: a fallback point (the top of the box) follows a box that changes with the mob's state.
-pub(crate) fn mob_passenger_point(m: &crate::mob::MobData, index: usize, height: f32) -> Vec3 {
+pub(crate) fn mob_passenger_point(m: &crate::state::MobData, index: usize, height: f32) -> Vec3 {
     let info = m.kind.type_id().info();
     let attr = crate::effect::attribute_map::scale_of(&m.effects.modifiers);
     #[allow(
@@ -132,7 +134,7 @@ fn turn_point(p: Vec3, y_rot: f32) -> Vec3 {
 /// `Camel.getPassengerAttachmentPoint`: the front seat (the driver) half a block ahead, a
 /// second rider 0.7 behind (animals 0.2 further ahead), at the body anchor's height.
 fn camel_passenger_point(
-    m: &crate::mob::MobData,
+    m: &crate::state::MobData,
     index: usize,
     count: usize,
     animal: bool,
@@ -324,8 +326,16 @@ pub fn start_riding(
     }
     let is_player = ents.player(passenger).is_some();
     let first = is_player && ents.player_goes_first(vehicle);
+    let scale = ents
+        .player(passenger)
+        .map(|p| crate::effect::attribute_map::scale_of(&p.survival.effects.modifiers));
     if let Some(mut e) = ents.store.get_mut(passenger) {
         e.set_pose(Pose::Standing);
+        if let Some(scale) = scale
+            && e.as_ref().pose() == Pose::Standing
+        {
+            e.set_dims(crate::player_size::scaled_dimensions(Pose::Standing, scale));
+        }
         e.set_flags(EntityFlags::PASSENGER, true);
     }
     let ghast = ents
@@ -364,8 +374,8 @@ pub fn start_riding(
         crate::mob::fam::mount::ghast::passenger_added(ents, vehicle);
     }
     if let Some(at) = ents.store.get(vehicle).map(|e| e.pos()) {
-        let event = crate::level::game_event::events().entity_mount;
-        crate::survival::game_event(env.out, event, at, Some(passenger));
+        let event = crate::game_events::events().entity_mount;
+        crate::output::game_event(env.out, event, at, Some(passenger));
     }
     // `STARTED_RIDING` of every player riding the vehicle, directly or not
     // (`getIndirectPassengersStream`).
@@ -378,14 +388,11 @@ pub fn start_riding(
     for &rider in riders.iter().skip(1) {
         if let Some(p) = ents.player_mut(rider) {
             p.advancements
-                .trigger_player(crate::advancements::trigger::TriggerKind::STARTED_RIDING);
+                .trigger_player(crate::state::advancements::trigger::TriggerKind::STARTED_RIDING);
         }
     }
     if let Some(p) = ents.player_mut(passenger) {
         p.connection.movement.passenger = true;
-    }
-    if let Some(m) = ents.mob_mut(passenger) {
-        m.nav.stop();
     }
     // `Mob.startRiding`: a leashed mob drops its lead (where it stood).
     if ents.mob(passenger).is_some() {
@@ -394,12 +401,12 @@ pub fn start_riding(
     // `ServerPlayer.startRiding` places the player at once (`positionRider`); other
     // passengers wait for their `rideTick`.
     if ents.player(passenger).is_some() {
-        position_rider(ents, vehicle, passenger);
+        position_rider(env.data, ents, vehicle, passenger);
         // `connection.teleport(position, ZERO, 0, 0, Relative.ROTATION)`: the client takes
         // the seat before it learns that it rides.
         if let Some(seat) = ents.store.get(passenger).map(|e| e.pos()) {
             use soulshale_protocol::packets::play::clientbound::relative;
-            crate::player::movement::teleport_within_world(
+            Game::teleport_within_world(
                 ents,
                 passenger,
                 seat,
@@ -430,7 +437,7 @@ pub fn start_riding(
 /// `level`: the level whose blocks plugins read meanwhile (its entities are `ents`).
 fn riding_event(
     ents: &Entities,
-    level: Option<&crate::level::Level>,
+    level: Option<&crate::state::Level>,
     kind: crate::hooks::EventKind,
     passenger: EntityId,
     vehicle: EntityId,
@@ -461,7 +468,7 @@ fn riding_event(
 /// `stopRiding` from block code without the survival environment (a player lying down in a
 /// bed): `passenger` gets off where it is and the players near the vehicle see it. The exit
 /// event cannot be cancelled here.
-pub fn stop_riding_in_level(level: &mut crate::level::Level, passenger: EntityId) {
+pub fn stop_riding_in_level(level: &mut crate::state::Level, passenger: EntityId) {
     if let Some(vehicle) = level.entities.vehicle_of(passenger) {
         riding_event(
             &level.entities,
@@ -497,7 +504,7 @@ pub fn stop_riding_in_level(level: &mut crate::level::Level, passenger: EntityId
                 .collect(),
         ),
     };
-    let event = crate::level::game_event::events().entity_dismount;
+    let event = crate::game_events::events().entity_dismount;
     level.game_event(
         event,
         at,
@@ -528,7 +535,11 @@ pub fn passenger_removed(ents: &mut Entities, passenger: EntityId) {
 pub fn dismount_underwater(ents: &mut Entities, env: &mut Env<'_>, passenger: EntityId) {
     if let Some(v) = ents.vehicle_of(passenger)
         && ents.store.get(v).is_some_and(|e| {
-            crate::effect::entity_in_tag(e.kind(), "minecraft:dismounts_underwater")
+            crate::status::entity_in_tag(
+                env.data,
+                e.kind(),
+                soulshale_data::tags::entity_type::DISMOUNTS_UNDERWATER,
+            )
         })
     {
         stop_riding(ents, env, passenger);
@@ -576,8 +587,8 @@ fn dismount_from(
         crate::mob::fam::mount::ghast::passenger_removed(ents, env, vehicle);
     }
     if let Some(at) = ents.store.get(vehicle).map(|e| e.pos()) {
-        let event = crate::level::game_event::events().entity_dismount;
-        crate::survival::game_event(env.out, event, at, Some(passenger));
+        let event = crate::game_events::events().entity_dismount;
+        crate::output::game_event(env.out, event, at, Some(passenger));
     }
     if let Some(mut e) = ents.store.get_mut(passenger) {
         e.set_flags(EntityFlags::PASSENGER, false);
@@ -672,17 +683,31 @@ fn is_animal(kind: soulshale_data::entity::EntityTypeId) -> bool {
 }
 
 /// `positionRider` of every passenger of `vehicle`.
-pub fn position_riders_of(ents: &mut Entities, vehicle: EntityId) {
-    position_riders(ents, vehicle, None);
+pub fn position_riders_of(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    vehicle: EntityId,
+) {
+    position_riders(data, ents, vehicle, None);
 }
 
 /// `vehicle.positionRider(passenger)` of one passenger (`Entity.rideTick`).
-pub fn position_rider(ents: &mut Entities, vehicle: EntityId, passenger: EntityId) {
-    position_riders(ents, vehicle, Some(passenger));
+pub fn position_rider(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    vehicle: EntityId,
+    passenger: EntityId,
+) {
+    position_riders(data, ents, vehicle, Some(passenger));
 }
 
 /// `positionRider` of the passengers of `vehicle` (only `only` when given).
-fn position_riders(ents: &mut Entities, vehicle: EntityId, only: Option<EntityId>) {
+fn position_riders(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    vehicle: EntityId,
+    only: Option<EntityId>,
+) {
     let list: Vec<EntityId> = ents.passengers_of(vehicle).to_vec();
     let Some(v) = ents.store.get(vehicle) else {
         return;
@@ -706,9 +731,9 @@ fn position_riders(ents: &mut Entities, vehicle: EntityId, only: Option<EntityId
         }
         let attach = if let Some(b) = ents.boat(vehicle) {
             let animal = ents.store.get(p).is_some_and(|e| is_animal(e.kind()));
-            crate::vehicle::passenger_offset(b, y_rot, count, i, animal)
+            Game::passenger_offset(b, y_rot, count, i, animal)
         } else if ents.minecart(vehicle).is_some() {
-            Vec3::new(0.0, crate::minecart::passenger_height(ents, p), 0.0)
+            Vec3::new(0.0, Game::passenger_height(ents, p), 0.0)
         } else if let Some(m) = ents.mob(vehicle) {
             // `getScale() * getAgeScale()`.
             let attr = crate::effect::attribute_map::scale_of(&m.effects.modifiers);
@@ -740,7 +765,7 @@ fn position_riders(ents: &mut Entities, vehicle: EntityId, only: Option<EntityId
             e.set_pos(target);
         }
         if let Some((delta, max)) = boat {
-            boat_turn_mob(ents, p, y_rot, delta, count == max);
+            boat_turn_mob(data, ents, p, y_rot, delta, count == max);
         }
         if let Some(rot) = horse_body_rot {
             if let Some(m) = ents.mob_mut(p) {
@@ -756,12 +781,25 @@ fn position_riders(ents: &mut Entities, vehicle: EntityId, only: Option<EntityId
 /// is in `#can_turn_in_boats` it turns with the boat (`deltaRotation`), then `clampRotation`
 /// faces its body and yaw where the boat looks (an animal in a full boat sideways, by the
 /// parity of its id) and `clampHeadRotationToBody`.
-fn boat_turn_mob(ents: &mut Entities, p: EntityId, boat_y_rot: f32, delta: f32, full: bool) {
+fn boat_turn_mob(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    p: EntityId,
+    boat_y_rot: f32,
+    delta: f32,
+    full: bool,
+) {
     let Some(e) = ents.store.get(p) else {
         return;
     };
     let kind = e.kind();
-    if ents.mob(p).is_none() || crate::effect::entity_in_tag(kind, "minecraft:can_turn_in_boats") {
+    if ents.mob(p).is_none()
+        || crate::status::entity_in_tag(
+            data,
+            kind,
+            soulshale_data::tags::entity_type::CAN_TURN_IN_BOATS,
+        )
+    {
         return;
     }
     let body = if full && is_animal(kind) {
@@ -793,7 +831,7 @@ fn boat_turn_mob(ents: &mut Entities, p: EntityId, boat_y_rot: f32, delta: f32, 
 /// Places the passengers of every vehicle after the vehicles moved (`rideTick`): from the
 /// lowest vehicle up (`tickPassenger` places a passenger before its own passengers), so a
 /// stack of riders sits on where its vehicles are now.
-pub fn position_all_riders(ents: &mut Entities) {
+pub fn position_all_riders(data: Option<&soulshale_gamedata::GameData>, ents: &mut Entities) {
     if ents.riding_is_empty() {
         return;
     }
@@ -805,7 +843,7 @@ pub fn position_all_riders(ents: &mut Entities) {
         .filter(|&v| ents.vehicle_of(v).is_none())
         .collect();
     while let Some(v) = stack.pop() {
-        position_riders_of(ents, v);
+        position_riders_of(data, ents, v);
         stack.extend(ents.passengers_of(v).iter().rev().copied());
     }
 }
@@ -852,8 +890,13 @@ pub struct TickWalk {
 
 impl TickWalk {
     /// The next thing to do, `None` when the walk is through.
-    pub fn next(&mut self, ents: &mut Entities, cursor: &mut TickCursor) -> Option<Walk> {
-        let walk = self.step(ents, cursor);
+    pub fn next(
+        &mut self,
+        game_data: Option<&soulshale_gamedata::GameData>,
+        ents: &mut Entities,
+        cursor: &mut TickCursor,
+    ) -> Option<Walk> {
+        let walk = self.step(game_data, ents, cursor);
         if walk.is_some() {
             self.in_unit = true;
             return walk;
@@ -873,7 +916,12 @@ impl TickWalk {
 
     /// The next tick or `stopRiding` of the walk; `None` at the end of a unit (and of the
     /// walk).
-    fn step(&mut self, ents: &mut Entities, cursor: &mut TickCursor) -> Option<Walk> {
+    fn step(
+        &mut self,
+        data: Option<&soulshale_gamedata::GameData>,
+        ents: &mut Entities,
+        cursor: &mut TickCursor,
+    ) -> Option<Walk> {
         loop {
             let step = match self.stack.pop() {
                 Some(s) => s,
@@ -942,7 +990,7 @@ impl TickWalk {
                 }
                 Step::Position { id, before } => {
                     if let Some(v) = ents.vehicle_of(id) {
-                        position_rider(ents, v, id);
+                        position_rider(data, ents, v, id);
                         if ents.player(id).is_some() {
                             riding_statistics(ents, id, v, before);
                         }
@@ -1106,7 +1154,7 @@ pub fn boost(
         return true;
     }
     let owner = crate::gameplay_events::ItemOwner::of(ents, env.hooks, env.hook_world, player);
-    let n = crate::durability::change_by(stack, cost, false, env.random, owner);
+    let n = crate::durability::change_by(env.data, stack, cost, false, env.random, owner);
     if n == 0 {
         return true;
     }

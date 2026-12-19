@@ -40,11 +40,8 @@ fn structures(
     out: &mut dyn FnMut(&StructureRef),
 ) -> Result<()> {
     loaded_chunk(level, x, z)?;
-    let found = soulshale_game::mob::structures::chunk_structures(
-        level,
-        soulshale_base::ChunkPos::new(x, z),
-    )
-    .unwrap_or_default();
+    let found = soulshale_game::mob::chunk_structures(level, soulshale_base::ChunkPos::new(x, z))
+        .unwrap_or_default();
     let pos = |p: soulshale_base::BlockPos| AbiPos {
         x: p.x,
         y: p.y,
@@ -97,7 +94,7 @@ pub fn report_saved(world: &mut dyn crate::PluginPorts, global: &dyn crate::Plug
     }
     let packed: Vec<i64> = saved
         .into_iter()
-        .map(soulshale_game::level::forced::pack)
+        .map(soulshale_base::ChunkPos::as_long)
         .collect();
     let plugins = global.plugin().plugins.clone();
     plugins.chunks_saved(&mut PluginWorld(world, global), &packed);
@@ -134,7 +131,7 @@ macro_rules! chunks_read {
 
             fn force_loaded(&self, _world: WorldHandle, out: &mut dyn FnMut(&i64)) -> Result<()> {
                 for pos in self.level()?.forced.sorted() {
-                    out(&soulshale_game::level::forced::pack(pos));
+                    out(&pos.as_long());
                 }
                 Ok(())
             }
@@ -156,7 +153,7 @@ macro_rules! chunks_read {
             fn loaded(&self, _world: WorldHandle, out: &mut dyn FnMut(&i64)) -> Result<()> {
                 self.level()?
                     .chunks
-                    .for_each_full(&mut |pos| out(&soulshale_game::level::forced::pack(pos)));
+                    .for_each_full(&mut |pos| out(&pos.as_long()));
                 Ok(())
             }
         }
@@ -169,10 +166,14 @@ chunks_read!(LevelView<'_>);
 impl ChunksWrite for PluginWorld<'_> {
     fn load(&mut self, _world: WorldHandle, x: i32, z: i32) -> Result<()> {
         valid_chunk(x, z)?;
-        self.0
-            .level_mut()
-            .load_chunk(soulshale_base::ChunkPos::new(x, z));
-        Ok(())
+        let pos = soulshale_base::ChunkPos::new(x, z);
+        let level = self.0.level_mut();
+        level.load_chunk(pos);
+        if level.chunks.is_full(pos) {
+            Ok(())
+        } else {
+            Err(Error::new(status::NOT_LOADED, "chunk load failed"))
+        }
     }
 
     fn set_force_loaded(

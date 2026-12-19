@@ -13,12 +13,13 @@
 
 use soulshale_platform::time::Instant;
 
+use crate::syntax::{LocateOp, PlaceOp};
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_command::error::CommandError;
 use soulshale_command::{Arg as ErrArg, Args, GameValue, ResourceOrTag};
-use soulshale_game::commands::{LocateOp, PlaceOp};
+use soulshale_data::registry::HolderSetRef;
 use soulshale_game::hooks::HookWorld;
-use soulshale_game::level::locate::{
+use soulshale_game::level::{
     MAX_STRUCTURE_SEARCH_RADIUS, Search, claim_structure_at, search_with_event,
 };
 use soulshale_protocol::text::{Arg, ClickEvent, Color, Component, HoverEvent, NamedColor};
@@ -410,7 +411,7 @@ fn place_in(
     source: &CommandSource,
     env: &mut Env<'_>,
 ) -> Result<i32, CommandError> {
-    use soulshale_game::level::place::PlaceArea;
+    use soulshale_game::level::PlaceArea;
     use soulshale_worldgen::place as wgp;
     this_world(source, env)?;
     let pos_arg = match op {
@@ -570,11 +571,11 @@ pub fn plugin_locate_biome(
     let biome_tags = tags.get("minecraft:worldgen/biome");
     let accepted = |id: u16| {
         let name = &terrain.biomes().get(id).name;
-        biomes.iter().any(|b| match b.strip_prefix('#') {
-            Some(tag) => biome_tags
-                .and_then(|t| t.get(tag))
+        biomes.iter().any(|b| match HolderSetRef::parse(b) {
+            HolderSetRef::Tag(tag) => biome_tags
+                .and_then(|t| t.get(&*tag))
                 .is_some_and(|members| members.iter().any(|m| m == name)),
-            None => b == name,
+            HolderSetRef::Id(id) => *name == *id,
         })
     };
     let search = (
@@ -595,7 +596,7 @@ pub fn plugin_locate_biome(
 /// The structure search and biome tags of exploration maps
 /// ([`soulshale_game::map::Explorer`]), with the registry tags of the loaded data packs.
 /// Starts are found from the terrain generator; the references maps add are kept in the
-/// world's [`StructureReferences`](soulshale_game::level::structure_refs::StructureReferences).
+/// world's [`StructureReferences`](soulshale_game::level::StructureReferences).
 #[derive(Debug)]
 pub struct MapExplorer {
     pub tags: std::sync::Arc<crate::systems::RegistryTags>,
@@ -619,15 +620,15 @@ pub fn plugin_locate(
     let registry = terrain.structures();
     let mut wanted: Vec<StructureId> = Vec::new();
     for entry in structure.split_ascii_whitespace() {
-        match entry.strip_prefix('#') {
-            Some(tag) => wanted.extend(
+        match HolderSetRef::parse(entry) {
+            HolderSetRef::Tag(tag) => wanted.extend(
                 tags.get("minecraft:worldgen/structure")
-                    .and_then(|t| t.get(tag))
+                    .and_then(|t| t.get(&*tag))
                     .into_iter()
                     .flatten()
                     .filter_map(|n| registry.structure_id(n)),
             ),
-            None => wanted.extend(registry.structure_id(entry)),
+            HolderSetRef::Id(id) => wanted.extend(registry.structure_id(&id)),
         }
     }
     if wanted.is_empty() {
@@ -666,14 +667,14 @@ impl soulshale_game::map::Explorer for MapExplorer {
         let tags = self.tags.get("minecraft:worldgen/structure");
         let mut wanted: Vec<StructureId> = Vec::new();
         for entry in destination {
-            match entry.strip_prefix('#') {
-                Some(tag) => wanted.extend(
-                    tags.and_then(|t| t.get(tag))
+            match HolderSetRef::parse(entry) {
+                HolderSetRef::Tag(tag) => wanted.extend(
+                    tags.and_then(|t| t.get(&*tag))
                         .into_iter()
                         .flatten()
                         .filter_map(|n| terrain.structures().structure_id(n)),
                 ),
-                None => wanted.extend(terrain.structures().structure_id(entry)),
+                HolderSetRef::Id(id) => wanted.extend(terrain.structures().structure_id(&id)),
             }
         }
         wanted
@@ -728,7 +729,7 @@ fn place_template(
     pos: BlockPos,
     strict: bool,
 ) -> Result<i32, CommandError> {
-    use soulshale_game::level::place::PlaceArea;
+    use soulshale_game::level::PlaceArea;
     use soulshale_worldgen::template::{
         Mirror, Rotation, StructurePlaceSettings, StructureProcessor,
     };

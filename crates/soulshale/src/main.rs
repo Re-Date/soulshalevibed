@@ -10,7 +10,6 @@ mod license;
 mod logfile;
 mod logger;
 mod runtime;
-mod settings;
 #[cfg(unix)]
 mod sleep;
 mod terminal;
@@ -45,10 +44,6 @@ Commands:
                    Minecraft version in this version (otherwise chunks are upgraded
                    when they are saved)
   version          Print the version
-  settings get     Print the server settings as one JSON object
-  settings set <json>
-                   Write the keys of a JSON object to server.properties and soulshale.toml
-                   (with --dir <path> the server folder, default: current folder)
   license          Print the licence (LICENSE) and notices (NOTICE); with --third-party
                    the licences of the third-party software in the program
 
@@ -106,7 +101,6 @@ fn main() -> ExitCode {
         Some("export") => export(args),
         Some("upgrade-world") => upgrade_world(args),
         Some("backup") => backup(args),
-        Some("settings") => settings::command(args),
         // For the server it updates to: whether this program can take its players over.
         Some("handover-format") => {
             println!("{}", soulshale_net::handover::FORMAT);
@@ -337,11 +331,7 @@ fn run(
                         builder.inherit(inherited);
                     }
                 }
-                builder.memory_release(alloc::release_memory);
-                #[cfg(any(alloc = "jemalloc", alloc = "mimalloc"))]
-                builder.thread_memory_release(alloc::release_thread_memory);
-                #[cfg(alloc = "jemalloc")]
-                builder.allocator_memory(alloc::memory);
+                alloc::install(&mut builder);
                 if let Some(package) = handed.take() {
                     builder.adopt(package);
                 }

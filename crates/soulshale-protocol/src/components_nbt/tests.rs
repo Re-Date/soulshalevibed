@@ -26,8 +26,13 @@ impl Registries for TestNames {
 }
 
 impl RegistryNames for TestNames {
-    fn entry_name(&self, registry: &str, id: usize) -> Option<&str> {
-        self.entries.borrow().get(registry)?.get(id).copied()
+    fn entry_name(&self, registry: &str, id: usize) -> Option<std::borrow::Cow<'_, str>> {
+        self.entries
+            .borrow()
+            .get(registry)?
+            .get(id)
+            .copied()
+            .map(Into::into)
     }
 
     fn entry_id(&self, registry: &str, name: &str) -> Option<usize> {
@@ -503,18 +508,6 @@ fn bad_nbt_is_rejected() {
         let t = type_by_name(&format!("minecraft:{name}")).unwrap();
         let tag = soulshale_nbt::snbt::parse(snbt).unwrap();
         assert!(from_nbt(t, &tag, &names).is_err(), "{name}: {snbt}");
-    }
-}
-
-#[test]
-fn block_positions_pack_like_vanilla() {
-    for (x, y, z) in [
-        (0, 0, 0),
-        (-1, -64, -1),
-        (30_000_000, 319, -30_000_000),
-        (5, -2048, 7),
-    ] {
-        assert_eq!(unpack_pos(pack_pos(x, y, z)), [x, y, z]);
     }
 }
 

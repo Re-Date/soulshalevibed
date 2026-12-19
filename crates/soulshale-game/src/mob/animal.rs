@@ -9,6 +9,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{ExperienceOrbActions, Game, MinecartActions, PlayerActions, RidingActions};
+
 use crate::hooks::codes::spawn_reason;
 use soulshale_base::{Vec3, random::RandomSource};
 use soulshale_config::GameMode;
@@ -19,12 +21,12 @@ use soulshale_world::entity::{EntityId, Rotation};
 
 use super::fam::classic;
 use super::{Kind, MobContext, MobData, combat};
-use crate::entities::Entities;
 use crate::inventory::OFFHAND;
 use crate::item::{self, ItemStack};
-use crate::level::Level;
-use crate::survival::player::Env;
-use crate::survival::rules::Rule;
+use crate::rules::Rule;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 use crate::survival::{Effect, play_sound};
 mod held_wear;
 pub use held_wear::hurt_held;
@@ -34,15 +36,7 @@ use dye::dye_sheep;
 mod spawn_egg;
 pub use spawn_egg::*;
 
-/// `InteractionResult`, as far as the server acts on it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Interaction {
-    Pass,
-    /// Handled; the player swings its arm.
-    Success,
-    /// Handled without a swing.
-    Consume,
-}
+pub use crate::state::mob::animal::Interaction;
 
 impl Interaction {
     /// `consumesAction`.
@@ -52,24 +46,22 @@ impl Interaction {
 }
 
 /// The breeding food item tag of an animal kind (`isFood`).
-pub fn food_tag(kind: Kind) -> Option<&'static str> {
+pub fn food_tag(kind: Kind) -> Option<soulshale_data::tags::ItemTag> {
     Some(match kind {
-        Kind::Cow => "minecraft:cow_food",
-        Kind::Pig => "minecraft:pig_food",
-        Kind::Sheep => "minecraft:sheep_food",
-        Kind::Chicken => "minecraft:chicken_food",
+        Kind::Cow => soulshale_data::tags::item::COW_FOOD,
+        Kind::Pig => soulshale_data::tags::item::PIG_FOOD,
+        Kind::Sheep => soulshale_data::tags::item::SHEEP_FOOD,
+        Kind::Chicken => soulshale_data::tags::item::CHICKEN_FOOD,
         _ => return None,
     })
 }
 
 /// `Animal.isFood(item)`.
-pub fn is_food(kind: Kind, item: u16) -> bool {
+pub fn is_food(data: Option<&soulshale_gamedata::GameData>, kind: Kind, item: u16) -> bool {
     if kind.family() != super::Family::Classic {
-        return super::fam::is_food(kind, item);
+        return super::fam::is_food(data, kind, item);
     }
-    food_tag(kind).is_some_and(|tag| {
-        crate::player::play::game_data().is_some_and(|d| d.item_in_tag(item, tag))
-    })
+    food_tag(kind).is_some_and(|tag| data.is_some_and(|d| d.tags.item(item, tag)))
 }
 
 /// `isPanicking`: a panic goal runs.
@@ -180,7 +172,7 @@ pub fn sound_at(
     let Some(pos) = ents.store.get(id).map(|e| e.pos()) else {
         return;
     };
-    let seed = crate::survival::sound_seed();
+    let seed = crate::output::sound_seed(env.seeds);
     play_sound(env.out, None, pos, sound, source, 1.0, pitch, seed);
 }
 
@@ -202,7 +194,7 @@ pub fn breed(
     let Some(pos) = ents.store.get(parent).map(|e| e.pos()) else {
         return;
     };
-    let seed = crate::mob::new_entity_seed();
+    let seed = crate::seeds::new_entity_seed(env.seeds);
     let child_kind = match (ents.mob(parent), ents.mob(partner)) {
         (Some(a), Some(b)) if kind.family() != super::Family::Classic => {
             super::fam::offspring_kind(a, b)
@@ -228,18 +220,18 @@ pub fn breed(
     {
         if horse_like {
             let mut random = a.random.clone();
-            super::fam::breed_offspring(a, b, &mut child, &mut random);
+            super::fam::breed_offspring(env.data, a, b, &mut child, &mut random);
             if let Some(m) = ents.mob_mut(parent) {
                 m.random = random;
             }
         } else {
             let mut random = soulshale_base::random::LegacyRandom::new(env.random.next_long());
-            super::fam::breed_offspring(a, b, &mut child, &mut random);
+            super::fam::breed_offspring(env.data, a, b, &mut child, &mut random);
         }
     }
-    child.age = -24000;
+    child.age = crate::mob::age_lock::baby_start_age(child.kind);
     child.baby = true;
-    let uuid = crate::mob::new_uuid();
+    let uuid = crate::seeds::new_uuid(env.seeds);
     // The breed event (`crate::hooks::EventKind::EntityBreed`): the experience is drawn from
     // the parent's random first, which nothing else draws from in between.
     let mut experience = None;
@@ -284,7 +276,7 @@ pub fn breed(
         .find_map(|id| ents.mob(id).and_then(|m| m.love_cause))
         .unwrap_or(0);
     let child_uuid = uuid;
-    award_breeding(ents, parent, partner, Some(child));
+    award_breeding(env.data, ents, parent, partner, Some(child));
     for id in [parent, partner] {
         if let Some(m) = ents.mob_mut(id) {
             m.age = 6000;
@@ -303,13 +295,14 @@ pub fn breed(
         None => 0,
     };
     if xp > 0 {
-        let cause = crate::paper_more::orb_cause(
+        let cause = crate::output::orb_cause(
             crate::hooks::codes::xp_orb_reason::BREED,
             child_uuid,
             breeder,
         );
         ents.with_orb_cause(cause, |ents| {
-            crate::experience_orb::spawn(
+            Game::experience_orb_spawn(
+                env.seeds,
                 ents,
                 Some(level),
                 level.network_ids(),
@@ -357,6 +350,7 @@ pub fn player_by_uuid(ents: &Entities, uuid: Option<u128>) -> Option<EntityId> {
 /// the love cause of `parent`, else of `partner`, gets `animals_bred` and `bred_animals`.
 /// Called before the love is reset.
 pub fn award_breeding(
+    data: Option<&soulshale_gamedata::GameData>,
     ents: &mut Entities,
     parent: EntityId,
     partner: EntityId,
@@ -378,8 +372,11 @@ pub fn award_breeding(
     if !view::listens(ents, player, TriggerKind::BRED_ANIMALS) {
         return;
     }
-    if let (Some(a), Some(b)) = (view::snapshot(ents, parent), view::snapshot(ents, partner)) {
-        let c = child.and_then(|c| view::snapshot(ents, c));
+    if let (Some(a), Some(b)) = (
+        view::snapshot(data, ents, parent),
+        view::snapshot(data, ents, partner),
+    ) {
+        let c = child.and_then(|c| view::snapshot(data, ents, c));
         if let Some(p) = ents.player_mut(player) {
             p.advancements.trigger(Event::BredAnimals(a, b, c));
         }
@@ -390,7 +387,7 @@ pub fn award_breeding(
 pub fn filled_bucket(ents: &mut Entities, player: EntityId, bucket: &ItemStack) {
     if let Some(p) = ents.player_mut(player) {
         p.advancements.trigger_item(
-            crate::advancements::trigger::TriggerKind::FILLED_BUCKET,
+            crate::state::advancements::trigger::TriggerKind::FILLED_BUCKET,
             bucket,
         );
     }
@@ -409,13 +406,19 @@ pub fn entity_by_uuid(ents: &Entities, uuid: u128) -> Option<EntityId> {
 /// `thrown_item_picked_up_by_entity` for a throwing player and, when a player picks it up,
 /// `thrown_item_picked_up_by_player` (`ServerPlayer.onItemPickup`). `stack` is the item
 /// entity's stack after the pickup (`getItem()`).
-pub fn item_picked_up(ents: &mut Entities, picker: EntityId, thrower: u128, stack: &ItemStack) {
+pub fn item_picked_up(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    picker: EntityId,
+    thrower: u128,
+    stack: &ItemStack,
+) {
     use crate::advancements::trigger::{Event, TriggerKind};
     use crate::advancements::view;
     let by_entity = TriggerKind::THROWN_ITEM_PICKED_UP_BY_ENTITY;
     if let Some(owner) = ents.players_by_uuid.get(&thrower).copied() {
         view::fire(ents, owner, by_entity, |ents| {
-            Event::EntityItem(by_entity, view::snapshot(ents, picker), stack.clone())
+            Event::EntityItem(by_entity, view::snapshot(data, ents, picker), stack.clone())
         });
     }
     let by_player = TriggerKind::THROWN_ITEM_PICKED_UP_BY_PLAYER;
@@ -424,13 +427,18 @@ pub fn item_picked_up(ents: &mut Entities, picker: EntityId, thrower: u128, stac
         && let Some(owner) = entity_by_uuid(ents, thrower)
     {
         view::fire(ents, picker, by_player, |ents| {
-            Event::EntityItem(by_player, view::snapshot(ents, owner), stack.clone())
+            Event::EntityItem(by_player, view::snapshot(data, ents, owner), stack.clone())
         });
     }
 }
 
 /// `SUMMONED_ENTITY.trigger(player, entity)` for each of `players`.
-pub fn award_summoned(ents: &mut Entities, players: &[EntityId], entity: EntityId) {
+pub fn award_summoned(
+    data: Option<&soulshale_gamedata::GameData>,
+    ents: &mut Entities,
+    players: &[EntityId],
+    entity: EntityId,
+) {
     use crate::advancements::trigger::{Event, TriggerKind};
     use crate::advancements::view;
     let kind = TriggerKind::SUMMONED_ENTITY;
@@ -442,7 +450,7 @@ pub fn award_summoned(ents: &mut Entities, players: &[EntityId], entity: EntityI
     if listening.is_empty() {
         return;
     }
-    let Some(e) = view::snapshot(ents, entity) else {
+    let Some(e) = view::snapshot(data, ents, entity) else {
         return;
     };
     for p in listening {
@@ -571,7 +579,7 @@ fn fill_held_with(
         *s = filled;
     } else if !p.inventory.add(None, &mut filled, false) {
         // `drop(filled, false)`: it falls in front of the player.
-        let (uuid, y_rot, _, item_random) = crate::mob::new_item_entity();
+        let (uuid, y_rot, _, item_random) = crate::seeds::new_item_entity(env.seeds);
         env.out.push(Effect::DropItem {
             dropper: None,
             random: item_random,
@@ -604,7 +612,7 @@ pub fn interact_on(
     {
         // A spectator opens a container vehicle's menu (`entity instanceof MenuProvider`).
         if ents.player(player).is_some() {
-            crate::minecart::open_container(ents, env, cx, player, target);
+            Game::open_container(ents, env, cx, player, target);
         }
         return Interaction::Pass;
     }
@@ -617,19 +625,16 @@ pub fn interact_on(
         let out_of_control = ents
             .boat(target)
             .is_some_and(|b| b.out_of_control_ticks >= 60.0);
-        if !sneaking
-            && !out_of_control
-            && crate::riding::start_riding(ents, env, player, target, false)
-        {
+        if !sneaking && !out_of_control && Game::start_riding(ents, env, player, target, false) {
             return Interaction::Success;
         }
         // `AbstractChestBoat.interact`: sneaking, or a boat that takes nobody more (full, or
         // with its eyes in water), opens the chest.
         if ents.boat(target).is_some_and(|b| b.kind.chest) {
-            if crate::riding::can_add_passenger(ents, target) && !sneaking {
+            if Game::can_add_passenger(ents, target) && !sneaking {
                 return Interaction::Pass;
             }
-            crate::minecart::open_container(ents, env, cx, player, target);
+            Game::open_container(ents, env, cx, player, target);
             // `PiglinAi.angerNearbyPiglins(player, true)`.
             super::fam::brainy::piglin::anger_nearby_piglins(level, ents, env, cx, player, true);
             return Interaction::Success;
@@ -637,9 +642,9 @@ pub fn interact_on(
         return Interaction::Pass;
     }
     if let Some(kind) = ents.minecart(target).map(|m| m.kind) {
-        let r = crate::minecart::interact(ents, env, cx, player, target, hand, sneaking);
+        let r = Game::minecart_interact(ents, env, cx, player, target, hand, sneaking);
         // `MinecartChest.interact`: `PiglinAi.angerNearbyPiglins(player, true)`.
-        if kind == crate::minecart::MinecartKind::Chest && r.consumes() {
+        if kind == crate::state::minecart::MinecartKind::Chest && r.consumes() {
             super::fam::brainy::piglin::anger_nearby_piglins(level, ents, env, cx, player, true);
         }
         return r;
@@ -679,7 +684,7 @@ pub fn entity_game_event(
     source: Option<EntityId>,
 ) {
     if let Some(pos) = ents.store.get(entity).map(|e| e.pos()) {
-        crate::survival::game_event(env.out, event, pos, source);
+        crate::output::game_event(env.out, event, pos, source);
     }
 }
 
@@ -709,7 +714,7 @@ fn mob_interact(
     }
     // `checkAndHandleImportantInteractions`.
     let interacted = |ents: &Entities, env: &mut Env<'_>| {
-        let event = crate::level::game_event::events().entity_interact;
+        let event = crate::game_events::events().entity_interact;
         entity_game_event(ents, env, target, event, Some(player));
     };
     if name == "minecraft:name_tag" {
@@ -771,7 +776,13 @@ fn own_interact(
         return super::fam::interact(&mut ix, kind);
     }
     match kind {
-        Kind::Creeper if super::fam::companion::in_tag(stack, "minecraft:creeper_igniters") => {
+        Kind::Creeper
+            if super::fam::companion::in_tag(
+                env.data,
+                stack,
+                soulshale_data::tags::item::CREEPER_IGNITERS,
+            ) =>
+        {
             // `Creeper.mobInteract`: the igniter's sound (not for the player), then `ignite`.
             let sound = if name == "minecraft:fire_charge" {
                 "minecraft:item.firecharge.use"
@@ -784,7 +795,7 @@ fn own_interact(
             let pitch = ents
                 .mob_mut(target)
                 .map_or(1.0, |m| m.random.next_float() * 0.4 + 0.8);
-            let seed = crate::survival::sound_seed();
+            let seed = crate::output::sound_seed(env.seeds);
             play_sound(
                 env.out,
                 Some(player),
@@ -803,12 +814,14 @@ fn own_interact(
                 |a| a.flags(1),
             )
             .is_none_or(|f| !f.cancelled && f.flags & 1 != 0);
+            let igniter = ents.store.get(player).map_or(0, |e| e.uuid());
             if ignite
                 && let Some(c) = ents
                     .mob_mut(target)
                     .and_then(super::fam::classic::try_creeper_mut)
             {
                 c.ignited = true;
+                c.set_igniter(igniter);
             }
             if item::is_damageable(stack) {
                 hurt_held(ents, env, player, hand, 1);
@@ -824,7 +837,7 @@ fn own_interact(
             // `AbstractCow.mobInteract`: the milk sound is the player's own (`player.playSound`:
             // its client plays it, the others hear it).
             if let Some(pos) = ents.store.get(player).map(|e| e.pos()) {
-                let seed = crate::survival::sound_seed();
+                let seed = crate::output::sound_seed(env.seeds);
                 play_sound(
                     env.out,
                     Some(player),
@@ -856,7 +869,7 @@ fn own_interact(
                 )
             {
                 shear_sheep(level, ents, env, target, SoundSource::Players, stack);
-                let event = crate::level::game_event::events().shear;
+                let event = crate::game_events::events().shear;
                 entity_game_event(ents, env, target, event, Some(player));
                 hurt_held(ents, env, player, hand, 1);
                 return Interaction::Success;
@@ -864,13 +877,13 @@ fn own_interact(
             return Interaction::Consume;
         }
         Kind::Pig => {
-            let food = is_food(kind, stack.item);
+            let food = is_food(env.data, kind, stack.item);
             let ridden = !ents.passengers_of(target).is_empty();
             let saddled = ents
                 .mob(target)
                 .is_some_and(crate::mob::equipment::is_saddled);
             if !food && saddled && !ridden && !sneaking {
-                crate::riding::start_riding(ents, env, player, target, false);
+                Game::start_riding(ents, env, player, target, false);
                 return Interaction::Success;
             }
             let r = animal_interact(ents, env, player, target, hand, stack);
@@ -908,11 +921,6 @@ pub fn hurt_held_pub(ix: &mut super::fam::Interact<'_, '_>, amount: i32) {
     hurt_held(ix.ents, ix.env, ix.player, ix.hand, amount);
 }
 
-/// Whether the interacting player keeps its items (creative).
-pub fn infinite_pub(ents: &Entities, player: EntityId) -> bool {
-    infinite(ents, player)
-}
-
 /// `Animal.usePlayerItem`; `Axolotl.usePlayerItem` turns a bucket of tropical fish into a
 /// water bucket.
 fn use_player_item(
@@ -947,7 +955,7 @@ fn use_item_with_remainder(ents: &mut Entities, env: &mut Env<'_>, player: Entit
     if let Some(p) = ents.player_mut(player)
         && let Some(s) = p.inventory.get_mut(i)
     {
-        let remainder = crate::consumable::use_remainder(s);
+        let remainder = soulshale_item::consumable::use_remainder(s);
         let before = s.count;
         s.shrink(1);
         if let Some(rest) = remainder.filter(|_| s.count < before) {
@@ -964,7 +972,7 @@ fn use_item_with_remainder(ents: &mut Entities, env: &mut Env<'_>, player: Entit
         }
     }
     if let Some(rest) = extra.filter(|r| !r.is_empty()) {
-        crate::player::items::drop_from_player(ents, env, player, rest, false);
+        Game::drop_from_player(ents, env, player, rest, false);
     }
 }
 
@@ -984,7 +992,7 @@ pub fn animal_interact(
     let Some(m) = ents.mob(target) else {
         return Interaction::Pass;
     };
-    if !is_food(m.kind, stack.item) {
+    if !is_food(env.data, m.kind, stack.item) {
         // `AgeableMob.mobInteract`: the golden dandelion.
         return super::age_lock::interact(ents, env, player, target, hand, stack)
             .unwrap_or(Interaction::Pass);
@@ -1058,12 +1066,13 @@ pub fn age_up(m: &mut MobData, seconds: i32, forced: bool) {
     }
 }
 
-/// `playEatingSound`: sheep, pigs and frogs have one.
+/// `playEatingSound`: pigs and frogs have one.
 pub fn eating_sound(ents: &mut Entities, env: &mut Env<'_>, target: EntityId) {
     let sound = match ents.mob(target) {
         // `Frog.playEatingSound`: follows the frog, no voice pitch.
         Some(m) if m.kind == Kind::Frog => {
             crate::survival::play_entity_sound(
+                env.seeds,
                 env.out,
                 ents,
                 None,
@@ -1075,8 +1084,7 @@ pub fn eating_sound(ents: &mut Entities, env: &mut Env<'_>, target: EntityId) {
             );
             return;
         }
-        Some(m) if m.kind == Kind::Sheep => "minecraft:entity.sheep.eat",
-        Some(m) if m.kind == Kind::Pig => super::kinds::pig_eat_sound(m),
+        Some(m) if m.kind == Kind::Pig => super::kinds::pig_eat_sound(env.data, m),
         _ => return,
     };
     combat::mob_sound(ents, env, target, sound);
@@ -1093,6 +1101,7 @@ pub(crate) fn shear_sheep(
     tool: &ItemStack,
 ) {
     crate::survival::play_entity_sound(
+        env.seeds,
         env.out,
         ents,
         None,
@@ -1118,7 +1127,7 @@ pub(crate) fn shear_sheep(
                 return;
             };
             // `spawnAtLocation(stack, 1.0F)`: an item one block up with the default motion.
-            let (uuid, y_rot, velocity, item_random) = crate::mob::new_item_entity();
+            let (uuid, y_rot, velocity, item_random) = crate::seeds::new_item_entity(env.seeds);
             let r = &mut m.random;
             let extra = Vec3::new(
                 f64::from((r.next_float() - r.next_float()) * 0.1),
@@ -1229,7 +1238,7 @@ fn item_interact(
         r = dye_sheep(ents, env, player, target, hand, stack);
     }
     if r.consumes() {
-        let event = crate::level::game_event::events().entity_interact;
+        let event = crate::game_events::events().entity_interact;
         entity_game_event(ents, env, target, event, Some(player));
     }
     r
@@ -1279,7 +1288,7 @@ fn equip_on_target(
         && can_use_slot(m, slot)
         && m.equipment.get(slot).is_empty()
         && m.is_alive()
-        && equippable.can_be_equipped_by(kind.type_id().0);
+        && equippable.can_be_equipped_by(env.data, kind.type_id().0);
     if !fits {
         return Interaction::Pass;
     }

@@ -24,8 +24,8 @@ mod spawn_table;
 use crate::server::StartError;
 use debug_generator::DebugGenerator;
 pub(crate) use executor::ComputeExecutor;
-use soulshale_command_exec::nbt_json::json_to_nbt;
 pub(crate) use soulshale_command_exec::nbt_json::nbt_to_json;
+use soulshale_nbt::json::to_nbt as json_to_nbt;
 pub use spawn_table::spawn_table;
 
 /// Installs the per-state block facts the chunk format needs (once per process). Without data
@@ -216,8 +216,7 @@ impl WorldGen {
         let seed = crate::world_format::new_world_seed(level_dir, &properties.level_seed);
         let preset = match properties.level_type.trim().to_lowercase().as_str() {
             "" | "default" | "minecraft:default" => "minecraft:normal".to_owned(),
-            name if name.contains(':') => name.to_owned(),
-            name => format!("minecraft:{name}"),
+            name => soulshale_data::registry::qualify(name).into_owned(),
         };
         let dimensions = packs
             .and_then(|p| p.registry("minecraft:worldgen/world_preset"))
@@ -358,15 +357,12 @@ impl WorldGen {
                 stems.push(Stem::from_json(key, &nbt_to_json(stem)));
             }
         }
-        // Vanilla reads a missing or non-byte value as `true`.
-        let generate_structures = !matches!(
-            data.get("generate_structures"),
-            Some(soulshale_nbt::Tag::Byte(0))
-        );
+        // Vanilla reads a missing or non-numeric value as `true`.
+        let generate_structures = data.get_bool_or("generate_structures", true);
         Self {
             seed,
             generate_structures,
-            bonus_chest: matches!(data.get("bonus_chest"), Some(soulshale_nbt::Tag::Byte(b)) if *b != 0),
+            bonus_chest: data.get_bool_or("bonus_chest", false),
             stems,
         }
     }
@@ -522,8 +518,8 @@ impl ChunkGeneratorProvider for BuiltInGenerators {
         };
         let (min_y, has_sky_light) = (world.min_y, world.has_sky_light);
         let height = i32::try_from(world.height).map_err(|e| e.to_string())?;
-        // Built by the first use (the world's `prepare` job on a worker while the server starts,
-        // #325) and again after an empty server released it (`performance.memory`).
+        // Validate the packs while opening the world can still fail. After a memory release
+        // the generator rebuilds from the same registries.
         let terrain = {
             let (packs, biome_source) = (Arc::clone(packs), biome_source.clone());
             let (seed, dimension) = (world_gen.seed_of(&world.dimension), world.dimension.clone());
@@ -532,7 +528,7 @@ impl ChunkGeneratorProvider for BuiltInGenerators {
             let dense_chunks = self.dense_chunks;
             let cache_shift = self.worldgen_cache_shift;
             let java_math = self.java_math.clone();
-            soulshale_worldgen::SharedTerrain::deferred(move || {
+            soulshale_worldgen::SharedTerrain::rebuildable(move || {
                 let started = soulshale_platform::time::now();
                 let spec = DimensionSpec {
                     noise_settings: noise_settings.as_str().unwrap_or_default(),
@@ -578,6 +574,7 @@ impl ChunkGeneratorProvider for BuiltInGenerators {
                 }
                 terrain
             })
+            .map_err(|e| format!("cannot load world generation data: {e}"))?
         };
         let key = soulshale_worldgen::memo_key(
             packs,
@@ -761,7 +758,7 @@ pub(crate) fn level_settings(
         .and_then(|entry| serde_json::from_str::<serde_json::Value>(entry.json.get()).ok())
         .and_then(|json| Some(json.get("infiniburn")?.as_str()?.to_owned()))
         .map_or_else(Default::default, |tag| {
-            soulshale_game::block::fire::Infiniburn::from_tag(&tag)
+            soulshale_game::block::Infiniburn::from_tag(&tag)
         });
     let attribute_value = |name: &str| {
         packs
@@ -770,19 +767,19 @@ pub(crate) fn level_settings(
             .and_then(|entry| serde_json::from_str::<serde_json::Value>(entry.json.get()).ok())
             .and_then(|json| json.get("attributes")?.get(name).cloned())
     };
-    let bed_rule = |name: &str, default: soulshale_game::block::bed::BedRule| {
+    let bed_rule = |name: &str, default: soulshale_game::block::BedRule| {
         attribute_value(name)
-            .and_then(|v| soulshale_game::block::bed::BedRule::from_json(&v))
+            .and_then(|v| soulshale_game::block::BedRule::from_json(&v))
             .unwrap_or(default)
     };
     let mut settings = soulshale_game::level::LevelSettings {
         bed_rule: bed_rule(
             "minecraft:gameplay/bed_rule",
-            soulshale_game::block::bed::BedRule::can_sleep_when_dark(),
+            soulshale_game::block::BedRule::can_sleep_when_dark(),
         ),
         straw_bed_rule: bed_rule(
             "minecraft:gameplay/straw_bed_rule",
-            soulshale_game::block::bed::BedRule::destroy_on_leave(),
+            soulshale_game::block::BedRule::destroy_on_leave(),
         ),
         respawn_anchor_works: attribute("minecraft:gameplay/respawn_anchor_works"),
         dimension: info.dimension.clone(),
@@ -881,11 +878,11 @@ pub(crate) fn climate(
     biomes: Option<&Arc<soulshale_worldgen::biome::BiomeRegistry>>,
     world_gen: &WorldGen,
     dimension: &str,
-) -> Option<soulshale_game::block::weather::Climate> {
+) -> Option<soulshale_game::block::Climate> {
     let packs = packs?;
     let biomes = Arc::clone(biomes?);
     let sea_level = world_gen.sea_level_of(Some(packs), dimension);
-    Some(soulshale_game::block::weather::Climate {
+    Some(soulshale_game::block::Climate {
         biomes,
         manager: soulshale_worldgen::biome::BiomeManager::for_world_seed(
             world_gen.seed_of(dimension),
@@ -899,8 +896,8 @@ pub(crate) fn tree_features(
     packs: Option<&LoadedPacks>,
     biomes: Option<&soulshale_worldgen::biome::BiomeRegistry>,
     seed: i64,
-) -> Option<Arc<soulshale_game::block::tree::TreeFeatures>> {
-    match soulshale_game::block::tree::TreeFeatures::load(packs?, biomes?, seed, -64, 384, 63) {
+) -> Option<Arc<soulshale_game::block::TreeFeatures>> {
+    match soulshale_game::block::TreeFeatures::load(packs?, biomes?, seed, -64, 384, 63) {
         Ok(trees) => Some(Arc::new(trees)),
         Err(e) => {
             log::warn!("tree features: {e}");

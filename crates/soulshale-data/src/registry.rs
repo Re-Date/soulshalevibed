@@ -19,25 +19,9 @@ pub struct Registry {
     pub sorted: &'static [u16],
 }
 
-/// The namespace and path of `name` as `Identifier.parse` splits it: the namespace defaults
-/// to `minecraft` when there is no `:` or nothing before it.
-pub fn split_identifier(name: &str) -> (&str, &str) {
-    match name.split_once(':') {
-        Some((namespace, path)) if !namespace.is_empty() => (namespace, path),
-        Some((_, path)) => ("minecraft", path),
-        None => ("minecraft", name),
-    }
-}
-
-/// `true` if `name` read as an identifier ([`split_identifier`]) is the full name `full`
-/// (`namespace:path`).
-pub fn is_identifier(full: &str, name: &str) -> bool {
-    let (namespace, path) = split_identifier(name);
-    full.len() == namespace.len() + 1 + path.len()
-        && full.starts_with(namespace)
-        && full[namespace.len()..].starts_with(':')
-        && full.ends_with(path)
-}
+pub use crate::ident::{
+    HolderSetRef, MINECRAFT, is_identifier, qualify, qualify_entry, split_identifier,
+};
 
 impl Registry {
     /// Protocol id of `name`, read as a Vanilla identifier (`Identifier.parse`): without a
@@ -78,5 +62,20 @@ impl Registry {
         ALL.binary_search_by(|r| r.name.cmp(name))
             .ok()
             .map(|i| ALL[i])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qualify;
+
+    /// `Identifier.parse`: no namespace or an empty one is `minecraft`.
+    #[test]
+    fn qualify_like_identifier_parse() {
+        assert_eq!(qualify("stone"), "minecraft:stone");
+        assert_eq!(qualify(":stone"), "minecraft:stone");
+        assert_eq!(qualify("minecraft:stone"), "minecraft:stone");
+        assert_eq!(qualify("pack:a/b"), "pack:a/b");
+        assert!(matches!(qualify("pack:a"), std::borrow::Cow::Borrowed(_)));
     }
 }

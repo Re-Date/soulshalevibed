@@ -1,5 +1,7 @@
 //! One-shot behaviours (`BehaviorBuilder` triggers) and their helpers.
 
+use crate::actions::{Game, RidingActions};
+
 use super::super::memory::MemoryType as M;
 use super::super::{MemValue, Tick, Tracker, WalkTarget, brain, brain_ref, sensing};
 use super::{
@@ -113,7 +115,7 @@ pub(super) fn one_shot(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool
             }
             brain(t).set(M::LookTarget, MemValue::Look(Tracker::entity(target, true)));
             swing_for_attack(t);
-            crate::mob::combat::mob_attack(t, target);
+            crate::mob::combat::mob_attack(t.level.game_data(), t, target);
             if alive(t) {
                 brain(t).set_with_expiry(
                     M::AttackCoolingDown,
@@ -129,7 +131,7 @@ pub(super) fn one_shot(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool
             let me = t.id;
             let target = sensing::visible_find_closest(t, |t, id| {
                 filter.is_none_or(|f| f(t, id))
-                    && dist_sqr(t, id) <= max_sqr
+                    && in_look_range(t, id, max_sqr)
                     && !t.ents.passengers_of(me).contains(&id)
             });
             match target {
@@ -150,7 +152,7 @@ pub(super) fn one_shot(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool
             let max_sqr = f64::from(*max_dist * *max_dist);
             let filter = *filter;
             let target = sensing::visible_find_closest(t, |t, id| {
-                filter.is_none_or(|f| f(t, id)) && dist_sqr(t, id) <= max_sqr
+                filter.is_none_or(|f| f(t, id)) && in_look_range(t, id, max_sqr)
             });
             let Some(id) = target else {
                 return false;
@@ -169,6 +171,12 @@ pub(super) fn one_shot(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool
         }
         _ => one_shot_locomotion(t, b, now),
     }
+}
+
+fn in_look_range(t: &Tick<'_, '_>, id: EntityId, max_sqr: f64) -> bool {
+    t.ents
+        .look_candidate(id)
+        .is_some_and(|(_, pos)| t.pos().distance_to_sqr(pos) <= max_sqr)
 }
 
 /// `one_shot` continued: strolling, following and memory copies.
@@ -386,15 +394,12 @@ fn one_shot_items_and_avoid(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) ->
                 let dead = t
                     .ents
                     .mob(id)
-                    .map(crate::mob::MobData::is_dead_or_dying)
+                    .map(crate::state::MobData::is_dead_or_dying)
                     .or_else(|| t.ents.player(id).map(|p| p.survival.is_dead_or_dying()))
                     .unwrap_or(false);
                 let is_player = t.ents.player(id).is_some();
                 if dead
-                    && (!is_player
-                        || t.env
-                            .rules
-                            .bool(crate::survival::rules::Rule::FORGIVE_DEAD_PLAYERS))
+                    && (!is_player || t.env.rules.bool(crate::rules::Rule::FORGIVE_DEAD_PLAYERS))
                 {
                     brain(t).erase(M::AngryAt);
                 }
@@ -646,7 +651,7 @@ fn one_shot_misc(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool {
             if closer_than(t, vehicle, 1.0) {
                 // `startRiding`: `canRide` (the boarding cooldown) and `canAddPassenger`.
                 let me = t.id;
-                crate::riding::start_riding(t.ents, t.env, me, vehicle, false);
+                Game::start_riding(t.ents, t.env, me, vehicle, false);
             } else {
                 let b = brain(t);
                 b.set(
@@ -675,7 +680,7 @@ fn one_shot_misc(t: &mut Tick<'_, '_>, b: &mut Behavior, now: i64) -> bool {
             }
             // `stopRiding`: off at the dismount location.
             let me = t.id;
-            crate::riding::stop_riding(t.ents, t.env, me);
+            Game::stop_riding(t.ents, t.env, me);
             brain(t).erase(M::RideTarget);
             true
         }

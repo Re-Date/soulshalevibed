@@ -94,14 +94,12 @@ pub(crate) fn plan_in(
     if let format::Interrupted::Pending(to) =
         format::finish_interrupted(dir, &level_dir, dimension_dirs, backup.as_deref())
             .map_err(error)?
+        && (!config.server.storage.convert_world || wanted != to)
     {
-        log::warn!(
-            "An interrupted conversion of world \"{level_name}\" to the {} format is \
-             unfinished; the world stays in its format until `soulshale convert --to {}` (or \
-             storage.convert-world) runs it again",
-            to.name(),
+        return Err(StartError::Io(format!(
+            "world {level_name}: incomplete conversion; resume with soulshale convert --to {} before opening",
             to.name()
-        );
+        )));
     }
     let found = format::detect(&level_dir, dimension_dirs).map_err(error)?;
     if found == Some(WorldFormat::Soulshale) {
@@ -127,6 +125,20 @@ pub(crate) fn plan_in(
             format: found,
             convert_to: Some(wanted),
         },
+        Some(WorldFormat::Anvil) => {
+            // Measured on a 66,000-chunk Paper world (#1360): reading a chunk 0.38 -> 0.22 ms,
+            // saving it 0.51 -> 0.08 ms, 12-31 % less CPU per loaded chunk.
+            log::info!(
+                "World \"{level_name}\" is in the anvil format and stays so. Converting it to \
+                 the own format makes loading chunks 12-31 % cheaper (CPU) and lights chunks of \
+                 Paper worlds once: stop the server and run `soulshale convert`, or set \
+                 storage.convert-world = true"
+            );
+            FormatPlan {
+                format: WorldFormat::Anvil,
+                convert_to: None,
+            }
+        }
         Some(found) => {
             log::info!(
                 "World \"{level_name}\" is in the {} format and stays so; set \
@@ -148,8 +160,7 @@ pub(crate) fn plan_in(
             .sum();
         if stray > 0 {
             log::warn!(
-                "World \"{level_name}\" is in the own format but has {stray} Anvil region files \
-                 (opened by Vanilla?); they are ignored"
+                "World \"{level_name}\" is in the own format but has {stray} Anvil region files; conflicting region groups stay locked"
             );
         }
     }
@@ -188,7 +199,21 @@ pub(crate) fn convert_settings(config: &Config, dir: &Path, threads: usize) -> C
         anvil_compression: anvil_compression(config),
         level: i32::from(config.server.storage.compression_level),
         backup,
+        light: Some(offline_light()),
     }
+}
+
+/// The light of chunks a conversion from Anvil lights: the built-in engine's relight of a
+/// chunk from its 3 × 3 area, the light the chunk would get when it first loads.
+fn offline_light() -> format::OfflineLight {
+    format::OfflineLight(std::sync::Arc::new(|info: &WorldInfo| {
+        let engine = soulshale_light::BfsLightEngine::new(info);
+        Box::new(
+            move |center, area: &mut soulshale_chunk::slots::Neighbours<'_>| {
+                engine.relight_chunk(center, area);
+            },
+        )
+    }))
 }
 
 /// Converts the world before it loads; on failure it stays in its format, untouched.

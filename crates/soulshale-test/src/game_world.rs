@@ -33,21 +33,18 @@ use soulshale_chunk::slots::{
     FlatGenerator, LightEngine, LightEngineProvider, MemoryStore, Neighbours, WorldInfo,
 };
 use soulshale_data::block::{BlockId, BlockState};
-use soulshale_game::block::Behaviours;
-use soulshale_game::block::weather::Climate;
+use soulshale_game::block::{Behaviours, Climate};
 use soulshale_game::entities::Entities;
 use soulshale_game::level::{Level, LevelSettings};
 use soulshale_game::mob::{Environment, MobContext};
-use soulshale_game::player::chat::{ChatInbox, ChatSettings};
-use soulshale_game::player::connection::Connection;
-use soulshale_game::player::sink::PacketSink;
-use soulshale_game::player::{ChunkView, ClientInformation, GameProfile, PlayerData};
-use soulshale_game::survival::Effect;
-use soulshale_game::survival::blocks::{BlockAccess, BlockFacts};
-use soulshale_game::survival::damage::DamageTypes;
-use soulshale_game::survival::player::Env;
-use soulshale_game::survival::rules::{Difficulty, GameRules, Rule};
-use soulshale_game::survival::weather::{LevelWeather, WeatherData};
+use soulshale_game::player::{
+    ChatInbox, ChatSettings, ChunkView, ClientInformation, Connection, GameProfile, PacketSink,
+    PlayerData,
+};
+use soulshale_game::survival::{
+    BlockAccess, BlockFacts, DamageTypes, Difficulty, Effect, Env, GameRules, LevelWeather, Rule,
+    WeatherData,
+};
 use soulshale_protocol::SharedPacket;
 use soulshale_storage::{AnvilCodec, Compression};
 use soulshale_world::chunks::{ChunkSettings, ChunkSlots, Chunks, InlineExecutor, Visibility};
@@ -113,10 +110,7 @@ impl PacketSink for NoSink {
 }
 
 /// Blocks of the level's chunks (and the moving pistons' block entities) for survival code.
-struct ChunkBlocks<'a>(
-    &'a Chunks,
-    &'a soulshale_game::level::block_entity::BlockEntities,
-);
+struct ChunkBlocks<'a>(&'a Chunks, &'a soulshale_game::level::BlockEntities);
 
 impl BlockAccess for ChunkBlocks<'_> {
     fn block_state(&self, pos: BlockPos) -> Option<BlockState> {
@@ -128,7 +122,7 @@ impl BlockAccess for ChunkBlocks<'_> {
         pos: BlockPos,
         out: &mut Vec<[f64; 6]>,
     ) -> Option<&'static soulshale_data::block::CollisionGrid> {
-        soulshale_game::block::piston::collision_boxes_at(
+        soulshale_game::block::collision_boxes_at(
             self.1,
             pos,
             || self.0.block(pos).map_or(BlockState::AIR, BlockState),
@@ -144,7 +138,7 @@ static BIOMES: OnceLock<soulshale_worldgen::biome::BiomeRegistry> = OnceLock::ne
 /// The biome ids by protocol id.
 static BIOME_NAMES: OnceLock<Arc<[String]>> = OnceLock::new();
 /// The trees saplings grow into (they do not depend on the seed).
-static TREES: OnceLock<Arc<soulshale_game::block::tree::TreeFeatures>> = OnceLock::new();
+static TREES: OnceLock<Arc<soulshale_game::block::TreeFeatures>> = OnceLock::new();
 
 /// Sea level of Vanilla's flat worlds (`FlatLevelSource.getSeaLevel`).
 pub(crate) const FLAT_SEA_LEVEL: i32 = -63;
@@ -152,6 +146,8 @@ pub(crate) const FLAT_SEA_LEVEL: i32 = -63;
 const OVERWORLD_SEA_LEVEL: i32 = 63;
 /// The Vanilla data pack, for the noise generator of snapshot worlds.
 static PACKS: OnceLock<soulshale_datapack::LoadedPacks> = OnceLock::new();
+/// The game data of the Vanilla packs (loot tables, recipes, tags) the levels get.
+static GAME_DATA: OnceLock<Arc<soulshale_gamedata::GameData>> = OnceLock::new();
 
 /// The sea level of a scenario world.
 fn sea_level(spec: &WorldSpec) -> i32 {
@@ -280,7 +276,7 @@ pub(crate) fn install() {
             &tag("minecraft:blocks_motion_in_heightmap_no_leaves"),
             u32::try_from(biomes).unwrap_or(u32::MAX),
         );
-        soulshale_worldgen::behaviour::init(&packs);
+        soulshale_block::init(&packs);
         let _ = PACK.set((
             soulshale_server::load_damage_types(&packs),
             soulshale_server::load_block_facts(&packs),
@@ -288,7 +284,7 @@ pub(crate) fn install() {
         let _ = BIOMES
             .set(soulshale_worldgen::biome::BiomeRegistry::load(&packs).expect("Vanilla biomes"));
         let _ = TREES.set(Arc::new(
-            soulshale_game::block::tree::TreeFeatures::load(
+            soulshale_game::block::TreeFeatures::load(
                 &packs,
                 BIOMES.get().expect("biomes first"),
                 0,
@@ -306,12 +302,10 @@ pub(crate) fn install() {
         );
         // The biomes' spawn settings and gameplay attributes, as the server installs them.
         if let Some(table) = soulshale_server::spawn_table(Some(&packs)) {
-            soulshale_game::mob::spawn::install_table(Arc::new(table));
+            soulshale_game::mob::install_table(Arc::new(table));
         }
         // Loot tables and item tags (block drops), as the server installs them.
-        soulshale_game::player::play::install_game_data(Arc::new(soulshale_server::game_data(
-            Some(&packs),
-        )));
+        let _ = GAME_DATA.set(Arc::new(soulshale_server::game_data(Some(&packs))));
         let _ = PACKS.set(packs);
     });
 }
@@ -435,15 +429,20 @@ impl std::fmt::Debug for GameWorld {
 /// (`ParityHooks.SHUFFLE_SEED`).
 pub(crate) const PARITY_SHUFFLE_SEED: i64 = 0x5348_5546;
 
+/// The seed streams of a parity scenario, shared by all its levels: the recorder seeds every
+/// shuffled behaviour list's random alike (`ParityHooks.shuffleRandom`).
+pub(crate) fn parity_seeds() -> Arc<std::sync::Mutex<soulshale_game::seeds::ParitySeeds>> {
+    let mut seeds = soulshale_game::seeds::ParitySeeds::default();
+    seeds.set_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
+    Arc::new(std::sync::Mutex::new(seeds))
+}
+
 impl GameWorld {
     /// The world of `spec`. The simulation runs on the world's thread only, so serial and
     /// parallel execution are the same.
     pub fn new(spec: &WorldSpec) -> Result<Self, String> {
         crate::assert_vanilla_environment();
         install();
-        // The recorder seeds every shuffled behaviour list's random alike
-        // (`ParityHooks.shuffleRandom`).
-        soulshale_game::mob::set_parity_shuffle_seed(Some(PARITY_SHUFFLE_SEED));
         let store = Arc::new(MemoryStore::default());
         if let Some(snapshot) = &spec.snapshot {
             preload_snapshot(
@@ -455,6 +454,7 @@ impl GameWorld {
             )?;
         }
         let (mut level, network_ids) = open_level(spec, Arc::clone(&store))?;
+        level.seeds.share_parity(parity_seeds());
         let mut rules = GameRules::default();
         apply_rules(&mut LevelSettings::default(), &mut rules, &spec.rules)?;
         let difficulty = match spec.difficulty.as_str() {
@@ -475,13 +475,14 @@ impl GameWorld {
         let weather = level.weather();
         let env = environment(spec, spec.time.unwrap_or(0), weather, &mut level);
         // What spawner blocks and creaking hearts read when the block entities tick.
-        level.spawner_env = soulshale_game::block::spawner::SpawnerEnv {
+        level.spawner_env = soulshale_game::block::SpawnerEnv {
             env,
             difficulty,
             spawn_mobs: rules.bool(Rule::SPAWN_MOBS),
             spawn_monsters: rules.bool(Rule::SPAWN_MONSTERS),
             ..Default::default()
         };
+        level.set_game_time(spec.game_time);
         level.entities.day_time = env.day_time;
         let mut world = Self {
             level,
@@ -530,6 +531,7 @@ impl GameWorld {
             // Their ids are free again: the recorder's counter starts at 0 (`ScenarioEntities`).
             world.network_ids.continue_after(0);
         }
+        world.level.set_entity_seed(!spec.seed);
         Ok(world)
     }
 
@@ -571,6 +573,8 @@ impl GameWorld {
             let names = |name: &str, _| soulshale_protocol::text::Component::text(name.to_owned());
             let mut env = Env {
                 types,
+                data: level.game_data(),
+                seeds: &level.seeds,
                 facts,
                 blocks: &blocks,
                 rules: &self.rules,
@@ -662,7 +666,7 @@ impl GameWorld {
             ),
             inventory: soulshale_game::inventory::PlayerInventory::default(),
             last_equipment: std::array::from_fn(|_| soulshale_game::item::ItemStack::EMPTY),
-            survival: soulshale_game::survival::player::Survival::default(),
+            survival: soulshale_game::survival::Survival::default(),
             post_effects: Vec::new(),
             stats: soulshale_game::stats::StatsCounter::default(),
             advancements: soulshale_game::advancements::PlayerAdvancements::load(
@@ -697,6 +701,9 @@ impl GameWorld {
         // `Entity` constructor; the `LivingEntity` constructor then draws the yaw.
         data.survival.random = LegacyRandom::new(spec.seed);
         data.survival.random.next_float();
+        if let Some(state) = spec.random_state {
+            data.survival.random = LegacyRandom::from_state(state);
+        }
         let id =
             self.level
                 .entities
@@ -753,6 +760,7 @@ impl GameWorld {
     fn detail(&self, id: EntityId) -> Option<Map<String, Value>> {
         let name_of = |id| self.name_of(id).map(str::to_owned);
         entity_detail(
+            self.level.game_data(),
             &self.level.entities,
             id,
             &name_of,
@@ -842,6 +850,7 @@ fn open_level(
         spec.seed,
     );
     level.set_tree_features(Arc::clone(TREES.get().expect("installed")));
+    level.set_game_data(GAME_DATA.get().cloned());
     level.entities.minecart_improvements = spec
         .features
         .iter()

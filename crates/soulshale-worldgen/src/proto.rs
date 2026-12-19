@@ -12,8 +12,8 @@ use std::sync::{Arc, OnceLock};
 use rustc_hash::{FxHashMap, FxHashSet};
 use soulshale_base::{BlockPos, ChunkPos};
 use soulshale_chunk::{
-    BiomeId, Biomes, Chunk, ChunkLight, DenseBlocks, DensePool, HeightmapKind, PalettedContainer,
-    Section, biome_zoom::ChunkBiomeZoom, facts,
+    BiomeId, Biomes, BlockBiomes, Chunk, ChunkLight, DenseBlocks, DensePool, HeightmapKind,
+    PalettedContainer, Section, biome_zoom::ChunkBiomeZoom, facts,
 };
 use soulshale_data::block::{BlockId, BlockState};
 use soulshale_nbt::Compound;
@@ -115,7 +115,8 @@ pub type FluidTickKind = u16;
 pub struct ProtoChunk {
     pos: ChunkPos,
     min_y: i32,
-    sections: Vec<Section>,
+    /// Shared with the chunk runtime's copy until written (a write copies the section).
+    sections: Vec<Arc<Section>>,
     /// The noise biomes per section (Vanilla's `NoiseBiomeChunk`), from [`super::Stage::Biomes`]
     /// until the features step drops them; empty without them.
     noise_biomes: Vec<PalettedContainer<Biomes>>,
@@ -237,21 +238,22 @@ impl ProtoChunk {
         let Some(dense) = self.columns.take() else {
             return;
         };
-        let mut packed = [0u16; 4096];
         for (index, section) in self.sections.iter_mut().enumerate() {
-            let blocks = if dense.non_air[index] == 0 {
-                PalettedContainer::new(BlockState::AIR.0)
+            let biomes = take_biomes(section);
+            *section = Arc::new(if dense.non_air[index] == 0 {
+                Section::from_containers(PalettedContainer::new(BlockState::AIR.0), biomes)
             } else {
-                // Entry `(y << 8) | column` of the section.
-                for (column, states) in dense.states.chunks_exact(dense.height).enumerate() {
-                    for (y, &state) in states[index << 4..][..16].iter().enumerate() {
-                        packed[(y << 8) | column] = state;
-                    }
-                }
-                PalettedContainer::from_values(&packed)
-            };
-            let biomes = std::mem::replace(section.biomes_mut(), PalettedContainer::new(0));
-            *section = Section::from_containers(blocks, biomes);
+                let (states, bottom) = (&dense.states, index << 4);
+                Section::from_columns(
+                    |c| {
+                        #[allow(clippy::expect_used, reason = "16 states of one column")]
+                        states[c * dense.height + bottom..][..16]
+                            .try_into()
+                            .expect("16 states")
+                    },
+                    biomes,
+                )
+            });
         }
         *spare = dense.states;
     }
@@ -274,8 +276,11 @@ impl ProtoChunk {
         let columns = self.columns.take().expect("column blocks");
         *spare = columns.states;
         for section in &mut self.sections {
-            let biomes = std::mem::replace(section.biomes_mut(), PalettedContainer::new(0));
-            *section = Section::from_containers(PalettedContainer::new(BlockState::AIR.0), biomes);
+            let biomes = take_biomes(section);
+            *section = Arc::new(Section::from_containers(
+                PalettedContainer::new(BlockState::AIR.0),
+                biomes,
+            ));
         }
         self.dense = Some(dense);
     }
@@ -287,8 +292,8 @@ impl ProtoChunk {
             return;
         };
         for (index, section) in self.sections.iter_mut().enumerate() {
-            let biomes = std::mem::replace(section.biomes_mut(), PalettedContainer::new(0));
-            *section = Section::from_containers(dense.pack_section(index), biomes);
+            let biomes = take_biomes(section);
+            *section = Arc::new(dense.pack_section(index, biomes));
         }
     }
 
@@ -313,7 +318,9 @@ impl ProtoChunk {
         Self {
             pos,
             min_y,
-            sections: (0..height / 16).map(|_| Section::new(air, biome)).collect(),
+            sections: (0..height / 16)
+                .map(|_| Arc::new(Section::new(air, biome)))
+                .collect(),
             noise_biomes: (0..height / 16)
                 .map(|_| PalettedContainer::new(biome))
                 .collect(),
@@ -340,7 +347,7 @@ impl ProtoChunk {
     pub fn from_sections(
         pos: ChunkPos,
         min_y: i32,
-        sections: Vec<Section>,
+        sections: Vec<Arc<Section>>,
         terrain_done: bool,
     ) -> Self {
         assert!(min_y % 16 == 0 && !sections.is_empty(), "unaligned chunk");
@@ -377,7 +384,7 @@ impl ProtoChunk {
     /// Takes the sections out to hand them to the chunk runtime; the chunk keeps everything
     /// else (heightmaps, block entities, ticks) and must get sections back with
     /// [`Self::set_sections`] before it is used again.
-    pub fn take_sections(&mut self) -> Vec<Section> {
+    pub fn take_sections(&mut self) -> Vec<Arc<Section>> {
         self.pack_blocks();
         std::mem::take(&mut self.sections)
     }
@@ -419,19 +426,19 @@ impl ProtoChunk {
 
     /// [`Self::take_sections`] without packing dense section arrays: the sections and the
     /// dense blocks, if any (then the sections hold only the biomes).
-    pub fn take_parts(&mut self) -> (Vec<Section>, Option<DenseBlocks>) {
+    pub fn take_parts(&mut self) -> (Vec<Arc<Section>>, Option<DenseBlocks>) {
         self.end_dense(&mut Vec::new());
         (std::mem::take(&mut self.sections), self.dense.take())
     }
 
     /// The sections for their biomes (while the blocks are dense, their blocks are air).
-    pub fn biome_sections(&self) -> &[Section] {
+    pub fn biome_sections(&self) -> &[Arc<Section>] {
         &self.sections
     }
 
     /// Puts the chunk's sections back (see [`Self::take_sections`]); they must hold the blocks
     /// they held when taken, as the heightmaps are kept.
-    pub fn set_sections(&mut self, sections: Vec<Section>) {
+    pub fn set_sections(&mut self, sections: Vec<Arc<Section>>) {
         self.sections = sections;
     }
 
@@ -472,7 +479,7 @@ impl ProtoChunk {
     }
 
     /// Sections, bottom first.
-    pub fn sections(&self) -> &[Section] {
+    pub fn sections(&self) -> &[Arc<Section>] {
         debug_assert!(
             self.columns.is_none() && self.dense.is_none(),
             "sections read in dense mode"
@@ -484,7 +491,7 @@ impl ProtoChunk {
     pub fn section_mut(&mut self, index: usize) -> &mut Section {
         self.pack_blocks();
         self.final_heightmaps_exact = false;
-        &mut self.sections[index]
+        Arc::make_mut(&mut self.sections[index])
     }
 
     /// `getHighestFilledSectionIndex()`: the highest section with a non-air block, or -1.
@@ -769,7 +776,7 @@ impl ProtoChunk {
             if section.summary().is_empty() && state == BlockState::AIR {
                 return state;
             }
-            BlockState(section.set_block(lx, (y & 15).cast_unsigned(), lz, state.0))
+            BlockState(Arc::make_mut(section).set_block(lx, (y & 15).cast_unsigned(), lz, state.0))
         };
         let (lx, lz) = (lx as usize, lz as usize);
         if self.terrain_done {
@@ -891,7 +898,7 @@ impl ProtoChunk {
             let at = dense.index(x, jcast::index(y - self.min_y), z);
             dense.set(index, at, state.0)
         } else {
-            self.sections[index].set_block(
+            Arc::make_mut(&mut self.sections[index]).set_block(
                 (x & 15).cast_unsigned(),
                 (y & 15).cast_unsigned(),
                 (z & 15).cast_unsigned(),
@@ -1092,7 +1099,7 @@ impl ProtoChunk {
             let at = dense.index(x, jcast::index(y - self.min_y), z);
             dense.set(section, at, state.0)
         } else {
-            self.sections[section].set_block(
+            Arc::make_mut(&mut self.sections[section]).set_block(
                 (x & 15).cast_unsigned(),
                 (y & 15).cast_unsigned(),
                 (z & 15).cast_unsigned(),
@@ -1100,6 +1107,84 @@ impl ProtoChunk {
             )
         };
         self.note_unmapped_change(old, state.0);
+    }
+
+    /// [`Self::set_section_block`] for the blocks of column `x`, `z` from `y_min` to `y_max`
+    /// (inside the build height), bottom up: `replace` gets each block and returns its
+    /// replacement, if any. Dense sections are made their own once per section (at their first
+    /// change) instead of on every write. Returns the replacements.
+    pub(crate) fn replace_in_column(
+        &mut self,
+        (x, z): (i32, i32),
+        (y_min, y_max): (i32, i32),
+        mut replace: impl FnMut(BlockState) -> Option<BlockState>,
+    ) -> i32 {
+        let min_y = self.min_y;
+        let check = self.terrain_done && self.final_heightmaps_exact;
+        let Some(dense) = &mut self.dense else {
+            let mut placed = 0;
+            for y in y_min..=y_max {
+                let section = jcast::index(y - min_y) >> 4;
+                if let Some(state) = replace(self.section_block(section, x, y, z)) {
+                    self.set_section_block(section, x, y, z, state);
+                    placed += 1;
+                }
+            }
+            return placed;
+        };
+        let flags = facts::block_flag_table();
+        let flag = |state: u16| flags.get(usize::from(state)).copied().unwrap_or(0);
+        // `note_unmapped_change` for all writes: whether one changes a final heightmap.
+        let mut exact = true;
+        let mut placed = 0;
+        let (mut row, last) = (jcast::index(y_min - min_y), jcast::index(y_max - min_y));
+        while row <= last {
+            let section = row >> 4;
+            let end = last.min((section << 4) | 15);
+            let first = dense.index(x, row, z);
+            let count = end - row + 1;
+            // Read until the first change: a section nothing changes in stays shared.
+            let states = dense.section_states(section);
+            let mut change = None;
+            for i in 0..count {
+                let old = states[(first + i) & 4095];
+                if let Some(state) = replace(BlockState(old)) {
+                    placed += 1;
+                    if state.0 != old {
+                        change = Some((i, state.0));
+                        break;
+                    }
+                }
+            }
+            if let Some((at, state)) = change {
+                let mut writer = dense.section_writer(section);
+                let mut next = Some(state);
+                for i in at..count {
+                    let state = match next.take() {
+                        Some(state) => state,
+                        None => match replace(BlockState(writer.get(first + i))) {
+                            Some(state) => {
+                                placed += 1;
+                                state.0
+                            }
+                            None => continue,
+                        },
+                    };
+                    let old = writer.set(first + i, state);
+                    if check && exact && old != state {
+                        let (old, new) = (flag(old), flag(state));
+                        exact = FINAL
+                            .iter()
+                            .all(|kind| kind.matches(old) == kind.matches(new));
+                    }
+                }
+            }
+            row = end + 1;
+        }
+        if !exact {
+            self.final_heightmaps_exact = false;
+        }
+        placed
     }
 
     /// Sets a block in its section only, as `BulkSectionAccess` writes (no heightmap updates).
@@ -1119,7 +1204,7 @@ impl ProtoChunk {
             let at = dense.index(x, jcast::index(y - self.min_y), z);
             dense.set(index, at, state.0)
         } else {
-            self.sections[index].set_block(
+            Arc::make_mut(&mut self.sections[index]).set_block(
                 (x & 15).cast_unsigned(),
                 (y & 15).cast_unsigned(),
                 (z & 15).cast_unsigned(),
@@ -1255,7 +1340,7 @@ impl ProtoChunk {
                     palette.push(biome);
                 }
             });
-            *section.biomes_mut() = biomes;
+            *Arc::make_mut(section).biomes_mut() = biomes;
         }
         self.palette_biomes = Some(palette.into_boxed_slice());
     }
@@ -1331,11 +1416,15 @@ impl ProtoChunk {
     pub fn into_chunk(mut self) -> Chunk {
         self.pack_blocks();
         let count = self.sections.len();
-        Chunk::from_sections(
-            self.min_y >> 4,
-            self.sections.into_iter().map(Arc::new).collect(),
-            ChunkLight::new(count),
-        )
+        Chunk::from_sections(self.min_y >> 4, self.sections, ChunkLight::new(count))
+    }
+}
+
+/// The biomes of `section`, moved out unless the section is shared.
+fn take_biomes(section: &mut Arc<Section>) -> PalettedContainer<BlockBiomes> {
+    match Arc::get_mut(section) {
+        Some(own) => std::mem::replace(own.biomes_mut(), PalettedContainer::new(0)),
+        None => section.biomes().clone(),
     }
 }
 

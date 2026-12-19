@@ -3,8 +3,8 @@
 
 use soulshale_game::entities::Entities;
 use soulshale_game::level::Level;
-use soulshale_game::mob::tame;
-use soulshale_game::survival::rules::GameRules;
+use soulshale_game::mob;
+use soulshale_game::survival::GameRules;
 
 use super::WorldMobs;
 use crate::global::Global;
@@ -35,6 +35,8 @@ impl WorldMobs {
                     |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
                 let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
                 let mut env = survival.env(
+                    level.game_data(),
+                    &level.seeds,
                     &mut random,
                     state,
                     rules,
@@ -47,7 +49,7 @@ impl WorldMobs {
                     &teams,
                 );
                 for (player, only_if_seen) in anger {
-                    soulshale_game::mob::fam::brainy::piglin::anger_nearby_piglins(
+                    soulshale_game::mob::anger_nearby_piglins(
                         level,
                         &mut ents,
                         &mut env,
@@ -77,10 +79,12 @@ impl WorldMobs {
             match &survival.compute {
                 Some(compute) => compute.parts(lanes, 1, |_, part| {
                     for lane in part {
-                        lane.run(requests, &view);
+                        lane.run(level.game_data(), requests, &view);
                     }
                 }),
-                None => lanes.iter_mut().for_each(|lane| lane.run(requests, &view)),
+                None => lanes
+                    .iter_mut()
+                    .for_each(|lane| lane.run(level.game_data(), requests, &view)),
             }
             self.cx.paths.deliver();
         }
@@ -107,6 +111,8 @@ pub(super) fn tick_leashes(
         let names = |name: &str, uuid| crate::scoreboard::display_name(&global.parts(), name, uuid);
         let teams = |holder: &str| crate::scoreboard::entity_team(&global.parts(), holder);
         let mut env = survival.env(
+            level.game_data(),
+            &level.seeds,
             &mut random,
             state,
             rules,
@@ -120,7 +126,7 @@ pub(super) fn tick_leashes(
         );
         // Leads of knots and loaded mobs.
         let mut discarded = Vec::new();
-        tame::tick_leashes(level, ents, &mut env, &mut discarded);
+        mob::tick_leashes(level, ents, &mut env, &mut discarded);
         for d in discarded {
             ents.despawn(d);
         }

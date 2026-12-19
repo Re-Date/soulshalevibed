@@ -375,7 +375,7 @@ output_by_pointer!(PlayerInfo, PlayerState, PlayTimes, PlayerPosition);
 
 interface! {
     /// Online players.
-    pub interface Players = "soulshale.players" (1, 16), export soulshale_players {
+    pub interface Players = "soulshale.players" (1, 19), export soulshale_players {
         /// The online players.
         fn online(plugin: PluginId) -> Each<Uuid> [global];
         /// The UUID of an online player by name (case-insensitive); [`status::NOT_FOUND`] for
@@ -555,8 +555,8 @@ interface! {
         /// Since 1.14. Writes the online player's data file from its live state now (Paper's
         /// `Player.saveData`, `PlayerDataStorage.save`): position, rotation, game mode and
         /// what [`load_data`](Self::load_data) reads; statistics and advancements are not part
-        /// of it. The write runs in the background; reads of the file after this call, a
-        /// `load_data` among them, see it. [`status::NOT_FOUND`] for a player not in this world.
+        /// of it. Returns after the data file has been written.
+        /// [`status::NOT_FOUND`] for a player not in this world.
         fn save_live(ctx: Ctx, player: Uuid) [write(player)];
 
         /// Since 1.15. Every player with saved data in the default world
@@ -574,6 +574,19 @@ interface! {
         /// `deleteMessage`): `signature` the message's 256-byte signature.
         /// [`status::INVALID`] for another length.
         fn delete_chat(plugin: PluginId, player: Uuid, signature: Bytes) [global];
+        /// Since 1.17. Sends the open menu, including the carried stack, again.
+        fn resend_inventory(ctx: Ctx, player: Uuid) [write(player)];
+        /// Since 1.17. Requests a dead player's respawn through the normal client request path.
+        fn request_respawn(ctx: Ctx, player: Uuid) [write(player)];
+        /// Since 1.17. Entity the player spectates, `NOT_FOUND` for the player's own view.
+        fn spectator_target(ctx: Ctx, player: Uuid) -> Uuid [read(player)];
+        /// Since 1.18. Moves a player to another loaded world before returning. Requires an
+        /// exclusive task. Cancellation or redirection to a different world fails without
+        /// moving the player. Never queues a move.
+        fn move_now(ctx: Ctx, player: Uuid, to: In<Location>) [host];
+        /// Since 1.19. Online players whose `VISIBLE_BY_DEFAULT` is off, before any
+        /// viewer-specific overrides. Collected in one call without world access.
+        fn hidden_by_default(plugin: PluginId) -> Each<Uuid> [global];
     }
 }
 

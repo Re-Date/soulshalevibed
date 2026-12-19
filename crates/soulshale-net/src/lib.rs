@@ -40,11 +40,12 @@ pub use config::{
     HttpReceiver, HttpSender, IdleHook, NetConfig, RateLimit, ResourcePackInfo, StatusAnswer,
     StatusHook, StatusRequest,
 };
-pub use configuration::{ConfigurationData, json_to_nbt, network_tags};
+pub use configuration::{ConfigurationData, network_tags};
 pub use conn::rand_bytes;
 pub use connections::{ConnectionError, Connections, NetMemory};
 pub use limits::{
-    AddressMap, ConnectionGuard, ConnectionLimiter, ConnectionLimits, IpNet, Slot, ip_key,
+    AddressMap, Admission, ConnectionGuard, ConnectionLimiter, ConnectionLimits, IpNet, Slot,
+    ip_key,
 };
 pub use outbound::{Outbound, TickGate};
 pub use player::{ClientDetails, Injector, Joined, Latency, LoginCheck};
@@ -77,8 +78,11 @@ impl<A: std::fmt::Display> std::fmt::Display for LoggedAddr<A> {
 pub fn logged_addr<A: std::fmt::Display>(addr: A, show: bool) -> LoggedAddr<A> {
     LoggedAddr { addr, show }
 }
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use tokio::sync::{Semaphore, mpsc};
+
+/// Transfers to the new tunnel relay let in at once at most.
+const MAX_RELAY_TRANSFERS: usize = 4096;
 
 /// State shared by all connections.
 pub(crate) struct Shared {
@@ -109,9 +113,28 @@ pub(crate) struct Shared {
     pub(crate) adopting: std::sync::atomic::AtomicUsize,
     /// Connections in play (their [`Conn`](conn::Conn) has not ended yet).
     pub(crate) in_play: std::sync::atomic::AtomicUsize,
+    /// Addresses of players the server transferred to its new tunnel relay, until when their
+    /// transfer is let in ([`StreamAcceptor::expect_transfer`]).
+    relay_transfers: std::sync::Mutex<Vec<(std::net::IpAddr, soulshale_platform::time::Instant)>>,
 }
 
 impl Shared {
+    /// Whether a transfer from `ip` may log in: `accepts-transfers`, or a player the server
+    /// itself sent to its new tunnel relay that came back through the tunnel.
+    pub(crate) fn takes_transfer(&self, details: &ClientDetails, ip: std::net::IpAddr) -> bool {
+        if self.config.accepts_transfers {
+            return true;
+        }
+        let now = soulshale_platform::time::now();
+        details.tunnel() != 0
+            && self
+                .relay_transfers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .any(|(at, until)| *at == ip && now < *until)
+    }
+
     /// Tells the server thread that [`Arrivals`] has something new.
     pub(crate) fn wake_server(&self) {
         if let Some(wake) = self.arrival_waker.get() {
@@ -169,13 +192,24 @@ impl std::fmt::Debug for VirtualOpener {
 impl VirtualOpener {
     /// Opens a virtual connection for a vouched-for in-process client (all chunks at once).
     pub fn open(&self, profile: GameProfile, address: SocketAddr) -> VirtualConnection {
-        self.open_with(profile, address, true)
+        self.open_with(profile, address, true, usize::MAX)
     }
 
     /// Opens a virtual connection for a vouched-for remote client (a Bedrock player): chunks
     /// are paced by `chunk_batch_received` like for a TCP client.
     pub fn open_remote(&self, profile: GameProfile, address: SocketAddr) -> VirtualConnection {
-        self.open_with(profile, address, false)
+        self.open_with(profile, address, false, usize::MAX)
+    }
+
+    /// The embedding boundary accepts frames up to two MiB. Keep at most four
+    /// incoming bodies and one outgoing body outside the byte-accounted queues.
+    pub fn open_embedded(
+        &self,
+        profile: GameProfile,
+        address: SocketAddr,
+        paced: bool,
+    ) -> VirtualConnection {
+        self.open_with(profile, address, !paced, 4)
     }
 
     fn open_with(
@@ -183,9 +217,16 @@ impl VirtualOpener {
         profile: GameProfile,
         address: SocketAddr,
         memory: bool,
+        bound: usize,
     ) -> VirtualConnection {
-        let (to_server, server_rx) = mpsc::channel(self.shared.config.max_inbound_packets.max(1));
-        let (client_tx, from_server) = mpsc::channel(self.shared.config.max_inbound_packets.max(1));
+        let (to_server, server_rx) =
+            mpsc::channel(self.shared.config.max_inbound_packets.max(1).min(bound));
+        let capacity = if bound == usize::MAX {
+            self.shared.config.max_inbound_packets.max(1)
+        } else {
+            1
+        };
+        let (client_tx, from_server) = mpsc::channel(capacity);
         let tap = Arc::clone(&self.shared.config.tap);
         let connection = tap.next_connection();
         let (out, out_rx, queued) = Outbound::new(
@@ -239,8 +280,37 @@ impl std::fmt::Debug for StreamAcceptor {
 impl StreamAcceptor {
     /// Serves `socket` as a connection of the player at `addr`.
     pub fn accept(&self, socket: soulshale_platform::net::TcpStream, addr: SocketAddr) {
+        self.accept_tunnel(socket, addr, 0);
+    }
+
+    /// [`StreamAcceptor::accept`] for a stream of the tunnel's relay connection `connection`
+    /// ([`ClientDetails::tunnel`]).
+    pub fn accept_tunnel(
+        &self,
+        socket: soulshale_platform::net::TcpStream,
+        addr: SocketAddr,
+        connection: u32,
+    ) {
         let _runtime = self.runtime.enter();
-        serve(socket, addr, &self.shared);
+        serve(socket, addr, &self.shared, connection);
+    }
+
+    /// Lets a transfer from `ip` through the tunnel log in for the next three minutes, also
+    /// without `accepts-transfers`: the server sent that player to its new tunnel relay.
+    pub fn expect_transfer(&self, ip: std::net::IpAddr) {
+        let now = soulshale_platform::time::now();
+        let mut list = self
+            .shared
+            .relay_transfers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        list.retain(|(at, until)| *at != ip && now < *until);
+        if list.len() < MAX_RELAY_TRANSFERS {
+            let until = now
+                .checked_add(std::time::Duration::from_secs(180))
+                .unwrap_or(now);
+            list.push((ip, until));
+        }
     }
 
     /// The network's runtime (the tunnel runs its tasks there).
@@ -265,7 +335,7 @@ pub struct Network {
     runtime: tokio::runtime::Runtime,
     shared: Arc<Shared>,
     local_addr: SocketAddr,
-    /// The accept loop, stopped by [`Network::hand_over`].
+    /// The accept loop, stopped by [`Network::hand_over`] and [`Network::sleep_handover`].
     accept: tokio::task::AbortHandle,
     /// A second descriptor of the listening socket, for [`Network::sleep_handover`].
     #[cfg(unix)]
@@ -429,6 +499,7 @@ impl Network {
             handed: std::sync::Mutex::new(Vec::new()),
             adopting: std::sync::atomic::AtomicUsize::new(0),
             in_play: std::sync::atomic::AtomicUsize::new(0),
+            relay_transfers: std::sync::Mutex::default(),
             config,
         });
         let (listener, first) = match inherited {
@@ -459,7 +530,7 @@ impl Network {
                     .set_nonblocking(true)
                     .and_then(|()| soulshale_platform::net::TcpStream::from_std(connection));
                 match socket.and_then(|socket| Ok((socket.peer_addr()?, socket))) {
-                    Ok((addr, socket)) => serve(socket, addr, &shared),
+                    Ok((addr, socket)) => serve(socket, addr, &shared, 0),
                     Err(e) => log::warn!("The connection that woke the server is lost: {e}"),
                 }
             });
@@ -643,12 +714,16 @@ impl Network {
     }
 
     /// What sleep mode needs, taken before [`Network::shutdown`]: the listening socket then
-    /// keeps listening, and new connections wait in its backlog.
+    /// keeps listening, and new connections wait in its backlog. Stops accepting at once: a
+    /// login the stopping server accepted while it saves would close with it, and never wake
+    /// the sleeping listener.
     #[cfg(unix)]
     pub fn sleep_handover(&self) -> std::io::Result<SleepHandover> {
         let config = &self.shared.config;
+        let listener = self.listener.try_clone()?;
+        self.accept.abort();
         Ok(SleepHandover {
-            listener: self.listener.try_clone()?,
+            listener,
             protocol: soulshale_protocol::PROTOCOL_VERSION,
             status: config
                 .enable_status
@@ -732,20 +807,52 @@ async fn accept_loop(listener: soulshale_platform::net::TcpListener, shared: Arc
             }
         };
         retry.succeeded();
-        serve(socket, addr, &shared);
+        serve(socket, addr, &shared, 0);
     }
 }
 
 /// Starts the tasks of an accepted connection. Runs on the network runtime.
-fn serve(socket: soulshale_platform::net::TcpStream, addr: SocketAddr, shared: &Arc<Shared>) {
-    let Some(guard) = shared.limiter.admit(addr.ip()) else {
-        // Over the total, pending, per-IP or throttle limit (SEC-18): close without
-        // reading anything.
-        return;
+fn serve(
+    socket: soulshale_platform::net::TcpStream,
+    addr: SocketAddr,
+    shared: &Arc<Shared>,
+    tunnel: u32,
+) {
+    let guard = match shared.limiter.admit_or_wait(addr.ip()) {
+        limits::Admission::Admitted(guard) => guard,
+        // The pending pool is full for its address group (a burst of logins): wait for room
+        // with the socket unread instead of closing it, at most as long as a handshake may
+        // take.
+        limits::Admission::Wait(wait) => {
+            let shared = Arc::clone(shared);
+            tokio::spawn(async move {
+                if let Ok(Ok(guard)) =
+                    tokio::time::timeout(shared.config.status_timeout, wait).await
+                {
+                    start(socket, addr, &shared, guard, tunnel);
+                }
+            });
+            return;
+        }
+        // Over the total, throttle or waiting limit (SEC-18): close without reading anything.
+        limits::Admission::Refused => return,
     };
+    start(socket, addr, shared, guard, tunnel);
+}
+
+/// Starts the tasks of an admitted connection.
+fn start(
+    socket: soulshale_platform::net::TcpStream,
+    addr: SocketAddr,
+    shared: &Arc<Shared>,
+    guard: ConnectionGuard,
+    tunnel: u32,
+) {
     let Some(http) = shared.config.http.clone() else {
         let (read, out) = open_tcp(shared, socket, addr, guard.slot());
-        tokio::spawn(conn::Conn::tcp(Arc::clone(shared), addr, read, out, guard).run());
+        let conn = conn::Conn::tcp(Arc::clone(shared), addr, read, out, guard);
+        conn.details.set_tunnel(tunnel);
+        tokio::spawn(conn.run());
         return;
     };
     let shared = Arc::clone(shared);
@@ -759,9 +866,9 @@ fn serve(socket: soulshale_platform::net::TcpStream, addr: SocketAddr, shared: &
             return;
         }
         let (read, out) = open_tcp(&shared, socket, addr, guard.slot());
-        conn::Conn::tcp(Arc::clone(&shared), addr, read, out, guard)
-            .run()
-            .await;
+        let conn = conn::Conn::tcp(Arc::clone(&shared), addr, read, out, guard);
+        conn.details.set_tunnel(tunnel);
+        conn.run().await;
     });
 }
 
@@ -794,6 +901,42 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::AsyncWriteExt;
+
+    /// A login while the server stops for sleep mode (saving may take seconds) waits in the
+    /// backlog for the sleeping listener instead of being accepted by the stopping server.
+    #[cfg(unix)]
+    #[test]
+    fn connections_after_the_sleep_handover_wait_for_the_sleeping_listener() {
+        use soulshale_protocol::packets::configuration::clientbound::UpdateTags;
+        let config = super::NetConfig {
+            bind: ([127, 0, 0, 1], 0).into(),
+            ..super::NetConfig::default()
+        };
+        let tags = UpdateTags {
+            registries: Vec::new(),
+        };
+        let configuration = super::ConfigurationData::new(Vec::new(), Vec::new(), &[], &[], &tags);
+        let (network, _arrivals) =
+            super::Network::start(config, &super::StatusInfo::default(), configuration, None)
+                .expect("start");
+        let handover = network.sleep_handover().expect("sleep handover");
+        let client = std::net::TcpStream::connect(network.local_addr()).expect("connect");
+        // Time for a still running accept loop to take the connection first.
+        std::thread::sleep(Duration::from_millis(200));
+        handover
+            .listener
+            .set_nonblocking(true)
+            .expect("nonblocking");
+        let (accepted, _) = handover
+            .listener
+            .accept()
+            .expect("the stopping server took the connection");
+        assert_eq!(
+            accepted.peer_addr().expect("peer"),
+            client.local_addr().expect("local")
+        );
+        network.shutdown();
+    }
 
     /// What a client sends first, and whether the game port hands it to [`NetConfig::http`].
     #[tokio::test]

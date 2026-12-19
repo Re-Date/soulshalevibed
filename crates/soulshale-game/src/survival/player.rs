@@ -7,6 +7,8 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
+use crate::actions::{Game, MobActions};
+
 use crate::hook_events::Combuster;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Vec3};
@@ -19,15 +21,15 @@ use soulshale_protocol::packets::play::clientbound::{
 use soulshale_protocol::text::Component;
 use soulshale_world::entity::{EntityFlags, EntityId, EntityMut, Pose};
 
-use super::blocks::{self, BlockAccess, BlockFacts, FluidContact, Landing};
+use super::blocks::{self, BlockAccess, FluidContact, Landing};
 use super::combat::{self, CombatEntry, CombatTracker, FallLocation, SourceNames};
-use super::damage::{DamageKind, DamageSource, DamageTypes, tag};
+use super::damage::{DamageKind, DamageSource, tag};
 use super::food::{FoodAction, FoodData, exhaustion};
-use super::rules::{Difficulty, GameRules, Rule};
+use super::rules::{Difficulty, Rule};
 use super::{Effect, play_sound};
 use crate::item::EquipmentSlot;
-use crate::player::PlayerData;
 use crate::scoreboard::CriteriaKind;
+use crate::state::PlayerData;
 use crate::stats::custom;
 
 use crate::advancements::tracking::reset_fall_distance;
@@ -51,8 +53,8 @@ const KEEP_INVENTORY_TAG: &str = "soulshale:keep_inventory";
 const SAFE_FALL_DISTANCE: f64 = 3.0;
 /// `getEyeHeight()` of the player in `pose` with its `minecraft:scale`.
 fn player_eye(pose: Pose, player: &PlayerData) -> f64 {
-    let scale = crate::effect::attribute_map::scale_of(&player.survival.effects.modifiers);
-    crate::player::eye_height(pose, scale)
+    let scale = crate::player_size::scale_of(&player.survival.effects.modifiers);
+    crate::player_size::eye_height(pose, scale)
 }
 
 /// Entity event ids (`EntityEvent`).
@@ -68,8 +70,7 @@ use freeze::{player_can_freeze, tick_freezing};
 mod lend;
 pub(crate) use lend::event_world_if;
 pub use lend::{
-    LendSpares, PlayerLend, event_world, forget_last_hurt_by_mob, lend_player, lends, regain,
-    with_player,
+    LendSpares, PlayerLend, event_world, forget_last_hurt_by_mob, lend_player, regain, with_player,
 };
 use lend::{apply_item_damage, exhaust_now, fire_stats, item_damage, lend_world};
 mod body;
@@ -85,20 +86,20 @@ mod kept;
 mod totem;
 pub mod velocity;
 use hurt::{HurtStage, HurtTail, is_invulnerable_to};
-pub use hurt::{PlayerHurt, armor_values, hurt, hurt_with, kill_credit, wants_attackers};
+pub use hurt::{PlayerHurt, hurt, hurt_with, kill_credit, wants_attackers};
 mod death;
 use death::{DeathDrops, DeathStart, combat_packets, die_drops, die_end, die_start};
 mod tick;
 pub use tick::{
-    TickResult, base_tick_after_portal, do_tick, do_tick_ai, do_tick_base, do_tick_end,
-    start_swing, tick_entity,
+    TickResult, base_tick_after_portal, do_tick_ai, do_tick_base, do_tick_end, start_swing,
+    tick_entity,
 };
 mod surroundings;
 pub use surroundings::thunder_hit;
 use surroundings::{apply_block_effects, enter_portals, update_fluids};
 mod moves;
 pub(crate) use moves::passenger_fall;
-pub use moves::{apply_moves, fall_damage, fall_damage_with, on_move, shelf_mushroom_bounce};
+pub use moves::{apply_moves, shelf_mushroom_bounce};
 use moves::{emits_movement, movement_emission};
 mod travel;
 pub use travel::lift_player;
@@ -114,20 +115,11 @@ pub mod entity_event {
     pub const HONEY_SLIDE: i8 = 54;
 }
 
-/// A player's `Abilities`: the flags its game mode sets (`GameType.updatePlayerAbilities`)
-/// and the speeds only plugins change. `flying` lives in [`Survival::flying`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Abilities {
-    pub invulnerable: bool,
-    pub mayfly: bool,
-    pub instabuild: bool,
-    /// `mayBuild`.
-    pub may_build: bool,
-    /// `flyingSpeed`.
-    pub flying_speed: f32,
-    /// `walkingSpeed`.
-    pub walking_speed: f32,
-}
+pub use crate::state::context::Env;
+pub use crate::state::survival::player::{
+    Abilities, Experience, MoveCollision, MoveRecord, PlayerTime, RespawnConfig, Survival,
+};
+use crate::state::survival::player::{Recorded, Sent};
 
 impl Default for Abilities {
     fn default() -> Self {
@@ -180,45 +172,35 @@ impl Abilities {
     /// `Abilities.apply` of a saved `abilities` compound, with the flying state.
     pub fn load(tag: &Compound) -> (Abilities, bool) {
         let d = Abilities::default();
-        let flag = |key: &str, default: bool| match tag.get(key) {
-            Some(Tag::Byte(b)) => *b != 0,
-            _ => default,
-        };
         let speed = |key: &str, default: f32| match tag.get(key) {
             Some(Tag::Float(v)) => *v,
             _ => default,
         };
         (
             Abilities {
-                invulnerable: flag("invulnerable", d.invulnerable),
-                mayfly: flag("mayfly", d.mayfly),
-                instabuild: flag("instabuild", d.instabuild),
-                may_build: flag("mayBuild", d.may_build),
+                invulnerable: tag.get_bool_or("invulnerable", d.invulnerable),
+                mayfly: tag.get_bool_or("mayfly", d.mayfly),
+                instabuild: tag.get_bool_or("instabuild", d.instabuild),
+                may_build: tag.get_bool_or("mayBuild", d.may_build),
                 flying_speed: speed("flySpeed", d.flying_speed),
                 walking_speed: speed("walkSpeed", d.walking_speed),
             },
-            flag("flying", false),
+            tag.get_bool_or("flying", false),
         )
     }
 }
 
-/// A player's own time (CraftBukkit's `timeOffset` and `relativeTime`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PlayerTime {
-    /// Added to the world's time, or to the start of its day when not relative.
-    pub offset: i64,
-    /// Runs on with the world's time.
-    pub relative: bool,
-}
-
 impl PlayerTime {
-    /// `getPlayerTime` over the ticks of the world's clock.
+    /// `getPlayerTime` over the ticks of the world's default clock: a fixed time counts from
+    /// the start of the day (`clock - clock % 24000`, Java's remainder, so a negative clock
+    /// rounds toward zero). The 24000 is the plugin API's fixed day, not the clock's timeline
+    /// period (`ServerPlayer.getPlayerTime` of the plugin servers does the same).
     pub fn ticks(self, clock: i64) -> i64 {
         if self.relative {
             clock.wrapping_add(self.offset)
         } else {
             clock
-                .wrapping_sub(clock.rem_euclid(24_000))
+                .wrapping_sub(clock.wrapping_rem(24_000))
                 .wrapping_add(self.offset)
         }
     }
@@ -240,18 +222,6 @@ impl PlayerTime {
         }
         out
     }
-}
-
-/// Experience (`experienceLevel`, `experienceProgress`, `totalExperience`, `enchantmentSeed`).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Experience {
-    pub level: i32,
-    pub progress: f32,
-    pub total: i32,
-    pub seed: i32,
-    /// `lastSentExp = -1`: the client must get `set_experience` on the next sync even when
-    /// the total did not change (level costs keep the total). Not saved.
-    pub resend: bool,
 }
 
 impl Experience {
@@ -322,17 +292,6 @@ impl Experience {
     }
 }
 
-/// The values last sent to the client (`lastSentHealth`, …).
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Sent {
-    health: f32,
-    food: i32,
-    saturation_zero: bool,
-    exp: i32,
-    /// The active effects were sent (after joining or respawning).
-    effects: bool,
-}
-
 impl Default for Sent {
     fn default() -> Self {
         Sent {
@@ -343,225 +302,6 @@ impl Default for Sent {
             effects: false,
         }
     }
-}
-
-/// The survival state of a player.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Survival {
-    /// `DATA_HEALTH_ID`.
-    pub health: f32,
-    /// `DATA_PLAYER_ABSORPTION_ID`.
-    pub absorption: f32,
-    pub food: FoodData,
-    /// `DATA_AIR_SUPPLY_ID`.
-    pub air: i32,
-    /// Paper's `maxAirTicks` a plugin set (`Bukkit.MaxAirSupply`), `None`: [`MAX_AIR`].
-    pub max_air: Option<i32>,
-    /// `remainingFireTicks`.
-    pub fire_ticks: i32,
-    pub fall_distance: f64,
-    pub hurt_time: i32,
-    /// `DATA_ARROW_COUNT_ID`, `removeArrowTime`.
-    pub arrows: crate::mob::projectile::StuckArrows,
-    /// `damageCooldownTime`.
-    pub damage_cooldown: i32,
-    /// `lastHurt`.
-    pub last_hurt: f32,
-    /// `invulnerableDuration` (20; plugins may change it, not saved).
-    pub max_damage_cooldown: i32,
-    pub death_time: i32,
-    /// `isRemoved()`: `tickDeath` removed the dead player (once, until it respawns).
-    pub removed: bool,
-    /// The block boxes of the pose fit test (`updatePlayerPose`), kept between ticks.
-    pub pose_scratch: Vec<soulshale_base::Aabb>,
-    /// `skipDropExperience` (`wasExperienceConsumed`): a sculk catalyst took the experience
-    /// reward (an armor stand the player broke next to one); the player drops no orbs and
-    /// feeds no catalyst until it respawns.
-    pub experience_consumed: bool,
-    pub xp: Experience,
-    /// `DATA_SCORE_ID`.
-    pub score: i32,
-    /// Paper's origin (`Paper.Origin`): where the player first joined while plugins were
-    /// loaded; kept through respawns.
-    pub origin: Option<Vec3>,
-    /// `LastDeathLocation`: dimension and block position.
-    pub last_death: Option<(String, BlockPos)>,
-    /// `respawn` (`ServerPlayer.RespawnConfig`): where the player respawns.
-    pub respawn: Option<RespawnConfig>,
-    /// `SLEEPING_POS_ID`: the bed the player sleeps in.
-    pub sleeping_pos: Option<BlockPos>,
-    /// `sleepCounter` (`SleepTimer`): ticks asleep up to 100, then 100..110 after waking.
-    pub sleep_timer: i32,
-    /// A plugin's `Player.setSleepingIgnored` (Bukkit's `fauxSleeping`): counts as sleeping
-    /// for the night skip while someone really sleeps. Not saved.
-    pub sleeping_ignored: bool,
-    /// Something woke the player (`stopSleeping` from damage or death); the sleep pass of the
-    /// world tick gets it out of bed.
-    pub wake: bool,
-    pub combat: CombatTracker,
-    /// `tickCount`.
-    pub tick_count: i32,
-    /// The entities on the player's shoulders.
-    pub shoulders: super::shoulder::Shoulders,
-    /// `lastClimbablePos`'s fall location.
-    pub last_climbable: Option<FallLocation>,
-    /// The fluids around the player after the last update.
-    pub fluids: FluidContact,
-    /// `touchedWhileMoving` of the water tracker: a move since the last fluid update passed
-    /// water (`visitedFluidDuringMovement`), so the fall distance multiplier is zero.
-    pub water_touched_while_moving: bool,
-    /// Portal cooldown, the portal the player stands in and the end credits.
-    pub portal: crate::portal::PortalState,
-    /// The player's box at the end of the last tick, for portals touched on the way.
-    last_box: Option<soulshale_base::Aabb>,
-    /// `attackStrengthTicker`.
-    pub attack_ticker: i32,
-    /// `takeXpDelay`: ticks until the next experience orb can be taken.
-    pub take_xp_delay: i32,
-    /// `lastLevelUpTime`: the tick of the last level-up sound.
-    pub last_level_up_time: i32,
-    /// Bukkit's `oldLevel`: the level its `PlayerLevelChangeEvent` last saw (-1: none yet).
-    pub old_level: i32,
-    /// `activeEffects` with their attribute modifiers.
-    pub effects: crate::effect::ActiveEffects,
-    /// `wardenSpawnTracker`.
-    pub warden_spawn_tracker: crate::block::sculk_shrieker::WardenSpawnTracker,
-    /// The positions of the distance triggers.
-    pub tracking: crate::advancements::tracking::Tracking,
-    /// `moveDist` and `nextStep`: when the next step makes a sound and a vibration.
-    pub move_dist: f32,
-    pub next_step: f32,
-    /// `crystalSoundIntensity` and `lastCrystalSoundPlayTick` (the amethyst chime of steps).
-    pub crystal_intensity: f32,
-    pub last_crystal_tick: i32,
-    /// Game events of the player's moves (`STEP`, `SWIM`, `HIT_GROUND`) for the world to
-    /// post: event, position and the affected block.
-    pub game_events: Vec<(u16, Vec3, Option<soulshale_data::block::BlockState>)>,
-    /// World changes of the player's contact with blocks (trampled farmland, redstone ore
-    /// stepped on) for the world to apply.
-    pub world_actions: Vec<crate::mob::WorldAction>,
-    /// Frost Walker and Soul Speed (`lastPos`, active location-based effects).
-    pub location: crate::enchant::location::LocationState,
-    /// The equipment's and the location-based enchantments' attribute modifiers as last sent
-    /// to the client (`collectEquipmentChanges`).
-    pub equipment_modifiers: crate::effect::attribute::Modifiers,
-    /// The attribute instances a command or plugin changed (`AttributeMap`): their base
-    /// values and permanent modifiers, saved as `attributes`; the values live in the effects'
-    /// modifiers.
-    pub attributes: crate::mob::entity_nbt::NbtAttributes,
-    /// The location-based modifiers changed: the attributes are synced again.
-    pub equipment_dirty: bool,
-    /// Whether the interaction ranges carry the creative mode modifiers as last sent; `None`
-    /// before the player's first tick created their instances.
-    pub creative_ranges: Option<bool>,
-    /// The movement speed instance exists (created in the player's first `aiStep`).
-    pub speed_instance: bool,
-    /// The sprinting speed modifier as last sent, and the client's sprint toggles counted
-    /// then (`setSprinting` removes and adds it, which syncs the movement speed).
-    pub sprint_modifier: (bool, u32),
-    /// The attribute changes of the player's effects this tick, for the tracking to send with
-    /// its other dirty attributes (`sendDirtyEntityData`).
-    pub attribute_updates: Vec<soulshale_protocol::packets::play::clientbound::UpdateAttributes>,
-    /// `teleport_randomly` effects (diameter, directional particles) of a death protection
-    /// used in a hurt, applied with the entities next ([`crate::player::chorus::
-    /// apply_pending_teleports`]).
-    pub pending_teleports: Vec<(f32, bool)>,
-    /// `getTicksFrozen` and `isInPowderSnow`.
-    pub ticks_frozen: i32,
-    pub in_powder_snow: bool,
-    /// The `ticks_frozen` clients last saw (`DATA_TICKS_FROZEN`).
-    pub synced_ticks_frozen: i32,
-    /// `lastHurtMob` with the tick it was hit (`lastHurtMobTimestamp`).
-    pub last_hurt_mob: Option<(soulshale_world::entity::EntityId, i32)>,
-    /// `swingState`: the ticks of the running swing and its duration.
-    pub swing: Option<(i32, i32)>,
-    /// `spawnExtraParticlesOnFall`: the next landing bursts block particles (mace smash).
-    pub spawn_extra_particles_on_fall: bool,
-    /// `lastHurtByMob` with the tick it hit (`lastHurtByMobTimestamp`).
-    pub last_hurt_by_mob: Option<(soulshale_world::entity::EntityId, i32)>,
-    /// The UUID of `lastHurtByMob` (its `EntityReference`): saved also while the mob is gone.
-    pub last_hurt_by_mob_uuid: u128,
-    /// `lastHurtByPlayer` with the ticks it is still remembered (`lastHurtByPlayerMemoryTime`).
-    pub last_hurt_by_player: Option<(soulshale_world::entity::EntityId, i32)>,
-    /// The display names of `lastHurtByMob` and `lastHurtByPlayer` (`getKillCredit` of the
-    /// death message).
-    pub last_hurt_by_names: (Option<Component>, Option<Component>),
-    /// The item in use (`useItem`): its hand and the ticks it has been used.
-    pub using_item: Option<crate::player::using::UsingItem>,
-    /// `recentKineticEnemies`: the entities the spear in use hit, with the game time.
-    pub stabbed: Vec<(soulshale_world::entity::EntityId, i64)>,
-    /// A hit blocked by the item in use whose attacker reacts itself
-    /// ([`DamageSource::own_blocked_by_item`]): whether it was fully blocked.
-    pub blocked_by_item: Option<bool>,
-    /// The player's own random (`Entity.random`).
-    pub random: LegacyRandom,
-    /// `cooldowns`.
-    pub cooldowns: crate::player::cooldowns::ItemCooldowns,
-    /// The map ids in the inventory at the last inventory tick.
-    pub carried_maps: Vec<i32>,
-    /// The item in the main hand at the last tick (`lastItemInMainHand`).
-    pub last_main_hand_item: u16,
-    /// `Abilities.flying`: the player flies (creative or spectator flight).
-    pub flying: bool,
-    /// The other `Abilities`.
-    pub abilities: Abilities,
-    /// A plugin's own time of the player (Bukkit's `setPlayerTime`; the server's player list
-    /// sends it).
-    pub own_time: Option<PlayerTime>,
-    /// A plugin's own weather of the player (Bukkit's `setPlayerWeather`): downfall or clear.
-    pub own_weather: Option<bool>,
-    /// `raidOmenPosition` and what the omen effects see of villages and raids.
-    pub raid_omen: crate::raid::PlayerOmen,
-    /// The server moves the player itself (`canSimulateMovement` for a player no client
-    /// moves: the parity scenarios' mock players), see [`simulate_travel`].
-    pub simulate_movement: bool,
-    /// `yBodyRot`: turned every tick towards the walk direction and the head (`tickHeadTurn`).
-    pub y_body_rot: f32,
-    /// `hurtDir`: where the camera last tilted from a hit ([`body::indicate_damage`]).
-    pub hurt_dir: f32,
-    /// `horizontalCollision` of the last server-side move.
-    pub(crate) horizontal_collision: bool,
-    /// `fallFlyTicks`: ticks gliding.
-    pub fall_fly_ticks: i32,
-    /// `Player.fishing`: the player's bobber.
-    pub fishing: Option<EntityId>,
-    /// `currentImpulseImpactPos`: the fall damage of the current impulse (a mace smash)
-    /// counts from here.
-    pub impulse_impact: Option<Vec3>,
-    /// `currentImpulseContextResetGraceTime`.
-    pub impulse_grace: i32,
-    /// `autoSpinAttackTicks`, `autoSpinAttackDmg` and `autoSpinAttackItemStack` of a riptide.
-    pub spin_attack: Option<crate::trident::SpinAttack>,
-    /// How far `Player.travel` moves a player its client moves in this tick's `aiStep`
-    /// ([`do_tick_ai`]): Vanilla pushes and touches the entities from there, then
-    /// `tickPlayer` puts the player back where its client has it.
-    pub server_step: Vec3,
-    /// `mainSupportingBlockPos` and `onGroundNoBlocks`: checked by every move that sets the
-    /// ground state (the client's moves, the server's own vertical moves), read by
-    /// `getOnPos` (step sounds, sprint particles, fall damage, friction).
-    pub supporting: crate::mob::supporting::SupportingBlock,
-    /// A plugin decided at the last death whether the inventory stays (else the game rule at
-    /// the respawn decides, as in Vanilla).
-    pub keep_inventory_override: Option<bool>,
-    /// `Entity.lastKnownPosition`: where `computeSpeed` saw the player last.
-    pub last_known_pos: Option<Vec3>,
-    /// `Entity.lastKnownSpeed`: the movement between the starts of the last two base ticks
-    /// (`hasMovedHorizontallyRecently`).
-    pub known_speed: Vec3,
-    first_tick: bool,
-    sent: Sent,
-    recorded: Recorded,
-}
-
-/// `ServerPlayer.lastRecorded*`: the values the built-in score criteria got last.
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Recorded {
-    health: f32,
-    food: i32,
-    air: i32,
-    armor: i32,
-    experience: i32,
-    level: i32,
 }
 
 impl Default for Recorded {
@@ -576,22 +316,6 @@ impl Default for Recorded {
             level: i32::MIN,
         }
     }
-}
-
-/// `ServerPlayer.RespawnConfig`: a respawn position (`LevelData.RespawnData`) and whether it
-/// is kept without a bed or anchor there.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RespawnConfig {
-    /// `dimension`.
-    pub dimension: String,
-    /// `pos`.
-    pub pos: BlockPos,
-    /// `yaw`, wrapped to -180..180.
-    pub yaw: f32,
-    /// `pitch`, -90..90.
-    pub pitch: f32,
-    /// `forced`.
-    pub forced: bool,
 }
 
 impl RespawnConfig {
@@ -612,7 +336,7 @@ impl RespawnConfig {
             pos: BlockPos::new(*x, *y, *z),
             yaw,
             pitch,
-            forced: matches!(data.get("forced"), Some(Tag::Byte(b)) if *b != 0),
+            forced: data.get_bool_or("forced", false),
         })
     }
 
@@ -633,53 +357,13 @@ impl RespawnConfig {
     }
 }
 
-/// What the survival logic reads and writes besides the player.
-pub struct Env<'a> {
-    pub types: &'a DamageTypes,
-    pub facts: &'a BlockFacts,
-    pub blocks: &'a dyn BlockAccess,
-    pub rules: &'a GameRules,
-    pub difficulty: Difficulty,
-    pub game_time: i64,
-    /// The world's lowest block.
-    pub min_y: i32,
-    /// The world's void damage (Paper's settings).
-    pub void_damage: crate::level::VoidDamage,
-    /// `logicalHeight` of the world's dimension type.
-    pub logical_height: i32,
-    /// The world's dimension, e.g. `minecraft:overworld`.
-    pub dimension: &'a str,
-    /// `Level.isRainingAt`.
-    pub raining_at: &'a dyn Fn(BlockPos) -> bool,
-    /// The world border, where players take `outsideBorder` damage.
-    pub border: Option<&'a crate::level::border::WorldBorder>,
-    /// An End gateway at the position takes a player: `false` while it cools down, else it
-    /// starts its cooldown (`TheEndGatewayBlockEntity.triggerCooldown`).
-    pub enter_gateway: &'a mut dyn FnMut(BlockPos) -> bool,
-    pub random: &'a mut LegacyRandom,
-    pub out: &'a mut Vec<Effect>,
-    /// Plugin hooks (damage).
-    pub hooks: &'a dyn crate::hooks::GameHooks,
-    /// What plugins may read during these hooks.
-    pub hook_world: crate::hooks::HookWorld<'a>,
-    /// The world lent to the players' ticks ([`with_player`]): the plugins' damage and death
-    /// events of the ticking player borrow it back. `None`: they see [`Self::hook_world`].
-    pub lend: Option<&'a mut PlayerLend<'a>>,
-    /// `Player.getDisplayName` by name and UUID: the name in its team's format.
-    pub display_name: &'a dyn Fn(&str, u128) -> Component,
-    /// `Entity.getTeam` by score holder (a player's name, another entity's UUID string): its
-    /// scoreboard team.
-    pub entity_team: &'a dyn Fn(&str) -> Option<crate::scoreboard::TeamFacts>,
-    /// What the players' ticks ask of the blocks, worked out ahead by player row
-    /// ([`PlayerAhead::work_out`]); empty: none.
-    pub ahead: &'a [PlayerAhead],
-}
-
 impl Env<'_> {
     /// This environment for a while with `lend` as its lent world ([`lend_player`]).
     pub fn with_lend<'b>(&'b mut self, lend: &'b mut PlayerLend<'b>) -> Env<'b> {
         Env {
             types: self.types,
+            data: self.data,
+            seeds: self.seeds,
             facts: self.facts,
             blocks: self.blocks,
             rules: self.rules,
@@ -714,51 +398,6 @@ impl std::fmt::Debug for Env<'_> {
     }
 }
 
-/// One accepted client move (`handlePlayerPositionChange`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MoveRecord {
-    /// Position before the move.
-    pub from: Vec3,
-    /// Position after the move.
-    pub to: Vec3,
-    /// On ground before the move.
-    pub was_on_ground: bool,
-    /// On ground as the client reports it now.
-    pub on_ground: bool,
-    /// The target is above the last good position.
-    pub moved_upwards: bool,
-    /// The move passed the collision checks; a rejected move ("moved wrongly", into a block)
-    /// sent the player back to `from` (`to == from`).
-    pub accepted: bool,
-    /// `isSprinting` when the packet came (not after a later `STOP_SPRINTING` of the batch).
-    pub sprinting: bool,
-    /// The yaw before the packet turned the player: `jumpFromGround` comes before the move
-    /// takes the packet's rotation, so a sprint jump pushes along the earlier look.
-    pub y_rot: f32,
-    /// The server's collision move of the packet (`Entity.move(MoverType.PLAYER)`), also of a
-    /// rejected one; `None` without one (no physics, no blocks or no movement check).
-    pub collision: Option<MoveCollision>,
-    /// `getKnownMovement` while the packet is handled: the client's movement before this move
-    /// (`handlePlayerKnownMovement` comes after the fall check), the motion a teleport of the
-    /// move's effects (farmland trampled by its landing) starts from.
-    pub known_movement: Vec3,
-}
-
-/// `Entity.move(MoverType.PLAYER, delta)` of a move packet: where the collision took the
-/// player, the collided movement and, for a move with a vertical part (only that sets the
-/// ground state before the client's, `setOnGroundWithMovement`), `verticalCollisionBelow`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct MoveCollision {
-    /// The position after the collision move.
-    pub to: Vec3,
-    /// The collided movement.
-    pub movement: Vec3,
-    /// The move had a vertical part (`movedVertically`).
-    pub vertical: bool,
-    /// `verticalCollisionBelow`: the move landed on something.
-    pub below: bool,
-}
-
 pub(crate) fn block_pos(v: Vec3) -> BlockPos {
     BlockPos::new(
         soulshale_base::math::floor(v.x),
@@ -781,6 +420,15 @@ fn int(data: &Compound, key: &str) -> Option<i32> {
 }
 
 impl Survival {
+    /// Recover the box for item and orb pickup after the pose update.
+    pub fn touch_box(&self, mut aabb: soulshale_base::Aabb) -> soulshale_base::Aabb {
+        if self.touch_height > 0.0 {
+            aabb.max_y = aabb.min_y + f64::from(self.touch_height);
+        }
+        let step = self.server_step;
+        aabb.offset(step.x, step.y, step.z)
+    }
+
     /// `isDeadOrDying`.
     pub fn is_dead_or_dying(&self) -> bool {
         self.health <= 0.0
@@ -806,7 +454,7 @@ impl Survival {
             return MAX_HEALTH;
         }
         self.effects.attribute(
-            crate::effect::attribute::Attribute::MAX_HEALTH,
+            crate::status::attribute::Attribute::MAX_HEALTH,
             f64::from(MAX_HEALTH),
         ) as f32
     }
@@ -814,7 +462,7 @@ impl Survival {
     /// `getMaxAbsorption`.
     pub fn max_absorption(&self) -> f32 {
         self.effects
-            .attribute(crate::effect::attribute::Attribute::MAX_ABSORPTION, 0.0) as f32
+            .attribute(crate::status::attribute::Attribute::MAX_ABSORPTION, 0.0) as f32
     }
 
     /// Reads the survival fields of a player data file.
@@ -849,7 +497,7 @@ impl Survival {
             resend: false,
         };
         s.score = int(data, "Score").unwrap_or(0);
-        s.origin = crate::paper_extra::load_origin(data);
+        s.origin = crate::state::plugin_state::load_origin(data);
         if let Some(Tag::Compound(abilities)) = data.get("abilities") {
             (s.abilities, s.flying) = Abilities::load(abilities);
             // `Player.readAdditionalSaveData`: the walking speed is the movement speed base.
@@ -858,15 +506,14 @@ impl Survival {
         s.warden_spawn_tracker = crate::block::sculk_shrieker::WardenSpawnTracker::load(
             data.get("warden_spawn_tracker"),
         );
-        s.portal = crate::portal::PortalState::load(data);
+        s.portal = crate::state::portal::PortalState::load(data);
         if let Some(Tag::IntArray(v)) = data.get("raid_omen_position")
             && let [x, y, z] = v.as_slice()
         {
             s.raid_omen.position = Some(BlockPos::new(*x, *y, *z));
         }
         s.tracking = crate::advancements::tracking::Tracking::load(data);
-        s.spawn_extra_particles_on_fall =
-            matches!(data.get("spawn_extra_particles_on_fall"), Some(Tag::Byte(b)) if *b != 0);
+        s.spawn_extra_particles_on_fall = data.get_bool_or("spawn_extra_particles_on_fall", false);
         if let Some(Tag::Compound(loc)) = data.get("LastDeathLocation")
             && let (Some(Tag::String(dim)), Some(Tag::IntArray(pos))) =
                 (loc.get("dimension"), loc.get("pos"))
@@ -953,7 +600,7 @@ impl Survival {
         out.insert("XpTotal", Tag::Int(self.xp.total));
         out.insert("XpSeed", Tag::Int(self.xp.seed));
         out.insert("Score", Tag::Int(self.score));
-        crate::paper_extra::save_origin(self.origin, out);
+        crate::state::plugin_state::save_origin(self.origin, out);
         out.insert(
             "warden_spawn_tracker",
             Tag::Compound(self.warden_spawn_tracker.save()),
@@ -1053,7 +700,7 @@ impl Survival {
 
     /// `getAttribute(MOVEMENT_SPEED).setBaseValue(speed)` of a loaded player.
     fn set_movement_speed_base(&mut self, speed: f32) {
-        use crate::effect::attribute::Attribute;
+        use crate::status::attribute::Attribute;
         use soulshale_data::entity::ids;
         let a = Attribute::MOVEMENT_SPEED;
         let base = a.sanitize(f64::from(speed));
@@ -1074,7 +721,7 @@ impl Survival {
     /// modifiers, kept for the save.
     fn load_attributes(&mut self, tag: Option<&Tag>) {
         use soulshale_data::entity::ids;
-        for a in crate::mob::entity_nbt::read_attributes(ids::PLAYER, tag) {
+        for a in Game::entity_nbt_read_attributes(ids::PLAYER, tag) {
             let base = a.attribute.sanitize(a.base);
             if base.to_bits() != a.attribute.base_of(ids::PLAYER).to_bits() {
                 self.effects.modifiers.set_base(a.attribute, base);
@@ -1135,7 +782,7 @@ impl Survival {
     /// before in `LivingEntity.tick`).
     pub fn changed_criteria(
         &mut self,
-        equipment: Option<&crate::effect::attribute::Modifiers>,
+        equipment: Option<&crate::status::attribute::Modifiers>,
     ) -> Vec<(CriteriaKind, i32)> {
         let mut out = Vec::new();
         let r = &mut self.recorded;
@@ -1147,13 +794,13 @@ impl Survival {
         }
         // `getArmorValue`: `Mth.floor` of the armour attribute with the equipment's modifiers.
         let base =
-            crate::effect::attribute::Attribute::ARMOR.base_of(soulshale_data::entity::ids::PLAYER);
+            crate::status::attribute::Attribute::ARMOR.base_of(soulshale_data::entity::ids::PLAYER);
         let armor = self
             .effects
             .modifiers
             .value_with(
                 equipment.unwrap_or(&self.equipment_modifiers),
-                crate::effect::attribute::Attribute::ARMOR,
+                crate::status::attribute::Attribute::ARMOR,
                 base,
             )
             .floor() as i32;
@@ -1187,7 +834,7 @@ impl Survival {
     }
 
     /// `doTick`'s packets: `set_health` and `set_experience` when they changed.
-    pub fn sync(&mut self, sink: &dyn crate::player::PacketSink) {
+    pub fn sync(&mut self, sink: &dyn crate::sink::PacketSink) {
         let saturation_zero = self.food.saturation == 0.0;
         if self.health != self.sent.health
             || self.sent.food != self.food.food_level
@@ -1206,7 +853,7 @@ impl Survival {
     }
 
     /// `doTick`'s `set_experience` when the total experience changed or a change forced it.
-    pub fn sync_experience(&mut self, sink: &dyn crate::player::PacketSink) {
+    pub fn sync_experience(&mut self, sink: &dyn crate::sink::PacketSink) {
         if std::mem::take(&mut self.xp.resend) || self.xp.total != self.sent.exp {
             self.sent.exp = self.xp.total;
             sink.send(&SetExperience {

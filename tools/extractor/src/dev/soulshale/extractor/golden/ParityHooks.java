@@ -97,6 +97,11 @@ public final class ParityHooks {
     return RandomSource.create(scenario ? SHUFFLE_SEED : seed);
   }
 
+  /** PlayerSpawnFinder uses thread-local randomness outside the unique seed stream. */
+  public static synchronized RandomSource spawnRandom() {
+    return scenario ? RandomSource.create(SHUFFLE_SEED) : RandomSource.createThreadLocalInstance();
+  }
+
   /**
    * Replaces {@code RandomSource.create()} in the {@code Raid} constructors: once the entity seed
    * stream runs, a raid's random is seeded with its next value (Soulshale's {@code Raid::new}
@@ -197,6 +202,10 @@ public final class ParityHooks {
   /** From now on, new entities take their seeds from a stream seeded with {@code seed}. */
   public static synchronized void startStream(long seed) {
     stream = RandomSource.create(seed);
+  }
+
+  public static synchronized void stopStream() {
+    stream = null;
   }
 
   /**

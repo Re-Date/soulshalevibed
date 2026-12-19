@@ -25,6 +25,16 @@ use crate::api::{Error, HostCall, Result, world_handle};
 use crate::context::CallCtx;
 
 impl WorldsHost for HostCall<'_> {
+    fn save_now(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle, flush: bool) -> Result<()> {
+        ctx.exclusive()?.save_now(world, flush).map_err(Error::from)
+    }
+
+    fn unload_now(&self, ctx: &mut CallCtx<'_, '_>, world: WorldHandle, save: bool) -> Result<()> {
+        ctx.exclusive()?
+            .unload_now(world, save)
+            .map_err(Error::from)
+    }
+
     fn open(&self, ctx: &mut CallCtx<'_, '_>, spec: &WorldCreate) -> Result<WorldHandle> {
         if (spec.size as usize) < std::mem::offset_of!(WorldCreate, dimension_type)
             || spec.environment > environment::THE_END
@@ -65,12 +75,7 @@ impl WorldsHost for HostCall<'_> {
                 .map(|index| world_handle(server.api(), index))
                 .map_err(Error::from);
         }
-        // Without the worlds lent: created or loaded by the server in its next phase.
-        <dyn crate::api::Server as WorldsGlobal>::create(
-            server.api(),
-            &crate::api::Caller::new(self.plugin),
-            spec,
-        )
+        Err(Error::wrong_owner())
     }
 }
 

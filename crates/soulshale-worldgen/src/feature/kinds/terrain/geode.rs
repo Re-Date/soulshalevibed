@@ -4,9 +4,10 @@ use serde_json::Value;
 use soulshale_base::jcast;
 use soulshale_base::random::{LegacyRandom, RandomSource};
 use soulshale_base::{BlockPos, Direction};
+use soulshale_data::block::property::{FACING, WATERLOGGED};
 use soulshale_data::block::{BlockState, ids};
 
-use super::{direction_name, is, is_source, safe_set_block, schedule_fluid_tick};
+use super::{is, is_source, safe_set_block, schedule_fluid_tick};
 use crate::Error;
 use crate::blocks::BlockSet;
 use crate::blocks::parse_block_state;
@@ -17,6 +18,7 @@ use crate::feature::{
 };
 use crate::noise::{Noise, NormalNoise, Normalization};
 use crate::random::AnyRandom;
+use crate::volume::DensityVolume;
 
 /// `GeodeBlockSettings`.
 #[derive(Debug)]
@@ -118,6 +120,26 @@ fn geode_noise(seed: i64) -> Noise {
     let base_amplitude = old_factor / new_factor;
     let parameters = NormalNoise::new(base_amplitude, -4, 1, Normalization::Enabled, Vec::new());
     parameters.create(&mut AnyRandom::Legacy(LegacyRandom::new(seed)))
+}
+
+impl GeodeFeature {
+    /// The noise of the geode's whole box at `origin` in one batch: the same values as `get`
+    /// per block, in the returned volume's index order.
+    fn box_noise(&self, origin: BlockPos) -> (DensityVolume, Vec<f32>) {
+        let (min, max) = (self.min_gen_offset, self.max_gen_offset);
+        let size = max - min + 1;
+        let volume = DensityVolume::new(
+            size,
+            size,
+            size,
+            origin.x + min,
+            origin.y + min,
+            origin.z + min,
+        );
+        let mut noise = vec![0.0_f32; volume.len()];
+        self.noise.add_to_volume(&mut noise, &volume, 1.0, 1.0, 1.0);
+        (volume, noise)
+    }
 }
 
 impl FeatureType for GeodeFeature {
@@ -252,13 +274,15 @@ impl FeatureType for GeodeFeature {
         let cannot_replace = &self.blocks.cannot_replace;
         let can_replace = |s: BlockState| !cannot_replace.contains(s);
         let (min, max) = (self.min_gen_offset, self.max_gen_offset);
+        let (volume, box_noise) = self.box_noise(origin);
         for z in origin.z + min..=origin.z + max {
             for y in origin.y + min..=origin.y + max {
                 for x in origin.x + min..=origin.x + max {
                     let pos = BlockPos::new(x, y, z);
-                    let noise_offset =
-                        f64::from(self.noise.get(f64::from(x), f64::from(y), f64::from(z)))
-                            * self.noise_multiplier;
+                    let noise_offset = f64::from(
+                        box_noise
+                            [volume.index(x - volume.min_x, y - volume.min_y, z - volume.min_z)],
+                    ) * self.noise_multiplier;
                     let mut dist_sum_shell = 0.0;
                     for &(point, offset) in &points {
                         dist_sum_shell +=
@@ -318,17 +342,13 @@ impl FeatureType for GeodeFeature {
             let mut state =
                 placements[jcast::index(random.next_int_bounded(jcast::len(placements.len())))];
             for direction in Direction::ALL {
-                if let Some(facing) = state.with("facing", direction_name(direction)) {
+                if let Some(facing) = state.with(FACING, direction) {
                     state = facing;
                 }
                 let place_pos = crystal.relative(direction);
                 let place_state = level.block(place_pos);
-                let waterlogged = if is_source(place_state.fluid_state()) {
-                    "true"
-                } else {
-                    "false"
-                };
-                if let Some(s) = state.with("waterlogged", waterlogged) {
+                let waterlogged = is_source(place_state.fluid_state());
+                if let Some(s) = state.with(WATERLOGGED, waterlogged) {
                     state = s;
                 }
                 if can_cluster_grow_at_state(place_state) {

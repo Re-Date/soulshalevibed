@@ -1,6 +1,8 @@
 //! The plugin events of dispensers (`BLOCK_FAILED_DISPENSE`, `BLOCK_PRE_DISPENSE`,
 //! `BLOCK_SHEAR_ENTITY`, `TNT_PRIME` by a dispenser), fired only when a plugin listens.
 
+use crate::actions::{Game, MobShear};
+
 use crate::hooks::EventKind;
 use soulshale_base::BlockPos;
 use soulshale_data::block::BlockState;
@@ -8,7 +10,7 @@ use soulshale_world::entity::EntityId;
 
 use crate::block::hook_events;
 use crate::item::ItemStack;
-use crate::level::Level;
+use crate::state::Level;
 
 /// `BLOCK_FAILED_DISPENSE` (Paper's `BlockFailedDispenseEvent`): the dispenser is empty.
 pub(super) fn failed(level: &Level, pos: BlockPos, state: BlockState) {
@@ -61,7 +63,7 @@ pub(super) fn may_shear(
         level
             .entities
             .mob(id)
-            .is_some_and(crate::mob::fam::shear::ready)
+            .is_some_and(|m| Game::shear_ready(level.game_data(), m))
     }) else {
         return true;
     };

@@ -305,7 +305,7 @@ pub fn read_data(raw: &[u8], kind: &str) -> Data {
                 }
                 Ok(_) => r.i64().map(|v| {
                     if index == 14 {
-                        let p = soulshale_protocol::types::BlockPos::unpack(v);
+                        let p = soulshale_protocol::types::BlockPos::from_long(v);
                         d.sleeping_pos = Some(Some([p.x, p.y, p.z]));
                     }
                 }),
@@ -519,8 +519,7 @@ const EFFECT_NAMES: &[&str] = &[
 pub fn java_effect(bedrock: i32) -> Option<i32> {
     let i = usize::try_from(bedrock.checked_sub(1)?).ok()?;
     let java = EFFECT_NAMES.get(i)?;
-    let id = soulshale_data::registry::Registry::by_name("minecraft:mob_effect")?
-        .id(&format!("minecraft:{java}"))?;
+    let id = soulshale_data::registry::Registry::by_name("minecraft:mob_effect")?.id(java)?;
     Some(i32::from(id))
 }
 

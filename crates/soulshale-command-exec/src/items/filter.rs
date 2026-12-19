@@ -9,7 +9,7 @@ use soulshale_command::error::CommandError;
 use soulshale_command::{
     Arg as ErrArg, Args, GameValue, ItemPredicateArg, ItemTest, ResourceOrTag,
 };
-use soulshale_data::registry::{DATA_COMPONENT_TYPE, ITEM};
+use soulshale_data::registry::{DATA_COMPONENT_TYPE, HolderSetRef, ITEM, qualify};
 use soulshale_game::entities::Entities;
 use soulshale_game::inventory::SADDLE;
 use soulshale_game::item::{self, ItemStack};
@@ -119,14 +119,6 @@ fn int_bounds(tag: &Tag) -> Option<IntBounds> {
     })
 }
 
-fn qualified(name: &str) -> String {
-    if name.contains(':') {
-        name.to_owned()
-    } else {
-        format!("minecraft:{name}")
-    }
-}
-
 fn malformed(kind: &str, name: &str) -> CommandError {
     error(
         if kind == "component" {
@@ -155,21 +147,21 @@ fn component_type(name: &str) -> Result<u16, CommandError> {
 
 /// The enchantment ids of a holder set (an id, `#tag` or a list).
 fn enchantment_set(tag: &Tag, env: &Env<'_>) -> Option<Vec<u32>> {
-    let data = soulshale_game::player::play::game_data()?;
-    let id = |name: &str| data.enchantments.get(&qualified(name)).copied();
+    let data = env.level.game_data()?;
+    let id = |name: &str| data.enchantment_id(&qualify(name));
     match tag {
-        Tag::String(s) => match s.strip_prefix('#') {
-            Some(t) => Some(
+        Tag::String(s) => match HolderSetRef::parse(s) {
+            HolderSetRef::Tag(t) => Some(
                 env.global
                     .systems
                     .game
                     .tags()
                     .get("minecraft:enchantment")
-                    .and_then(|tags| tags.get(&qualified(t)))
+                    .and_then(|tags| tags.get(&*t))
                     .map(|members| members.iter().filter_map(|m| id(m)).collect())
                     .unwrap_or_default(),
             ),
-            None => Some(vec![id(s)?]),
+            HolderSetRef::Id(name) => Some(vec![id(&name)?]),
         },
         Tag::List(l) => {
             l.0.iter()
@@ -186,23 +178,23 @@ fn enchantment_set(tag: &Tag, env: &Env<'_>) -> Option<Vec<u32>> {
 fn check(test: &ItemTest, env: &Env<'_>) -> Result<ItemCheck, CommandError> {
     Ok(match test {
         ItemTest::Not(t) => ItemCheck::Not(Box::new(check(t, env)?)),
-        ItemTest::Has(name) if qualified(name) == "minecraft:count" => {
+        ItemTest::Has(name) if qualify(name) == "minecraft:count" => {
             ItemCheck::Count(IntBounds::default())
         }
-        ItemTest::Has(name) => ItemCheck::Has(component_type(&qualified(name))?),
+        ItemTest::Has(name) => ItemCheck::Has(component_type(&qualify(name))?),
         ItemTest::Equals(name, value) => {
-            let name = qualified(name);
+            let name = qualify(name);
             if name == "minecraft:count" {
                 ItemCheck::Count(int_bounds(value).ok_or_else(|| malformed("component", &name))?)
             } else {
                 let t = component_type(&name)?;
-                let wire = soulshale_game::item_nbt::component_from_nbt(t, value)
+                let wire = soulshale_item::item_nbt::component_from_nbt(t, value)
                     .ok_or_else(|| malformed("component", &name))?;
                 ItemCheck::Equals(t, wire)
             }
         }
         ItemTest::Matches(name, value) => {
-            let name = qualified(name);
+            let name = qualify(name).into_owned();
             let bad = || malformed("predicate", &name);
             match name.as_str() {
                 "minecraft:count" => ItemCheck::Count(int_bounds(value).ok_or_else(bad)?),
@@ -287,15 +279,15 @@ fn check(test: &ItemTest, env: &Env<'_>) -> Result<ItemCheck, CommandError> {
 
 /// The effective wire value of a component: the patch, else the item's default.
 pub fn effective_component(stack: &ItemStack, type_id: u16) -> Option<Box<[u8]>> {
-    soulshale_game::item_nbt::effective_component(stack, type_id).map(|v| v.into_owned().into())
+    soulshale_item::item_nbt::effective_component(stack, type_id).map(|v| v.into_owned().into())
 }
 
 impl ItemCheck {
-    fn matches(&self, stack: &ItemStack) -> bool {
+    fn matches(&self, data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
         match self {
-            ItemCheck::Not(t) => !t.matches(stack),
+            ItemCheck::Not(t) => !t.matches(data, stack),
             ItemCheck::Count(b) => b.matches(i64::from(stack.count)),
-            ItemCheck::Full(p, tags) => p.test(stack, &TagWorld(tags)),
+            ItemCheck::Full(p, tags) => p.test(data, stack, &TagWorld(tags)),
             ItemCheck::Has(t) => effective_component(stack, *t).is_some(),
             ItemCheck::Equals(t, wire) => {
                 effective_component(stack, *t).is_some_and(|v| v == *wire)
@@ -313,7 +305,7 @@ impl ItemCheck {
                 let actual = DATA_COMPONENT_TYPE
                     .id("minecraft:custom_data")
                     .and_then(|t| Some((t, stack.component(t)?)))
-                    .and_then(|(t, v)| soulshale_game::item_nbt::component_to_nbt(t, v));
+                    .and_then(|(t, v)| soulshale_item::item_nbt::component_to_nbt(t, v));
                 let empty = Compound::new();
                 let actual = match &actual {
                     Some(Tag::Compound(c)) => c,
@@ -345,13 +337,13 @@ impl ItemCheck {
 
 impl ItemFilter {
     /// Whether a non-empty stack matches.
-    pub fn matches(&self, stack: &ItemStack) -> bool {
+    pub fn matches(&self, data: Option<&soulshale_gamedata::GameData>, stack: &ItemStack) -> bool {
         !stack.is_empty()
             && self.items.as_ref().is_none_or(|a| a.contains(&stack.item))
             && self
                 .tests
                 .iter()
-                .all(|group| group.iter().any(|t| t.matches(stack)))
+                .all(|group| group.iter().any(|t| t.matches(data, stack)))
     }
 }
 
@@ -394,6 +386,7 @@ pub fn accepted_items_of(
 /// `Inventory.clearOrCountMatchingItems`: the inventory, the crafting grid and the carried
 /// stack; `max` < 0 removes all.
 fn clear_player(
+    data: Option<&soulshale_gamedata::GameData>,
     entities: &mut Entities,
     id: EntityId,
     accepted: &ItemFilter,
@@ -405,7 +398,7 @@ fn clear_player(
     };
     let mut count = 0i32;
     let mut take = |stack: &mut ItemStack| {
-        if !accepted.matches(stack) {
+        if !accepted.matches(data, stack) {
             return;
         }
         if counting {
@@ -451,12 +444,28 @@ pub fn clear(args: &Args, source: &CommandSource, env: &mut Env<'_>) -> Result<i
     let mut tracker = Tracker::<Component>::default();
     for player in &players {
         let count = if let Some((level, id)) = env.target_level(player) {
-            clear_player(&mut level.entities, id, &accepted, counting, max)
+            let data = level.game_data_arc().cloned();
+            clear_player(
+                data.as_deref(),
+                &mut level.entities,
+                id,
+                &accepted,
+                counting,
+                max,
+            )
         } else {
             if !counting {
                 let accepted = accepted.clone();
                 on_player(env, player, move |level, id| {
-                    clear_player(&mut level.entities, id, &accepted, false, max);
+                    let data = level.game_data_arc().cloned();
+                    clear_player(
+                        data.as_deref(),
+                        &mut level.entities,
+                        id,
+                        &accepted,
+                        false,
+                        max,
+                    );
                 });
             }
             0

@@ -191,6 +191,13 @@ impl PlayersGlobal for Services {
         Ok(())
     }
 
+    fn hidden_by_default(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&AbiUuid)) -> Result<()> {
+        for uuid in self.live()?.parts().roster.players.hidden_by_default() {
+            out(&AbiUuid::from_u128(uuid.0));
+        }
+        Ok(())
+    }
+
     fn online(&self, _caller: &Caller<'_>, out: &mut dyn FnMut(&AbiUuid)) -> Result<()> {
         for uuid in self.live()?.parts().roster.players.uuids() {
             out(&AbiUuid::from_u128(uuid.0));
@@ -496,7 +503,14 @@ impl PlayersGlobal for Services {
         let player = player.to_u128();
         let cause = soulshale_abi::events::teleport_cause::PLUGIN;
         let (g, rotation) = (Arc::clone(&global), (to.yaw, to.pitch));
+        let generation = to.world.generation;
+        if g.parts().world.dimensions.generation(dest) != Some(generation) {
+            return Err(Error::invalid("stale destination"));
+        }
         self.live()?.run_in_world(from, move |w| {
+            if g.parts().world.dimensions.generation(dest) != Some(generation) {
+                return;
+            }
             let frame = w.plugin_frame();
             if dest != w.id() {
                 w.teleport_to_world(player, dest, pos, Some(rotation), Some(cause));
@@ -675,8 +689,7 @@ impl PlayersGlobal for Services {
     }
 }
 
-/// `state`: the entity's part always, the player data's part (`DETAILED`) when the player's
-/// data is in the world (not while its packets are handled).
+/// Movement state from the store or the acting player's synchronous callback.
 pub(super) fn state(w: &impl ReadWorld, player: AbiUuid) -> Result<PlayerState> {
     let entities = w.entities()?;
     let id = entities
@@ -723,29 +736,30 @@ pub(super) fn state(w: &impl ReadWorld, player: AbiUuid) -> Result<PlayerState> 
         input: 0,
         teleport_id: -1,
     };
-    if let Some(p) = entities.player(id) {
-        let movement = &p.connection.movement;
-        state.flags |= player_flag::DETAILED;
-        if p.survival.flying {
-            state.flags |= player_flag::FLYING;
-        }
-        if let Some((teleport, _)) = movement.pending_teleport() {
-            state.flags |= player_flag::AWAITING_TELEPORT;
-            state.teleport_id = teleport;
-        }
-        if movement.has_client_loaded() {
-            state.flags |= player_flag::CLIENT_LOADED;
-        }
-        state.fall_distance = p.survival.fall_distance;
-        state.attack_strength =
-            soulshale_game::mob::attack::attack_strength_scale(entities, id, 0.5);
-        state.input = input_bits(p.connection.vehicle.input);
+    let (survival, connection) = if let Some(p) = entities.player(id) {
+        (
+            &p.survival,
+            soulshale_game::hooks::LentConnection::new(&p.connection, p.survival.flying),
+        )
     } else if let Some(lent) = w.lent_attributes(player.to_u128()) {
-        // The acting player, its data out of the level while its packets are handled: its
-        // keys come with the hook (anti-cheats read them in its move events).
-        state.input = input_bits(lent.input);
-        state.fall_distance = lent.fall_distance;
+        (lent.survival, lent.connection)
+    } else {
+        return Ok(state);
+    };
+    state.flags |= player_flag::DETAILED;
+    if connection.flying {
+        state.flags |= player_flag::FLYING;
     }
+    if let Some(teleport) = connection.teleport {
+        state.flags |= player_flag::AWAITING_TELEPORT;
+        state.teleport_id = teleport;
+    }
+    if connection.loaded {
+        state.flags |= player_flag::CLIENT_LOADED;
+    }
+    state.fall_distance = survival.fall_distance;
+    state.attack_strength = soulshale_game::mob::survival_attack_strength(survival, 0.5);
+    state.input = input_bits(connection.input);
     Ok(state)
 }
 
@@ -774,6 +788,9 @@ fn stat(name: &str) -> Result<soulshale_game::stats::Stat> {
 /// A statistic of a player of this world.
 pub(super) fn statistic(w: &impl ReadWorld, player: u128, name: &str) -> Result<i32> {
     let stat = stat(name)?;
+    if let Some(stats) = w.lent_attributes(player).and_then(|a| a.stats) {
+        return Ok(stats.get(stat));
+    }
     let entities = w.entities()?;
     let p = entities
         .player_by_uuid(player)
@@ -812,7 +829,7 @@ const MAX_ENTITY_OVERRIDES: usize = 65_536;
 /// drops the override; the player's views are checked again with the next tracker update.
 /// `HumanEntity.openMerchant(villager, force)`.
 fn open_merchant(w: &mut PluginWorld<'_>, player: u128, merchant: u128, force: bool) -> Result<()> {
-    use soulshale_game::mob::fam::village::merchant::{OpenTradeError, open_for_plugin};
+    use soulshale_game::mob::{OpenTradeError, open_for_plugin};
     let entities = w.0.entities();
     let player = entities
         .player_by_uuid(player)
@@ -872,7 +889,7 @@ pub(super) fn set_advancement(
 ) -> Result<()> {
     let set = w.1.parts().systems.game.advancements();
     let index = set
-        .index(&super::player_props::qualified(advancement))
+        .index(&soulshale_data::registry::qualify(advancement))
         .ok_or_else(|| Error::invalid("unknown advancement"))?;
     let criterion = if criterion.is_empty() {
         None
@@ -911,7 +928,7 @@ pub(super) fn advancement_done(
     let index = p
         .advancements
         .advancements()
-        .index(&super::player_props::qualified(advancement))
+        .index(&soulshale_data::registry::qualify(advancement))
         .ok_or_else(|| Error::invalid("unknown advancement"))?;
     Ok(p.advancements.is_done(index))
 }
@@ -924,7 +941,7 @@ fn sent_chunks(w: &impl ReadWorld, player: u128, out: &mut dyn FnMut(&i64)) -> R
         .and_then(|id| entities.player(id))
         .ok_or_else(|| Error::not_found("no such player in this world"))?;
     p.connection.chunks.for_each_sent(|pos| {
-        out(&(i64::from(pos.x) & 0xffff_ffff | i64::from(pos.z) << 32));
+        out(&pos.as_long());
     });
     Ok(())
 }
@@ -932,6 +949,17 @@ fn sent_chunks(w: &impl ReadWorld, player: u128, out: &mut dyn FnMut(&i64)) -> R
 macro_rules! players_read {
     ($ty:ty) => {
         impl PlayersRead for $ty {
+            fn spectator_target(&self, player: AbiUuid) -> Result<AbiUuid> {
+                let entities = self.entities()?;
+                entities
+                    .player_by_uuid(player.to_u128())
+                    .and_then(|id| entities.player(id))
+                    .and_then(|p| p.connection.camera)
+                    .and_then(|id| entities.store.get(id))
+                    .map(|e| AbiUuid::from_u128(e.uuid()))
+                    .ok_or_else(|| Error::not_found("no spectator target"))
+            }
+
             fn state(&self, player: AbiUuid) -> Result<PlayerState> {
                 state(self, player)
             }
@@ -977,6 +1005,25 @@ impl PlayersWrite for PluginWorld<'_> {
         super::player_profile::set_profile(self, player.to_u128(), name, properties)
     }
 
+    fn resend_inventory(&mut self, player: AbiUuid) -> Result<()> {
+        use soulshale_game::menu;
+        let level = self.0.level_mut();
+        let id = level
+            .entities
+            .player_by_uuid(player.to_u128())
+            .ok_or_else(|| Error::not_found("no such player in this world"))?;
+        menu::with_open_menu(level, id, |slots, sink| menu::send_all(slots, sink))
+            .ok_or_else(Error::wrong_owner)
+    }
+
+    fn request_respawn(&mut self, player: AbiUuid) -> Result<()> {
+        if self.0.request_respawn(player.to_u128()) {
+            Ok(())
+        } else {
+            Err(Error::not_found("no such player in this world"))
+        }
+    }
+
     fn refresh(&mut self, player: AbiUuid, respawn: bool) -> Result<()> {
         if self.0.refresh_player(player.to_u128(), respawn) {
             Ok(())
@@ -1002,10 +1049,13 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 
     fn save_live(&mut self, player: AbiUuid) -> Result<()> {
-        if self.0.save_player_data(player.to_u128()) {
-            Ok(())
-        } else {
-            Err(Error::not_found("no such player in this world"))
+        match self.0.save_player_data(player.to_u128()) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(Error::not_found("no such player in this world")),
+            Err(e) => {
+                log::warn!("Cannot save player data: {e}");
+                Err(Error::new(status::ERROR, "cannot save player data"))
+            }
         }
     }
 
@@ -1023,7 +1073,7 @@ impl PlayersWrite for PluginWorld<'_> {
 
     fn chat(&mut self, player: AbiUuid, text: &str) -> Result<()> {
         if text.chars().count() > 256
-            || soulshale_game::player::chat::is_chat_message_illegal(text)
+            || soulshale_game::player::is_chat_message_illegal(text)
             || text.starts_with('/')
         {
             return Err(Error::invalid(
@@ -1055,4 +1105,16 @@ impl PlayersWrite for PluginWorld<'_> {
     }
 }
 
-impl PlayersWrite for LevelView<'_> {}
+impl PlayersWrite for LevelView<'_> {
+    fn set_statistic(&mut self, player: AbiUuid, name: &str, value: i32) -> Result<()> {
+        let stats = self
+            .lent_attributes(player.to_u128())
+            .and_then(|a| a.stats)
+            .ok_or_else(Error::wrong_owner)?;
+        if value < 0 {
+            return Err(Error::invalid("a statistic is never negative"));
+        }
+        stats.set(stat(name)?, value);
+        Ok(())
+    }
+}

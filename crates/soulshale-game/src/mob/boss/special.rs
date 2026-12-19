@@ -8,20 +8,12 @@ use soulshale_nbt::Compound;
 use soulshale_world::entity::EntityId;
 
 use super::{dragon, wither};
-use crate::entities::Entities;
-use crate::level::Level;
 use crate::mob::MobContext;
-use crate::survival::player::Env;
+use crate::state::Entities;
+use crate::state::Level;
+use crate::state::context::Env;
 
-/// The kind data of a special entity.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SpecialData {
-    WitherSkull(Box<wither::Skull>),
-    EndCrystal(Box<dragon::Crystal>),
-    DragonFireball(Box<dragon::Fireball>),
-    ThrownPotion(Box<crate::effect::thrown::ThrownPotion>),
-    OminousItemSpawner(Box<crate::block::trial_spawner::OminousItemSpawner>),
-}
+pub use crate::state::mob::boss::special::SpecialData;
 
 /// Whether entities of `kind` carry [`SpecialData`].
 pub fn is_special_kind(kind: EntityTypeId) -> bool {
@@ -32,27 +24,13 @@ pub fn is_special_kind(kind: EntityTypeId) -> bool {
         || kind == ids::OMINOUS_ITEM_SPAWNER
 }
 
-/// What one special entity tick works on (like [`crate::mob::Tick`]).
-pub struct SpecialTick<'a, 'e> {
-    pub level: &'a Level,
-    pub ents: &'a mut Entities,
-    pub env: &'a mut Env<'e>,
-    pub cx: &'a mut MobContext,
-    pub id: EntityId,
-}
+pub use crate::state::context::SpecialTick;
 
 impl std::fmt::Debug for SpecialTick<'_, '_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SpecialTick")
             .field("id", &self.id)
             .finish_non_exhaustive()
-    }
-}
-
-impl SpecialTick<'_, '_> {
-    /// The ticking entity's data.
-    pub fn data(&mut self) -> Option<&mut SpecialData> {
-        self.ents.special_mut(self.id)
     }
 }
 
@@ -114,7 +92,7 @@ pub fn hurt(
     env: &mut Env<'_>,
     cx: &mut MobContext,
     id: EntityId,
-    source: &crate::survival::damage::DamageSource,
+    source: &crate::state::damage::DamageSource,
     amount: f32,
 ) -> bool {
     match ents.special(id) {

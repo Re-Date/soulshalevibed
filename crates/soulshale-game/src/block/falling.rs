@@ -12,17 +12,23 @@
     reason = "Vanilla's numeric casts: `as` truncates, saturates and rounds like Java's primitive conversions"
 )]
 
-use soulshale_base::{Aabb, BlockPos, Vec3};
+use crate::actions::{BlockNbt, Game, ItemEntityActions, MobCombat, PortalActions};
+
+use soulshale_base::{Aabb, BlockPos, Direction, Vec3};
+use soulshale_block::{self as shared, Class, class_of};
+use soulshale_block::{PosExt, StateExt};
+use soulshale_data::block::property::{
+    BOTTOM, DISTANCE, FACING, LAYERS, THICKNESS, VERTICAL_DIRECTION, WATERLOGGED,
+};
+use soulshale_data::block::values::DripstoneThickness;
 use soulshale_data::block::{BlockId, BlockState, ids};
 use soulshale_data::entity::ids as entity_ids;
 use soulshale_world::entity::{EntityFlags, EntityId, NewEntity};
-use soulshale_worldgen::behaviour::{self as shared, Class, class_of};
-use soulshale_worldgen::behaviour::{PosExt, StateExt};
 
 use super::{can_be_replaced, drops, fluid, is_fire};
-use crate::entities::FallingBlockData;
-use crate::level::Level;
-use crate::level::view::LevelView;
+use crate::level_view::LevelView;
+use crate::state::Level;
+use crate::state::entities::FallingBlockData;
 
 /// `LevelEvent.SOUND_ANVIL_LAND`.
 const ANVIL_LAND: i32 = 1031;
@@ -47,7 +53,7 @@ pub fn on_place(
 
 /// `FallingBlock.tick`: falls if the block below is free.
 pub fn tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    if is_free(level.block(pos.below())) && pos.y >= level.min_y() {
+    if is_free(level.game_data(), level.block(pos.below())) && pos.y >= level.min_y() {
         fall(level, pos, state, true);
     }
 }
@@ -67,7 +73,7 @@ pub fn brushable_on_place(
 /// removed instead of placing the block; it still drops its item when it times out).
 pub fn brushable_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
     super::brushable::check_reset(level, pos);
-    if is_free(level.block(pos.below())) && pos.y >= level.min_y() {
+    if is_free(level.game_data(), level.block(pos.below())) && pos.y >= level.min_y() {
         let id = fall(level, pos, state, true);
         if let Some(d) = level.entities.falling_block_mut(id) {
             d.cancel_drop = true;
@@ -89,13 +95,11 @@ pub fn scaffolding_on_place(
 /// `ScaffoldingBlock.tick`: takes its distance to support; without support it falls (if it
 /// had none before) or breaks.
 pub fn scaffolding_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
-    let distance = soulshale_worldgen::behaviour::scaffolding_distance(level, pos);
+    let distance = soulshale_block::scaffolding_distance(level, pos);
     let bottom = distance > 0 && !level.block(pos.below()).is(ids::SCAFFOLDING);
-    let new = state
-        .set_int("distance", distance)
-        .set_flag("bottom", bottom);
+    let new = state.set(DISTANCE, distance).set(BOTTOM, bottom);
     if distance == 7 {
-        if state.int("distance") == Some(7) {
+        if state.get(DISTANCE) == Some(7) {
             fall(level, pos, new, true);
         } else {
             level.destroy_block(pos, true, None);
@@ -106,9 +110,9 @@ pub fn scaffolding_tick(level: &mut Level, state: BlockState, pos: BlockPos) {
 }
 
 /// `FallingBlock.isFree(state)`.
-pub fn is_free(state: BlockState) -> bool {
+pub fn is_free(data: Option<&soulshale_gamedata::GameData>, state: BlockState) -> bool {
     state.is_air()
-        || is_fire(state)
+        || is_fire(data, state)
         || state.has(soulshale_data::block::flags::LIQUID)
         || can_be_replaced(state)
 }
@@ -116,7 +120,7 @@ pub fn is_free(state: BlockState) -> bool {
 /// `FallingBlockEntity.fall(level, pos, state)`: the block becomes its fluid and an entity
 /// takes its place.
 pub fn fall(level: &mut Level, pos: BlockPos, state: BlockState, drop_item: bool) -> EntityId {
-    let falling = state.with("waterlogged", "false").unwrap_or(state);
+    let falling = state.with(WATERLOGGED, false).unwrap_or(state);
     let below = state.fluid_state().block_state();
     let spawn_pos = Vec3::new(
         f64::from(pos.x) + 0.5,
@@ -128,7 +132,7 @@ pub fn fall(level: &mut Level, pos: BlockPos, state: BlockState, drop_item: bool
     let network_id = level.network_ids().next();
     let new = NewEntity::new(entity_ids::FALLING_BLOCK, network_id, uuid, spawn_pos);
     let mut data = FallingBlockData::new(falling, drop_item, pos, seed);
-    if is_anvil(falling.block()) {
+    if is_anvil(level.game_data(), falling.block()) {
         // `AnvilBlock.falling`: `setHurtsEntities(2.0F, 40)`.
         data.hurt_entities = true;
         data.fall_hurt_amount = 2.0;
@@ -146,8 +150,8 @@ pub fn fall(level: &mut Level, pos: BlockPos, state: BlockState, drop_item: bool
 }
 
 /// `state.is(BlockTags.ANVIL)`.
-pub fn is_anvil(block: BlockId) -> bool {
-    crate::block::place::tags::ANVIL.contains(block)
+pub fn is_anvil(data: Option<&soulshale_gamedata::GameData>, block: BlockId) -> bool {
+    crate::block::place::tags::ANVIL.contains(data, block)
 }
 
 /// `FallingBlockEntity.setHurtsEntities(damagePerDistance, max)`.
@@ -159,27 +163,7 @@ pub fn set_hurts_entities(level: &mut Level, id: EntityId, per_distance: f32, ma
     }
 }
 
-/// What a falling block's damage is (`Fallable.getFallDamageSource`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FallingDamage {
-    /// `falling_block`.
-    Block,
-    /// `falling_anvil`.
-    Anvil,
-    /// `falling_stalactite`.
-    Stalactite,
-}
-
-/// A living entity a landing falling block hurts, for the mob system to apply.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FallingHurt {
-    pub target: EntityId,
-    /// The falling block (the direct and causing entity) and where it was.
-    pub source: EntityId,
-    pub pos: Vec3,
-    pub kind: FallingDamage,
-    pub amount: f32,
-}
+pub use crate::state::block::falling::{FallingDamage, FallingHurt};
 
 fn aabb_center_bottom(aabb: &Aabb) -> Vec3 {
     Vec3::new(
@@ -193,9 +177,9 @@ fn aabb_center_bottom(aabb: &Aabb) -> Vec3 {
 /// `damageSources().anvil(this)` and the like).
 pub fn apply_falling_hurts(
     level: &Level,
-    ents: &mut crate::entities::Entities,
-    env: &mut crate::survival::player::Env<'_>,
-    cx: &mut crate::mob::MobContext,
+    ents: &mut crate::state::Entities,
+    env: &mut crate::state::context::Env<'_>,
+    cx: &mut crate::state::context::MobContext,
     hurts: Vec<FallingHurt>,
 ) {
     for hurt in hurts {
@@ -204,18 +188,19 @@ pub fn apply_falling_hurts(
             FallingDamage::Anvil => env.types.falling_anvil,
             FallingDamage::Stalactite => env.types.falling_stalactite,
         };
-        let mut source = crate::survival::damage::DamageSource::of(kind);
+        let mut source = crate::state::damage::DamageSource::of(kind);
         source.cause = Some(hurt.source);
         source.direct = Some(hurt.source);
         source.position = Some(hurt.pos);
-        crate::mob::combat::hurt(level, ents, env, cx, hurt.target, source, hurt.amount);
+        Game::combat_hurt(level, ents, env, cx, hurt.target, source, hurt.amount);
     }
 }
 
 /// `Block.fallOn` of the block a falling block lands on: the fall distance its
 /// `causeFallDamage` sees, `None` for blocks that never call it (powder snow).
 fn falling_block_fall_on(level: &mut Level, on: BlockState, distance: f64) -> Option<f64> {
-    use crate::survival::blocks::{Landing, bounce_restitution};
+    use crate::contact_blocks::Landing;
+    use crate::contact_blocks::bounce_restitution;
     let landing = match on.block() {
         b if b == ids::HAY_BLOCK || b == ids::SLIME_BLOCK || b == ids::HONEY_BLOCK => {
             Landing::Fall(1.0)
@@ -223,8 +208,8 @@ fn falling_block_fall_on(level: &mut Level, on: BlockState, distance: f64) -> Op
         b if b == ids::FARMLAND => Landing::Farmland,
         b if b == ids::POWDER_SNOW => Landing::PowderSnow,
         b if (b == ids::POINTED_DRIPSTONE || b == ids::ICICLE)
-            && on.value("vertical_direction") == Some("up")
-            && on.value("thickness") == Some("tip") =>
+            && on.get(VERTICAL_DIRECTION) == Some(Direction::Up)
+            && on.get(THICKNESS) == Some(DripstoneThickness::Tip) =>
         {
             Landing::Stalagmite
         }
@@ -258,7 +243,7 @@ fn falling_block_fall_damage(level: &mut Level, id: EntityId, distance: f64) {
         return;
     }
     let block = data.state.block();
-    let kind = if is_anvil(block) {
+    let kind = if is_anvil(level.game_data(), block) {
         FallingDamage::Anvil
     } else if class_of(data.state) == Class::Speleothem {
         // `SpeleothemBlock.getFallDamageSource`.
@@ -283,7 +268,7 @@ fn falling_block_fall_damage(level: &mut Level, id: EntityId, distance: f64) {
                 soulshale_config::GameMode::Creative | soulshale_config::GameMode::Spectator
             ) && p.survival.health > 0.0
         } else {
-            ents.mob(e).is_some_and(crate::mob::MobData::is_alive)
+            ents.mob(e).is_some_and(crate::state::MobData::is_alive)
         };
         if alive {
             targets.push(e);
@@ -298,7 +283,7 @@ fn falling_block_fall_damage(level: &mut Level, id: EntityId, distance: f64) {
             amount: damage,
         });
     }
-    if is_anvil(block) && damage > 0.0 {
+    if is_anvil(level.game_data(), block) && damage > 0.0 {
         // The entity's own random: its first draw.
         let mut random = soulshale_base::random::LegacyRandom::new(data.seed);
         let chance = 0.05 + n as f32 * 0.05;
@@ -315,10 +300,10 @@ fn falling_block_fall_damage(level: &mut Level, id: EntityId, distance: f64) {
             };
             match next {
                 Some(next) => {
-                    let facing = d.state.value("facing").unwrap_or("north");
+                    let facing = d.state.get(FACING).unwrap_or(Direction::North);
                     d.state = next
                         .default_state()
-                        .with("facing", facing)
+                        .with(FACING, facing)
                         .unwrap_or_else(|| next.default_state());
                 }
                 None => d.cancel_drop = true,
@@ -329,7 +314,7 @@ fn falling_block_fall_damage(level: &mut Level, id: EntityId, distance: f64) {
 
 /// `FallingBlockEntity.tick` outside the End, with the portal requests left in `cx`.
 pub fn tick_entity(level: &mut Level, id: EntityId) {
-    let mut cx = crate::mob::MobContext::default();
+    let mut cx = crate::state::context::MobContext::default();
     if let Some(resume) = tick_until_hurt(level, id, false, &mut cx) {
         resume_tick(level, id, resume, false, &mut cx);
     }
@@ -358,7 +343,7 @@ pub fn tick_until_hurt(
     level: &mut Level,
     id: EntityId,
     in_end: bool,
-    cx: &mut crate::mob::MobContext,
+    cx: &mut crate::state::context::MobContext,
 ) -> Option<Resume> {
     let resume = tick_move(level, id)?;
     if level.output().falling_hurts.is_empty() {
@@ -399,9 +384,9 @@ fn tick_move(level: &mut Level, id: EntityId) -> Option<Resume> {
     // `PowderSnowBlock.getCollisionShape`: a falling block lands on powder snow, on the lower
     // falling shape after a fall of more than 2.5 blocks.
     let snow = if data.fall_distance > 2.5 {
-        crate::mob::physics::SnowCollision::Falling
+        crate::physics::SnowCollision::Falling
     } else {
-        crate::mob::physics::SnowCollision::Solid
+        crate::physics::SnowCollision::Solid
     };
     let solid = solid_boxes(level, id, aabb, delta);
     let moved = collide_with_snow(&level.view(), aabb, delta, snow, &solid);
@@ -431,7 +416,7 @@ fn tick_move(level: &mut Level, id: EntityId) -> Option<Resume> {
         velocity.y = (0.0 - velocity.y) * 0.0;
     }
     // `Entity.move`: the block speed factor (soul sand, honey).
-    let factor = f64::from(crate::item_entity::block_speed_factor(
+    let factor = f64::from(Game::block_speed_factor(
         &level.view(),
         new_pos,
         None,
@@ -454,7 +439,7 @@ fn tick_move(level: &mut Level, id: EntityId) -> Option<Resume> {
         }
     }
     if let Some(dims) = level.entities.store.get(id).map(|e| e.dims()) {
-        let way = [crate::survival::inside::Movement::plain(
+        let way = [crate::contact_inside::Movement::plain(
             new_pos - moved,
             new_pos,
         )];
@@ -487,15 +472,15 @@ fn tick_move(level: &mut Level, id: EntityId) -> Option<Resume> {
                 crate::gameplay_actions::entity_land(level, &level.entities, id, on_pos, distance)
         {
             if on_state.is(ids::HONEY_BLOCK) {
-                super::contact::honey_fall_on(level, id, crate::level::SOUND_NEUTRAL);
+                super::contact::honey_fall_on(level, id, crate::output::SOUND_NEUTRAL);
             }
             if let Some(distance) = falling_block_fall_on(level, on_state, distance) {
                 falling_block_fall_damage(level, id, distance);
             }
             level.game_event(
-                crate::level::game_event::events().hit_ground,
+                crate::game_events::events().hit_ground,
                 new_pos,
-                crate::level::game_event::GameEventContext {
+                crate::output::GameEventContext {
                     source: Some(id),
                     affected: Some(on_state),
                     owner: None,
@@ -524,7 +509,7 @@ pub fn resume_tick(
     id: EntityId,
     r: Resume,
     in_end: bool,
-    cx: &mut crate::mob::MobContext,
+    cx: &mut crate::state::context::MobContext,
 ) {
     let Resume {
         velocity,
@@ -552,7 +537,7 @@ pub fn resume_tick(
     };
     let (removed, velocity) = land(level, id, landing);
     if duplicate {
-        if let Some(crate::portal::TravelRequest::Portal { removed_here, .. }) =
+        if let Some(crate::state::portal::TravelRequest::Portal { removed_here, .. }) =
             cx.travel.last_mut()
         {
             *removed_here = removed;
@@ -580,11 +565,11 @@ fn handle_portal(
     id: EntityId,
     velocity: Vec3,
     in_end: bool,
-    cx: &mut crate::mob::MobContext,
+    cx: &mut crate::state::context::MobContext,
 ) -> Option<bool> {
     let mut ents = std::mem::take(&mut level.entities);
-    crate::portal::enter_portals(level, &mut ents, id, &mut cx.gateways);
-    let leaves = crate::portal::tick_portal(level, &mut ents, id, in_end, &mut cx.travel);
+    Game::enter_portals(level, &mut ents, id, &mut cx.gateways);
+    let leaves = Game::tick_portal(level, &mut ents, id, in_end, &mut cx.travel);
     level.entities = ents;
     if !leaves {
         return Some(false);
@@ -597,8 +582,8 @@ fn handle_portal(
     let end = in_end
         || matches!(
             cx.travel.last(),
-            Some(crate::portal::TravelRequest::Portal {
-                kind: crate::portal::PortalKind::End,
+            Some(crate::state::portal::TravelRequest::Portal {
+                kind: crate::state::portal::PortalKind::End,
                 ..
             })
         );
@@ -649,8 +634,7 @@ fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
     let mut stuck_in_water = concrete && fluid::is_water(level.fluid(block_pos));
     if concrete && velocity.length_sqr() > 1.0 {
         // Fast concrete powder solidifies at the first water source it passed.
-        if let Some((hit, _)) =
-            crate::mob::physics::clip_source_fluids(&level.view(), from, new_pos)
+        if let Some((hit, _)) = crate::physics::clip_source_fluids(&level.view(), from, new_pos)
             && fluid::is_water(level.fluid(hit))
         {
             block_pos = hit;
@@ -685,13 +669,13 @@ fn land(level: &mut Level, id: EntityId, l: Landing) -> (bool, Vec3) {
             on_broken_after_fall(level, data.state, block_pos, new_pos, id);
         } else {
             let may_replace = can_be_replaced_by_falling(current);
-            let would_continue =
-                is_free(level.block(block_pos.below())) && (!concrete || !stuck_in_water);
+            let would_continue = is_free(level.game_data(), level.block(block_pos.below()))
+                && (!concrete || !stuck_in_water);
             let would_survive = level.can_survive(data.state, block_pos) && !would_continue;
             if may_replace && would_survive {
                 let mut state = data.state;
                 if level.fluid(block_pos).is_source_of(fluid::WATER)
-                    && let Some(waterlogged) = state.with("waterlogged", "true")
+                    && let Some(waterlogged) = state.with(WATERLOGGED, true)
                 {
                     state = waterlogged;
                 }
@@ -756,7 +740,7 @@ fn inside_blocks(
     level: &mut Level,
     id: EntityId,
     dims: soulshale_world::entity::Dimensions,
-    way: &[crate::survival::inside::Movement],
+    way: &[crate::contact_inside::Movement],
     mut velocity: Vec3,
 ) -> Vec3 {
     enum Hit {
@@ -769,8 +753,8 @@ fn inside_blocks(
     let mut water = false;
     {
         let view = level.view();
-        let facts = crate::survival::blocks::fluid_facts();
-        let walker = crate::survival::inside::Walker {
+        let facts = crate::contact_blocks::fluid_facts();
+        let walker = crate::contact_inside::Walker {
             blocks: &view,
             facts: Some(facts),
             dims,
@@ -815,7 +799,7 @@ fn inside_blocks(
                 }
             }
             Hit::Bubble(pos) => {
-                let (v, reset) = crate::level::particles::bubble_column_drag(level, pos, velocity);
+                let (v, reset) = crate::particles::bubble_column_drag(level, pos, velocity);
                 velocity = v;
                 if reset && let Some(d) = level.entities.falling_block_mut(id) {
                     d.fall_distance = 0.0;
@@ -852,7 +836,7 @@ pub fn frogspawn_entity_inside(level: &mut Level, _: BlockState, pos: BlockPos, 
 fn can_be_replaced_by_falling(state: BlockState) -> bool {
     if state.is(ids::SNOW) {
         // `SnowLayerBlock.canBeReplaced`: without the snow item only a single layer.
-        return state.value("layers") == Some("1");
+        return state.get(LAYERS) == Some(1);
     }
     can_be_replaced(state)
 }
@@ -910,9 +894,9 @@ fn on_broken_after_fall(
             let at = BlockPos::containing(centre.x, centre.y, centre.z);
             level.level_event(None, 2001, at, i32::from(state.0));
             level.game_event(
-                crate::level::game_event::events().block_destroy,
+                crate::game_events::events().block_destroy,
                 centre,
-                crate::level::game_event::GameEventContext::of(Some(entity)),
+                crate::output::GameEventContext::of(Some(entity)),
             );
         }
         _ => {}
@@ -939,7 +923,7 @@ pub(crate) fn collide(level: &LevelView<'_>, aabb: Aabb, movement: Vec3, solid: 
         level,
         aabb,
         movement,
-        crate::mob::physics::SnowCollision::None,
+        crate::physics::SnowCollision::None,
         solid,
     )
 }
@@ -962,15 +946,15 @@ fn collide_with_snow(
     level: &LevelView<'_>,
     aabb: Aabb,
     movement: Vec3,
-    snow: crate::mob::physics::SnowCollision,
+    snow: crate::physics::SnowCollision,
     solid: &[Aabb],
 ) -> Vec3 {
     thread_local! {
-        static SCRATCH: std::cell::RefCell<Vec<crate::mob::physics::Collider>> =
+        static SCRATCH: std::cell::RefCell<Vec<crate::physics::Collider>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     SCRATCH.with_borrow_mut(|scratch| {
-        crate::mob::physics::collide_with_entities(
+        crate::physics::collide_with_entities(
             level, aabb, movement, 0.0, false, scratch, false, snow, true, solid,
         )
     })
@@ -985,22 +969,17 @@ fn landed_packets(level: &mut Level, id: EntityId, pos: BlockPos) {
         return;
     };
     let state = i32::from(level.block(pos).0);
-    let wire = soulshale_protocol::types::BlockPos {
-        x: pos.x,
-        y: pos.y,
-        z: pos.z,
-    };
     let range = f64::from(tracking_range());
     let out = level.output();
     out.push_nearby((
         at,
         range,
-        soulshale_protocol::SharedPacket::of(&BlockUpdate { pos: wire, state }),
+        soulshale_protocol::SharedPacket::of(&BlockUpdate { pos, state }),
     ));
     out.push_nearby((
         at,
         range,
-        soulshale_protocol::SharedPacket::of(&AddTransientBlock { pos: wire, state }),
+        soulshale_protocol::SharedPacket::of(&AddTransientBlock { pos, state }),
     ));
 }
 
@@ -1015,10 +994,7 @@ fn tracking_range() -> u32 {
 /// `FallingBlockEntity.addAdditionalSaveData`: the keys of a falling block's own data.
 pub fn save_data(d: &FallingBlockData, out: &mut soulshale_nbt::Compound) {
     use soulshale_nbt::Tag;
-    out.insert(
-        "BlockState",
-        crate::level::block_entity::write_state_codec(d.state),
-    );
+    out.insert("BlockState", Game::write_state_codec(d.state));
     out.insert("Time", d.time);
     out.insert("DropItem", d.drop_item);
     out.insert("HurtEntities", d.hurt_entities);
@@ -1034,18 +1010,26 @@ pub fn save_data(d: &FallingBlockData, out: &mut soulshale_nbt::Compound) {
 /// `FallingBlockEntity.readAdditionalSaveData` into a falling block: what [`save_data`]
 /// writes, with Vanilla's defaults for missing keys. The start, the random and the movement
 /// state are not saved and stay.
-pub fn load_data(d: &mut FallingBlockData, tag: &soulshale_nbt::Compound) {
-    use crate::mob::entity_nbt::{get_bool, get_double, get_float, get_int};
+pub fn load_data(
+    data: Option<&soulshale_gamedata::GameData>,
+    d: &mut FallingBlockData,
+    tag: &soulshale_nbt::Compound,
+) {
+    use crate::entity_nbt::get_double;
+    use crate::entity_nbt::get_float;
+    use crate::entity_nbt::get_int;
     d.state = tag
         .get("BlockState")
-        .and_then(crate::level::block_entity::read_state_codec)
+        .and_then(Game::read_state_codec)
         .unwrap_or_else(|| ids::SAND.default_state());
     d.time = get_int(tag, "Time").unwrap_or(0);
-    d.drop_item = get_bool(tag, "DropItem").unwrap_or(true);
-    d.hurt_entities = get_bool(tag, "HurtEntities").unwrap_or_else(|| is_anvil(d.state.block()));
+    d.drop_item = tag.get_bool_or("DropItem", true);
+    d.hurt_entities = tag
+        .get_bool("HurtEntities")
+        .unwrap_or_else(|| is_anvil(data, d.state.block()));
     d.fall_hurt_amount = get_float(tag, "FallHurtAmount").unwrap_or(0.0);
     d.fall_hurt_max = get_int(tag, "FallHurtMax").unwrap_or(40);
-    d.cancel_drop = get_bool(tag, "CancelDrop").unwrap_or(false);
+    d.cancel_drop = tag.get_bool_or("CancelDrop", false);
     d.fall_distance = get_double(tag, "fall_distance").unwrap_or(0.0);
     d.block_data = match tag.get("TileEntityData") {
         Some(soulshale_nbt::Tag::Compound(c)) => Some(Box::new(c.clone())),

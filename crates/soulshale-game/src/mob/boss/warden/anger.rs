@@ -58,28 +58,7 @@ impl AngerLevel {
     }
 }
 
-/// One suspect: the entity, its UUID (for saving) and whether it is a player.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Suspect {
-    pub id: EntityId,
-    pub uuid: u128,
-    pub player: bool,
-    pub anger: i32,
-}
-
-/// `AngerManagement`: anger per suspect, sorted with the angriest (angry players first) on top,
-/// plus the anger of suspects that are not loaded (by UUID).
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct AngerManagement {
-    /// `conversionDelay`.
-    pub conversion_delay: i32,
-    /// `highestAnger`.
-    pub highest_anger: i32,
-    /// `suspects` with `angerBySuspect`, sorted.
-    pub suspects: Vec<Suspect>,
-    /// `angerByUuid`.
-    pub by_uuid: Vec<(u128, i32)>,
-}
+pub use crate::state::mob::boss::warden::anger::{AngerManagement, Suspect};
 
 /// What [`AngerManagement::tick`] needs to know about a suspect.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +219,7 @@ impl AngerManagement {
             .chain(self.by_uuid.iter().copied())
             .map(|(uuid, anger)| {
                 let mut c = Compound::new();
-                c.insert("uuid", Tag::IntArray(uuid_ints(uuid)));
+                c.insert("uuid", Tag::uuid(uuid));
                 c.insert("anger", Tag::Int(anger.max(0)));
                 Tag::Compound(c)
             })
@@ -262,24 +241,14 @@ impl AngerManagement {
         };
         for t in &list.0 {
             let Tag::Compound(c) = t else { continue };
-            let (Some(Tag::IntArray(u)), Some(Tag::Int(a))) = (c.get("uuid"), c.get("anger"))
-            else {
+            let (Some(uuid), Some(Tag::Int(a))) = (c.get_uuid("uuid"), c.get("anger")) else {
                 continue;
             };
-            if u.len() == 4 && *a >= 0 {
-                let uuid = u
-                    .iter()
-                    .fold(0u128, |acc, &w| acc << 32 | u128::from(w.cast_unsigned()));
+            if *a >= 0 {
                 self.by_uuid.push((uuid, *a));
             }
         }
     }
-}
-
-fn uuid_ints(uuid: u128) -> Vec<i32> {
-    (0..4)
-        .map(|i| ((uuid >> (96 - 32 * i)) as u32).cast_signed())
-        .collect()
 }
 
 #[cfg(test)]
